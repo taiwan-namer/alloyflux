@@ -431,7 +431,7 @@ const EXECUTOR_SETUP = {
   },
   codex: {
     label: "Codex CLI",
-    loginCmd: "codex",
+    loginCmd: "codex login",
     install: () => ({ cmd: "npm", args: ["install", "-g", "@openai/codex"] }),
   },
   claude: {

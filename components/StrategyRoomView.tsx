@@ -2111,6 +2111,18 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                 >
                   全部批准並派給 {executorLabel}
                 </button>
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={busy}
+                  title="一鍵駁回並清空全部待批准指令"
+                  onClick={() => {
+                    if (!confirm(`確定駁回並清空這 ${pending.length} 項待批准指令？`)) return;
+                    onDecideDispatch("reject", pending.map((p) => p.id));
+                  }}
+                >
+                  🗑 全部清除
+                </button>
                 <button type="button" className="ghost" onClick={() => setDrawerOpen(true)}>
                   查看明細
                 </button>
@@ -2639,7 +2651,7 @@ function LocalRunnerBar(props: {
           >
             {setupInProgress && setupStatus?.executor === selectedExecInfo.id
               ? `⏳ 安裝 ${selectedExecInfo.label} 中…`
-              : `⚡ 一鍵安裝 ${selectedExecInfo.label} 全自動`}
+              : `⚡ 一鍵安裝並登入 ${selectedExecInfo.label}`}
           </button>
         ) : runnerStatus?.online && selectedExecInfo?.mode === "cli" ? (
           <button
