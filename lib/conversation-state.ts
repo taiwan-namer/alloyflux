@@ -489,15 +489,32 @@ const DECISION_RE =
 const OPEN_RE =
   /(?:待確認|尚未決定|還在評估|待釐清|不確定)\s*[：:]?\s*([^\n。！？]{0,120})/gi;
 
+function cleanStateFragment(raw: string): string | null {
+  let text = normalizeText(raw)
+    .replace(/^[，,、；;：:|｜\-*•\s]+/, "")
+    .replace(/[，,、；;：:|｜\s]+$/, "")
+    .trim();
+  if (text.length < 6) return null;
+  // 排除 Markdown 表格碎片、殘缺括號結尾、純標點或過短半句
+  if (text.includes("|")) return null;
+  if (/^[）)】」』\]\)]/.test(text) || /^的[^\s]{1,8}$/.test(text)) return null;
+  const openParens = (text.match(/[（(「『【\[]/g) || []).length;
+  const closeParens = (text.match(/[）)」』】\]]/g) || []).length;
+  if (openParens !== closeParens && text.length < 18) return null;
+  return text;
+}
+
 function makeEntry(
   text: string,
   provenance: MemoryProvenance,
   status: MemoryStatus,
   sourceMessageId?: string,
-): StateEntry {
+): StateEntry | null {
+  const cleaned = cleanStateFragment(text);
+  if (!cleaned) return null;
   return {
     id: entryId(),
-    text: normalizeText(text),
+    text: cleaned,
     provenance,
     status,
     sourceMessageId,
@@ -521,40 +538,46 @@ export function extractStatePatchesFromMessages(
   let goal = "";
 
   for (const m of messages) {
-    const text = m.content?.trim() ?? "";
+    // 剝離附件正文，避免把貼上的長檔表格切進狀態筆記
+    const text = (m.content ?? "")
+      .replace(/\n*--- \[附件檔案[:：][^\]]+\] ---[\s\S]*?(?:--- \[附件結束\] ---|$)/g, "")
+      .trim();
     if (!text) continue;
     sourceMessageIds.push(m.id);
     const provenance: MemoryProvenance = m.role === "user" ? "user" : "assistant_inferred";
     const status: MemoryStatus = m.role === "user" ? "confirmed" : "pending";
 
     const g = text.match(GOAL_RE);
-    if (g?.[1] && m.role === "user") goal = g[1].trim().slice(0, LINE_MAX);
+    if (g?.[1] && m.role === "user") {
+      const cg = cleanStateFragment(g[1]);
+      if (cg) goal = cg.slice(0, LINE_MAX);
+    }
 
     const constraints = text.match(CONSTRAINT_RE) || [];
     for (const c of constraints) {
-      hardConstraints.push(makeEntry(c, provenance, status === "confirmed" ? "confirmed" : "pending", m.id));
+      const entry = makeEntry(c, provenance, status === "confirmed" ? "confirmed" : "pending", m.id);
+      if (entry) hardConstraints.push(entry);
     }
 
     DECISION_RE.lastIndex = 0;
     for (const d of text.matchAll(DECISION_RE)) {
       const line = (d[1] || d[0] || "").trim();
-      if (line) {
-        decisions.push(
-          makeEntry(line, provenance, m.role === "user" ? "confirmed" : "pending", m.id),
-        );
-      }
+      const entry = makeEntry(line, provenance, m.role === "user" ? "confirmed" : "pending", m.id);
+      if (entry) decisions.push(entry);
     }
 
     OPEN_RE.lastIndex = 0;
     for (const q of text.matchAll(OPEN_RE)) {
       const line = (q[1] || q[0] || "").trim();
-      if (line) openQuestions.push(makeEntry(line, provenance, "pending", m.id));
+      const entry = makeEntry(line, provenance, "pending", m.id);
+      if (entry) openQuestions.push(entry);
     }
 
     if (m.role === "user" && text.length >= 24) {
       const first = text.split(/[。！？\n]/)[0]?.trim() ?? "";
-      if (first.length >= 8 && first.length <= LINE_MAX) {
-        progress.push(makeEntry(first, "user", "confirmed", m.id));
+      const entry = makeEntry(first, "user", "confirmed", m.id);
+      if (entry && entry.text.length >= 8 && entry.text.length <= LINE_MAX) {
+        progress.push(entry);
       }
     }
   }
@@ -695,6 +718,19 @@ export async function updateConversationStateAfterTurn(input: {
   if (latestUser) {
     note = mergeStateNote(note, extractStatePatchesFromMessages([latestUser]));
   }
+  // 若尚無明確目標，以本串第一則實質提問作為原初目標錨點，避免長對話失焦
+  if (!note.goal.trim()) {
+    const openingUser = sorted.find((m) => m.role === "user" && m.content.trim().length >= 10);
+    if (openingUser) {
+      const stripped = openingUser.content
+        .replace(/\n*--- \[附件檔案[:：][^\]]+\] ---[\s\S]*?(?:--- \[附件結束\] ---|$)/g, "")
+        .trim();
+      const firstLine = cleanStateFragment(stripped.split(/[。！？\n]/)[0] ?? "");
+      if (firstLine) {
+        note = mergeStateNote(note, { goal: firstLine.slice(0, 140), sourceMessageIds: [openingUser.id] });
+      }
+    }
+  }
 
   const pending = sorted.filter(
     (m) => m.createdAt < windowStartAt && m.createdAt > note.coveredThroughCreatedAt,
@@ -757,4 +793,268 @@ export async function updateConversationStateAfterTurn(input: {
 
   await upsertConversationState(note);
   return note;
+}
+
+const RECALL_EN_STOP = new Set([
+  "http",
+  "https",
+  "www",
+  "com",
+  "org",
+  "net",
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "have",
+  "will",
+  "what",
+  "when",
+  "where",
+  "how",
+  "why",
+  "not",
+  "are",
+  "was",
+  "were",
+  "can",
+  "use",
+  "get",
+  "set",
+]);
+
+const RECALL_ZH_SPLIT_RE =
+  /[，,。！？?？；;：:\s（）()「」『』【】\[\]\/\\|、]+|(?:幫我|請問|一下|這個|那個|目前|現在|之前|剛才|剛剛|可以|不要|沒有|什麼|怎麼|如何|為何|為什麼|哪裡|哪些|看看|一下|嗎|呢|吧|啊|的|了|和|與|跟|是|在|有|也|都|就|會|要|把|被|讓|給|你|我|他|她|它|我們)/g;
+
+export type RecallKeyword = { term: string; weight: number };
+
+/** 從本輪提問抽出同串回溯用的關鍵詞（英文／代號權重較高，中文過濾虛詞） */
+export function extractRecallKeywords(query: string): RecallKeyword[] {
+  const raw = (query ?? "")
+    .replace(/\n*--- \[附件檔案[:：][^\]]+\] ---[\s\S]*?(?:--- \[附件結束\] ---|$)/g, "")
+    .trim();
+  if (!raw) return [];
+
+  const seen = new Set<string>();
+  const out: RecallKeyword[] = [];
+  const push = (term: string, weight: number) => {
+    const key = term.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ term, weight });
+  };
+
+  for (const m of raw.matchAll(/[A-Za-z0-9][A-Za-z0-9_.-]{1,31}/g)) {
+    const tok = m[0].replace(/^[.-]+|[.-]+$/g, "");
+    if (tok.length < 2) continue;
+    if (/^\d+$/.test(tok) && tok.length < 3) continue;
+    if (RECALL_EN_STOP.has(tok.toLowerCase())) continue;
+    push(tok, 3);
+  }
+
+  for (const seg of raw.split(RECALL_ZH_SPLIT_RE)) {
+    const s = seg.trim();
+    if (!/^[\u4e00-\u9fff]{2,12}$/.test(s)) continue;
+    if (s.length <= 4) {
+      push(s, 1.5);
+    } else {
+      push(s.slice(0, 4), 1.5);
+      push(s.slice(-4), 1.5);
+    }
+  }
+
+  return out.slice(0, 14);
+}
+
+function excerptAroundHit(content: string, term: string, maxLen = 340): string {
+  const clean = content
+    .replace(/\n*--- \[附件檔案[:：][^\]]+\] ---[\s\S]*?(?:--- \[附件結束\] ---|$)/g, "[附件]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  const idx = clean.toLowerCase().indexOf(term.toLowerCase());
+  if (idx < 0) return `${clean.slice(0, maxLen)}…`;
+  const start = Math.max(0, idx - Math.floor(maxLen * 0.35));
+  const end = Math.min(clean.length, start + maxLen);
+  return `${start > 0 ? "…" : ""}${clean.slice(start, end)}${end < clean.length ? "…" : ""}`;
+}
+
+/**
+ * 同串遠期關鍵詞回溯（In-thread Recall）：
+ * 只搜尋已滑出上游視窗的舊訊息，0 額外 DB 查詢、0 LLM 成本；
+ * 命中至少 1 個專有代號（如 TTL30／A60／BCH）或 2 個中文關鍵詞才注入。
+ */
+export function buildInThreadRecallContext(input: {
+  query: string;
+  olderMessages: { id: string; role: string; content: string; createdAt?: number }[];
+  maxChars?: number;
+}): string {
+  const { query, olderMessages, maxChars = 1200 } = input;
+  if (!olderMessages.length) return "";
+  const keywords = extractRecallKeywords(query);
+  if (!keywords.length) return "";
+
+  const scored: {
+    msg: { id: string; role: string; content: string };
+    score: number;
+    bestTerm: string;
+    idx: number;
+  }[] = [];
+
+  for (let i = 0; i < olderMessages.length; i++) {
+    const msg = olderMessages[i]!;
+    const body = msg.content?.trim() ?? "";
+    if (body.length < 12) continue;
+    const lower = body.toLowerCase();
+    let score = 0;
+    let bestTerm = "";
+    let bestWeight = 0;
+    for (const kw of keywords) {
+      if (lower.includes(kw.term.toLowerCase())) {
+        score += kw.weight;
+        if (kw.weight > bestWeight) {
+          bestWeight = kw.weight;
+          bestTerm = kw.term;
+        }
+      }
+    }
+    if (score >= 3 && bestTerm) {
+      scored.push({ msg, score, bestTerm, idx: i });
+    }
+  }
+
+  if (!scored.length) return "";
+  scored.sort((a, b) => b.score - a.score || b.idx - a.idx);
+  const picked = scored.slice(0, 3).sort((a, b) => a.idx - b.idx);
+
+  const lines = ["【本串較早原話回溯｜命中當前關鍵詞，細節以原文為準】"];
+  for (const p of picked) {
+    const who = p.msg.role === "user" ? "User" : "AI";
+    lines.push(`- [${who} #${p.idx + 1}] ${excerptAroundHit(p.msg.content, p.bestTerm, 340)}`);
+  }
+  const text = lines.join("\n").trim();
+  return text.length > maxChars ? `${text.slice(0, maxChars - 1).trimEnd()}…` : text;
+}
+
+/**
+ * 背景輕量 Flash 結構化狀態摘要：
+ * 在回覆完成後的 after() 非同步執行（不阻塞對話），把雜亂正則碎片整理成精準目標／約束／決策／待確認。
+ */
+export async function refineConversationStateWithFlash(input: {
+  conversationId: string;
+  userId: string;
+  messages: StoredMessage[];
+}): Promise<boolean> {
+  const { conversationId, userId, messages } = input;
+  if (!conversationId || !userId || messages.length < 6) return false;
+  const note = (await getConversationState(conversationId)) ?? emptyNote(conversationId);
+  // 每 4 則訊息（2 輪）或尚無目標時才觸發一次，省額度
+  if (note.goal.trim() && messages.length % 4 !== 0) return false;
+
+  const { findModel } = await import("./models");
+  const { routeChat } = await import("./gateway");
+  const flashModel = findModel("gemini-3.5-flash-lite") || findModel("gemini-3.5-flash");
+  if (!flashModel) return false;
+
+  const sorted = [...messages].sort((a, b) => a.createdAt - b.createdAt);
+  const recent = sorted.slice(-14);
+  const transcript = recent
+    .map((m) => {
+      const clean = (m.content ?? "")
+        .replace(/\n*--- \[附件檔案[:：][^\]]+\] ---[\s\S]*?(?:--- \[附件結束\] ---|$)/g, "[附件]")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 420);
+      return `${m.role === "user" ? "User" : "AI"}: ${clean}`;
+    })
+    .join("\n");
+
+  const existingSummary = formatConversationStateForInject(note);
+  const prompt = [
+    existingSummary ? `現有狀態筆記：\n${existingSummary}` : "",
+    `近期對話：\n${transcript}`,
+    `請輸出單一 JSON 物件（不要 markdown 圍欄、不要多餘說明），欄位：`,
+    `{"goal":"一句話概括這串對話的核心目標（≤80字）","hardConstraints":["使用者明確要求不可違反的硬約束，最多5條"],"decisions":["已確定的重要決策／參數／結論，最多6條"],"progress":["已完成或目前進度，最多4條"],"openQuestions":["尚未釐清或待決定的問題，最多4條"]}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  let raw = "";
+  try {
+    for await (const ev of routeChat(
+      flashModel,
+      [{ role: "user", content: prompt }],
+      userId,
+      controller.signal,
+      undefined,
+      "你是對話狀態整理助理。只輸出合法 JSON，用繁體中文精簡歸納，保留精確數字／參數／代號，禁止輸出殘缺碎片或 markdown 表格符號。",
+      undefined,
+      { researchQuery: "" },
+    )) {
+      if (ev.type === "text") raw += ev.text;
+    }
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start < 0 || end <= start) return false;
+  let parsed: {
+    goal?: unknown;
+    hardConstraints?: unknown;
+    decisions?: unknown;
+    progress?: unknown;
+    openQuestions?: unknown;
+  };
+  try {
+    parsed = JSON.parse(raw.slice(start, end + 1)) as typeof parsed;
+  } catch {
+    return false;
+  }
+
+  const toList = (arr: unknown, cap: number): StateEntry[] => {
+    if (!Array.isArray(arr)) return [];
+    const out: StateEntry[] = [];
+    for (const item of arr) {
+      if (typeof item !== "string") continue;
+      const e = makeEntry(item, "system", "confirmed");
+      if (e) out.push(e);
+      if (out.length >= cap) break;
+    }
+    return out;
+  };
+
+  const latestNote = (await getConversationState(conversationId)) ?? note;
+  // 保留使用者親口設定的語氣約束與使用者硬約束
+  const userHard = latestNote.hardConstraints.filter(
+    (c) => c.status !== "superseded" && (c.provenance === "user" || isSessionStyleConstraintText(c.text)),
+  );
+  const aiHard = toList(parsed.hardConstraints, 5);
+  const aiDecisions = toList(parsed.decisions, 6);
+  const aiProgress = toList(parsed.progress, 4);
+  const aiOpen = toList(parsed.openQuestions, 4);
+  const aiGoal = typeof parsed.goal === "string" ? cleanStateFragment(parsed.goal) : null;
+
+  const refined: ConversationStateNote = {
+    ...latestNote,
+    conversationId,
+    goal: (aiGoal || latestNote.goal).slice(0, 400),
+    hardConstraints: mergeEntries(userHard, aiHard, { kind: "hardConstraints" }),
+    decisions: aiDecisions.length ? aiDecisions : latestNote.decisions,
+    progress: aiProgress.length ? aiProgress : latestNote.progress,
+    openQuestions: aiOpen,
+    revision: (latestNote.revision || 0) + 1,
+    updatedAt: Date.now(),
+  };
+
+  await upsertConversationState(refined);
+  return true;
 }

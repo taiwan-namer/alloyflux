@@ -224,6 +224,21 @@ export async function absorbStrategyRoomMemory(input: {
   if (latestUser) {
     note = mergeStateNote(note, extractStatePatchesFromMessages([toPatchMessage(latestUser)]));
   }
+  if (!note.goal.trim()) {
+    const openingWeb = page.messages.find(
+      (m) => m.role === "user" && m.structured?.source === "web" && m.content.trim().length >= 10,
+    );
+    const opening = openingWeb ?? page.messages.find((m) => m.role === "user" && m.content.trim().length >= 10);
+    if (opening) {
+      const firstLine = opening.content.trim().split(/[。！？\n]/)[0]?.trim() ?? "";
+      if (firstLine.length >= 6) {
+        note = mergeStateNote(note, {
+          goal: firstLine.slice(0, 140),
+          sourceMessageIds: [opening.id],
+        });
+      }
+    }
+  }
 
   const pending = await listSessionMessagesBetween(
     input.userId,

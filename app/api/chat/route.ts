@@ -1,9 +1,12 @@
+import { after } from "next/server";
 import { findModel, type ModelInfo } from "@/lib/models";
 import { routeChat } from "@/lib/gateway";
 import { AUTO_MODEL_ID, applyDeepThink, resolveAutoModel, type AutoDecision } from "@/lib/auto-router";
 import { isAbortError, ModelNotInCatalogError, type ChatImage, type ChatMessage } from "@/lib/providers";
 import {
   buildConversationStateContext,
+  buildInThreadRecallContext,
+  refineConversationStateWithFlash,
   updateConversationStateAfterTurn,
 } from "@/lib/conversation-state";
 import { alignedTail, slideMessagesForUpstream } from "@/lib/context-window";
@@ -176,6 +179,15 @@ export async function POST(req: Request) {
       DB_HISTORY_READ,
     );
     const history = slideMessagesForUpstream(fullHistory);
+    // 視窗外的較早訊息：供本輪「同串關鍵詞回溯」使用（0 額外 DB 查詢）
+    const priorOutsideWindowCount = Math.max(0, prior.length - Math.max(0, history.length - 1));
+    const recallCtx =
+      priorOutsideWindowCount > 0
+        ? buildInThreadRecallContext({
+            query: upstreamContent,
+            olderMessages: prior.slice(0, priorOutsideWindowCount),
+          })
+        : "";
 
     if (images.length && history.length) {
       const lastIdx = history.length - 1;
@@ -238,9 +250,9 @@ export async function POST(req: Request) {
                 })
             : Promise.resolve(""),
         ]);
-        // 事實／狀態 → 非當前指令；語氣 → 獨立 styleOverride 通道
+        // 事實／狀態／同串回溯 → 非當前指令；語氣 → 獨立 styleOverride 通道
         const extraSystemContext =
-          [stateNoteCtx, userMemoryCtx, workspaceCtx].filter((s) => s.trim()).join("\n\n") || undefined;
+          [stateNoteCtx, recallCtx, userMemoryCtx, workspaceCtx].filter((s) => s.trim()).join("\n\n") || undefined;
         const styleOverrideContext = styleOverrideCtx.trim() || undefined;
 
         let answer = "";
@@ -298,6 +310,22 @@ export async function POST(req: Request) {
                     conversationId: convId!,
                     messages: latest,
                   });
+                  // 長對話背景 Flash 結構化摘要（不阻塞回應）
+                  if (latest.length >= 6) {
+                    const bgConvId = convId!;
+                    const bgUserId = userId;
+                    after(async () => {
+                      try {
+                        await refineConversationStateWithFlash({
+                          conversationId: bgConvId,
+                          userId: bgUserId,
+                          messages: latest,
+                        });
+                      } catch {
+                        /* 背景摘要失敗不影響對話 */
+                      }
+                    });
+                  }
                 } catch (stateErr) {
                   console.warn(
                     "[conversation-state] update failed",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   buildHistorySummaryText,
+  buildInThreadRecallContext,
   extractStatePatchesFromMessages,
   formatConversationStateForInject,
   mergeEntries,
@@ -160,5 +161,45 @@ describe("provenance 與 supersede", () => {
       },
     ]);
     assert.match(s, /目標|決策|User/);
+  });
+});
+
+describe("狀態碎片清洗與同串關鍵詞回溯", () => {
+  it("過濾 markdown 表格殘片與殘缺半句", () => {
+    const patch = extractStatePatchesFromMessages([
+      {
+        id: "m_noisy",
+        role: "assistant",
+        content: "待確認：| 你的選擇會決定什麼 |\n決定：Paper）\n決定：，不能猜\n決定：獨立新帳，本金 50000U、最多 20 倉",
+      },
+    ]);
+    assert.ok(!(patch.openQuestions || []).some((q) => q.text.includes("|")));
+    assert.ok(!(patch.decisions || []).some((d) => d.text === "Paper）" || d.text === "不能猜"));
+    assert.ok((patch.decisions || []).some((d) => /50000U/.test(d.text)));
+  });
+
+  it("buildInThreadRecallContext 依專有代號精準撈回視窗外舊訊", () => {
+    const older = [
+      { id: "o1", role: "user", content: "今天台北天氣不錯，午餐吃什麼？" },
+      {
+        id: "o2",
+        role: "assistant",
+        content: "舊 A60 帳本淨損益 -127.47U，其中 BCH 餘倉保護設在進場價，TTL30 設定為 1800 秒。",
+      },
+      { id: "o3", role: "user", content: "好，我知道了" },
+    ];
+    const hit = buildInThreadRecallContext({
+      query: "幫我確認一下之前 TTL30 和 A60 的數字是多少",
+      olderMessages: older,
+    });
+    assert.match(hit, /本串較早原話回溯/);
+    assert.match(hit, /-127\.47U/);
+    assert.match(hit, /1800 秒/);
+
+    const miss = buildInThreadRecallContext({
+      query: "幫我寫一首關於秋天的詩",
+      olderMessages: older,
+    });
+    assert.equal(miss, "");
   });
 });

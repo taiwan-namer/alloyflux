@@ -75,14 +75,18 @@ export function scrubRetractMetaTone(content: string): string {
   return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-/** 視窗前段的舊 assistant：固定只留開頭（重複套用結果不變） */
-export const FOLDED_ASSISTANT_KEEP_CHARS = 200;
+/** 視窗前段的舊 assistant：頭尾保留（重複套用結果不變，避免結尾結論／表格在 200 字處被腰斬） */
+export const FOLDED_ASSISTANT_KEEP_CHARS = 520;
+const FOLDED_ASSISTANT_HEAD = 260;
+const FOLDED_ASSISTANT_TAIL = 260;
 
 function foldToFixed(content: string): string {
   const text = content ?? "";
-  if (text.endsWith(FOLDED_MARK) && text.length <= FOLDED_ASSISTANT_KEEP_CHARS + FOLDED_MARK.length) return text;
+  if (alreadyFolded(text) && text.length <= FOLDED_ASSISTANT_KEEP_CHARS + MIDDLE_MARK.length + FOLDED_MARK.length) {
+    return text;
+  }
   if (text.length <= FOLDED_ASSISTANT_KEEP_CHARS) return text;
-  return `${text.slice(0, FOLDED_ASSISTANT_KEEP_CHARS)}${FOLDED_MARK}`;
+  return `${text.slice(0, FOLDED_ASSISTANT_HEAD)}${MIDDLE_MARK}${text.slice(-FOLDED_ASSISTANT_TAIL)}`;
 }
 
 function hasHtmlFence(content: string): boolean {

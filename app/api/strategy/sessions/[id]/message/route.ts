@@ -9,6 +9,7 @@ import {
   createConversation,
   settleAssistantMessage,
 } from "@/lib/store";
+import { buildInThreadRecallContext } from "@/lib/conversation-state";
 import { absorbStrategyRoomMemory, formatStrategyRoomMemory } from "@/lib/strategy-room-memory";
 import {
   STRATEGY_STREAM_HEADERS,
@@ -284,9 +285,25 @@ async function buildUpstream(
     .filter((m) => m.structured?.kind === "note" && m.createdAt > lastHostTurnAt)
     .slice(-L.notesInjectMax)
     .map((m) => `- ${m.content.length > L.noteInjectMaxChars ? `${m.content.slice(0, L.noteInjectMaxChars)}…` : m.content}`);
-  const block = notes.length
-    ? `${contextBlock}\n\n## 上一回合之後 Cursor 的通知（未觸發回合）\n${notes.join("\n")}`
-    : contextBlock;
+
+  // 視窗外的較早會議室訊息：依本輪關鍵詞精準回溯（0 額外 DB 查詢）
+  const boundedIds = new Set(bounded.map((m) => m.id));
+  const olderInPage = fetched.filter((m) => !boundedIds.has(m.id));
+  const recallBlock = olderInPage.length
+    ? buildInThreadRecallContext({
+        query: content,
+        olderMessages: olderInPage,
+        maxChars: 1200,
+      })
+    : "";
+
+  const block = [
+    contextBlock,
+    recallBlock,
+    notes.length ? `## 上一回合之後 Cursor 的通知（未觸發回合）\n${notes.join("\n")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 
   if (includeCurrentUserInHistory) {
     const last = upstream[upstream.length - 1];
