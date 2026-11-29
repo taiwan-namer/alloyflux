@@ -122,12 +122,14 @@ function readUserSpecs(raw: unknown): UserSpec[] {
   return out.slice(-USER_SPEC_KEEP);
 }
 
-/** 網頁上使用者跟主持人談的規格：長文、表格、必須保存。短句確認不算。 */
+/** 網頁上使用者跟主持人談的規格：長文、表格、或明確寫「必須保存／核心規格／驗收標準」的短規格。短句確認不算。 */
 export function isUserSpecMessage(content: string): boolean {
   const text = content.trim();
-  if (text.length < 80) return false;
+  if (text.length < 30) return false;
   if (text.length >= 400) return true;
-  return /必須保存|規格|模組|驗收|主軸|目標|項目／|項目\/|解決這次/.test(text);
+  if (/必須保存|核心規格|驗收標準/.test(text)) return true;
+  if (text.length < 80) return false;
+  return /規格|模組|驗收|主軸|目標|項目／|項目\/|解決這次/.test(text);
 }
 
 export function mergeUserSpecs(existing: UserSpec[], incoming: UserSpec[]): UserSpec[] {
