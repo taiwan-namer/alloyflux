@@ -726,10 +726,13 @@ function extractJsonAction(raw) {
   return null;
 }
 
-async function callPlatformCompletion(messages) {
-  const candidates = resolvedBuiltinModel
-    ? [resolvedBuiltinModel, ...BUILTIN_MODEL_PREF.filter((m) => m !== resolvedBuiltinModel)]
-    : BUILTIN_MODEL_PREF;
+async function callPlatformCompletion(messages, preferredModel = "") {
+  const ordered = [
+    preferredModel,
+    resolvedBuiltinModel,
+    ...BUILTIN_MODEL_PREF,
+  ].filter(Boolean);
+  const candidates = [...new Set(ordered)];
   let lastErr = "無可用模型";
   for (const model of candidates) {
     const res = await fetch(`${BASE}/api/v1/chat/completions`, {
@@ -744,8 +747,8 @@ async function callPlatformCompletion(messages) {
     if (res.ok) {
       const content = data?.choices?.[0]?.message?.content;
       if (typeof content === "string" && content.trim()) {
-        resolvedBuiltinModel = model;
-        return content;
+        if (!preferredModel) resolvedBuiltinModel = model;
+        return { content, model };
       }
       lastErr = `模型 ${model} 回傳空白`;
       continue;
@@ -759,8 +762,9 @@ async function callPlatformCompletion(messages) {
   throw new Error(lastErr);
 }
 
-async function runBuiltinAgent(instruction, cwd) {
+async function runBuiltinAgent(instruction, cwd, preferredModel = "") {
   const startedAt = Date.now();
+  let usedModel = preferredModel || resolvedBuiltinModel || BUILTIN_MODEL_PREF[0] || "";
   const sysPrompt = [
     `你是 AlloyFlux 本機全自動執行代理，正在使用者的電腦上執行專案任務。`,
     `目前工作目錄：${cwd}（OS: ${process.platform}）`,
@@ -787,7 +791,9 @@ async function runBuiltinAgent(instruction, cwd) {
     }
     let reply;
     try {
-      reply = await callPlatformCompletion(messages);
+      const resp = await callPlatformCompletion(messages, preferredModel);
+      reply = resp.content;
+      usedModel = resp.model;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return { code: 1, out: `呼叫 AlloyFlux 平台模型失敗：${msg}` };
@@ -800,8 +806,8 @@ async function runBuiltinAgent(instruction, cwd) {
       const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
       const code = Number.isFinite(Number(action.exitCode)) ? Number(action.exitCode) : 0;
       const summary = String(action.summary || "已完成執行").trim();
-      log(`[alloyflux] done exit=${code} (${elapsed}s, model=${resolvedBuiltinModel})`);
-      return { code, out: `${summary}\n（使用模型：${resolvedBuiltinModel}｜耗時：${elapsed}s）` };
+      log(`[alloyflux] done exit=${code} (${elapsed}s, model=${usedModel})`);
+      return { code, out: `${summary}\n（使用模型：${usedModel}｜耗時：${elapsed}s）` };
     }
 
     const argPreview = action.args?.path || action.args?.command || "";
@@ -852,37 +858,43 @@ async function handleInstruction(item, executors) {
   };
 
   const execInfo = executors.find((e) => e.id === executor);
+  const model = typeof item.model === "string" ? item.model.trim() : "";
+  const modelTag = model ? ` (model=${model})` : "";
   if (executor === "alloyflux") {
-    log(`[alloyflux] executing in ${cwd}...`);
-    const res = await runBuiltinAgent(text, cwd);
+    log(`[alloyflux] executing in ${cwd}${modelTag}...`);
+    const res = await runBuiltinAgent(text, cwd, model);
     logCliResult("alloyflux", res);
     await markDoneAndReport(item, "alloyflux", cwd, res);
     return;
   }
   if (executor === "codex" && execInfo?.mode === "cli") {
-    log(`[codex] executing in ${cwd}...`);
-    const res = await runCliCapture("codex", ["exec", "-"], cwd, text);
+    log(`[codex] executing in ${cwd}${modelTag}...`);
+    const args = model ? ["exec", "-m", model, "-"] : ["exec", "-"];
+    const res = await runCliCapture("codex", args, cwd, text);
     logCliResult("codex", res);
     await markDoneAndReport(item, "codex", cwd, res);
     return;
   }
   if (executor === "claude" && execInfo?.mode === "cli") {
-    log(`[claude] executing in ${cwd}...`);
-    const res = await runCliCapture("claude", ["-p"], cwd, text);
+    log(`[claude] executing in ${cwd}${modelTag}...`);
+    const args = model ? ["--model", model, "-p"] : ["-p"];
+    const res = await runCliCapture("claude", args, cwd, text);
     logCliResult("claude", res);
     await markDoneAndReport(item, "claude", cwd, res);
     return;
   }
   if (executor === "cursor" && execInfo?.mode === "cli") {
-    log(`[cursor-agent] executing in ${cwd}...`);
-    const res = await runCliCapture("cursor-agent", ["-p", text], cwd);
+    log(`[cursor-agent] executing in ${cwd}${modelTag}...`);
+    const args = model ? ["--model", model, "-p", text] : ["-p", text];
+    const res = await runCliCapture("cursor-agent", args, cwd);
     logCliResult("cursor-agent", res);
     await markDoneAndReport(item, "cursor", cwd, res);
     return;
   }
   if (executor === "antigravity" && execInfo?.mode === "cli") {
-    log(`[agy] executing in ${cwd}...`);
-    const res = await runCliCapture("agy", ["-p", text], cwd);
+    log(`[agy] executing in ${cwd}${modelTag}...`);
+    const args = model ? ["--model", model, "-p", text] : ["-p", text];
+    const res = await runCliCapture("agy", args, cwd);
     logCliResult("agy", res);
     await markDoneAndReport(item, "antigravity", cwd, res);
     return;

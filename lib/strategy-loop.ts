@@ -1734,10 +1734,12 @@ export async function listDispatchByStatus(
   return ordered.map((row) => {
     let targetDir = "";
     let executor = "cursor";
+    let model = "";
     try {
       const m = JSON.parse(String(row.session_meta_json || "{}")) as Record<string, unknown>;
       if (typeof m.runnerTargetDir === "string") targetDir = m.runnerTargetDir;
       if (typeof m.runnerExecutor === "string" && m.runnerExecutor) executor = m.runnerExecutor;
+      if (typeof m.runnerModel === "string") model = m.runnerModel.trim();
     } catch {
       /* ignore */
     }
@@ -1747,6 +1749,7 @@ export async function listDispatchByStatus(
       workspaceId: String(row.session_workspace_id ?? ""),
       targetDir,
       executor,
+      model,
     };
   });
 }

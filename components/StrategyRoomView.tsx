@@ -163,6 +163,43 @@ const EXECUTOR_DISPLAY: Record<RunnerExecutorId, string> = {
   claude: "Claude",
 };
 
+const EXECUTOR_MODEL_PRESETS: Record<RunnerExecutorId, { value: string; label: string }[]> = {
+  alloyflux: [
+    { value: "", label: "預設（Flash Medium）" },
+    { value: "gemini-3.5-flash-lite", label: "⚡ Flash Lite（最省點）" },
+    { value: "gemini-3.8-flash-low", label: "⚡ Flash Low（低階省點）" },
+    { value: "gemini-3.8-flash-medium", label: "Flash Medium（均衡）" },
+    { value: "gemini-3.1-pro", label: "Gemini 3.1 Pro（高階）" },
+  ],
+  cursor: [
+    { value: "", label: "本機預設" },
+    { value: "auto", label: "⚡ Auto（自動省點）" },
+    { value: "gemini-2.5-flash", label: "⚡ Gemini 2.5 Flash（低階省點）" },
+    { value: "gpt-5-mini", label: "⚡ GPT-5 Mini（低階省點）" },
+    { value: "claude-4-sonnet", label: "Claude 4 Sonnet（均衡）" },
+    { value: "gpt-5", label: "GPT-5（高階）" },
+  ],
+  antigravity: [
+    { value: "", label: "本機預設" },
+    { value: "gemini-2.5-flash", label: "⚡ Gemini 2.5 Flash（低階省點）" },
+    { value: "claude-sonnet-4-5", label: "Claude Sonnet（均衡）" },
+    { value: "gemini-2.5-pro", label: "Gemini 2.5 Pro（高階）" },
+  ],
+  codex: [
+    { value: "", label: "本機預設" },
+    { value: "gpt-5-mini", label: "⚡ GPT-5 Mini（低階省點）" },
+    { value: "o4-mini", label: "⚡ o4-mini（輕量推理）" },
+    { value: "gpt-5-codex", label: "GPT-5 Codex（主力寫碼）" },
+    { value: "gpt-5", label: "GPT-5（高階）" },
+  ],
+  claude: [
+    { value: "", label: "本機預設" },
+    { value: "haiku", label: "⚡ Claude Haiku（低階省點）" },
+    { value: "sonnet", label: "Claude Sonnet（均衡）" },
+    { value: "opus", label: "Claude Opus（旗艦高階）" },
+  ],
+};
+
 function executorDisplayName(id: RunnerExecutorId | string | undefined): string {
   if (!id) return "Cursor";
   return (EXECUTOR_DISPLAY as Record<string, string>)[id] ?? "Cursor";
@@ -375,13 +412,21 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const [runnerExecutor, setRunnerExecutor] = useState<RunnerExecutorId>(
     detail.session.runnerExecutor ?? "cursor",
   );
+  const [runnerModel, setRunnerModel] = useState(detail.session.runnerModel ?? "");
   const [autopilot, setAutopilot] = useState(Boolean(detail.session.autopilot));
   const [runnerSaving, setRunnerSaving] = useState(false);
   useEffect(() => {
     setRunnerDir(detail.session.runnerTargetDir ?? "");
     setRunnerExecutor(detail.session.runnerExecutor ?? "cursor");
+    setRunnerModel(detail.session.runnerModel ?? "");
     setAutopilot(Boolean(detail.session.autopilot));
-  }, [detail.session.id, detail.session.runnerTargetDir, detail.session.runnerExecutor, detail.session.autopilot]);
+  }, [
+    detail.session.id,
+    detail.session.runnerTargetDir,
+    detail.session.runnerExecutor,
+    detail.session.runnerModel,
+    detail.session.autopilot,
+  ]);
   const executorLabel = executorDisplayName(runnerExecutor);
 
   async function mutateLedger(nextLedger: StrategyLedger, doneMsg: string) {
@@ -1863,6 +1908,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             runnerStatus={runnerStatus}
             selectedDir={runnerDir}
             selectedExecutor={runnerExecutor}
+            selectedModel={runnerModel}
             saving={runnerSaving}
             onStatusLoaded={setRunnerStatus}
             onChangeDir={async (nextDir) => {
@@ -1886,15 +1932,35 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             }}
             onChangeExecutor={async (nextExec) => {
               setRunnerExecutor(nextExec);
+              setRunnerModel("");
               setRunnerSaving(true);
               try {
                 const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
                   method: "PATCH",
                   headers: { "content-type": "application/json" },
-                  body: JSON.stringify({ runnerExecutor: nextExec }),
+                  body: JSON.stringify({ runnerExecutor: nextExec, runnerModel: "" }),
                 });
                 if (res.ok) {
-                  setToast({ key: Date.now(), text: `執行引擎已切為 ${nextExec}` });
+                  setToast({ key: Date.now(), text: `執行引擎已切為 ${executorDisplayName(nextExec)}` });
+                }
+              } finally {
+                setRunnerSaving(false);
+              }
+            }}
+            onChangeModel={async (nextModel) => {
+              setRunnerModel(nextModel);
+              setRunnerSaving(true);
+              try {
+                const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
+                  method: "PATCH",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ runnerModel: nextModel }),
+                });
+                if (res.ok) {
+                  setToast({
+                    key: Date.now(),
+                    text: nextModel ? `本機執行模型已鎖定：${nextModel}` : "本機執行模型已切回預設",
+                  });
                 }
               } finally {
                 setRunnerSaving(false);
@@ -2352,10 +2418,12 @@ function LocalRunnerBar(props: {
   runnerStatus: LocalRunnerStatus | null;
   selectedDir: string;
   selectedExecutor: RunnerExecutorId;
+  selectedModel: string;
   saving: boolean;
   onStatusLoaded: (s: LocalRunnerStatus) => void;
   onChangeDir: (dir: string) => void;
   onChangeExecutor: (exec: RunnerExecutorId) => void;
+  onChangeModel: (model: string) => void;
   onOpenApiConnect?: () => void;
   onCopiedCmd: () => void;
 }) {
@@ -2364,10 +2432,12 @@ function LocalRunnerBar(props: {
     runnerStatus,
     selectedDir,
     selectedExecutor,
+    selectedModel,
     saving,
     onStatusLoaded,
     onChangeDir,
     onChangeExecutor,
+    onChangeModel,
     onOpenApiConnect,
     onCopiedCmd,
   } = props;
@@ -2503,6 +2573,38 @@ function LocalRunnerBar(props: {
                   : `${ex.label}（${ex.mode === "cli" ? "⚡ 全自動" : "📥 信箱"}）`}
               </option>
             ))}
+          </select>
+        </label>
+        <label className="strategy-runner-field">
+          <span>🧠</span>
+          <select
+            value={selectedModel}
+            disabled={saving}
+            aria-label="本機執行模型"
+            title="指定本機執行引擎使用的模型（派工時自動帶入 --model，可選低階省點模型）"
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === "__custom__") {
+                const entered = window.prompt(
+                  `請輸入 ${executorDisplayName(selectedExecutor)} 要使用的模型代號（留空恢復預設）：`,
+                  selectedModel,
+                );
+                if (entered !== null) onChangeModel(entered.trim());
+                return;
+              }
+              onChangeModel(v);
+            }}
+          >
+            {(EXECUTOR_MODEL_PRESETS[selectedExecutor] ?? []).map((opt) => (
+              <option key={opt.value || "__default__"} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+            {selectedModel &&
+            !(EXECUTOR_MODEL_PRESETS[selectedExecutor] ?? []).some((o) => o.value === selectedModel) ? (
+              <option value={selectedModel}>{selectedModel}（自訂）</option>
+            ) : null}
+            <option value="__custom__">✏️ 自訂模型代號…</option>
           </select>
         </label>
         {runnerStatus?.online && selectedExecInfo?.id === "alloyflux" ? (

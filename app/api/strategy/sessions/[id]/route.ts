@@ -109,6 +109,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const runnerExecutor = isValidRunnerExecutor(session.meta?.runnerExecutor)
     ? session.meta.runnerExecutor
     : "cursor";
+  const runnerModel =
+    typeof session.meta?.runnerModel === "string" ? session.meta.runnerModel : "";
   const autopilot = Boolean(session.meta?.autopilot);
   return Response.json({
     session: {
@@ -116,6 +118,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       suggestedAsks,
       runnerTargetDir,
       runnerExecutor,
+      runnerModel,
       autopilot,
     },
     dossier: threadOnly
@@ -158,12 +161,14 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     mode?: string;
     runnerTargetDir?: string;
     runnerExecutor?: string;
+    runnerModel?: string;
     autopilot?: boolean;
   };
 
   if (
     body.runnerTargetDir !== undefined ||
     body.runnerExecutor !== undefined ||
+    body.runnerModel !== undefined ||
     typeof body.autopilot === "boolean"
   ) {
     if (body.runnerExecutor !== undefined && !isValidRunnerExecutor(body.runnerExecutor)) {
@@ -180,6 +185,9 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     }
     if (body.runnerExecutor !== undefined) {
       nextMeta.runnerExecutor = body.runnerExecutor;
+    }
+    if (body.runnerModel !== undefined) {
+      nextMeta.runnerModel = String(body.runnerModel).trim().slice(0, 80);
     }
     const patchPatch: { meta: Record<string, unknown>; autoDispatch?: boolean } = { meta: nextMeta };
     if (typeof body.autopilot === "boolean") {
@@ -199,6 +207,8 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
             runnerExecutor: isValidRunnerExecutor(updated.meta?.runnerExecutor)
               ? updated.meta.runnerExecutor
               : "cursor",
+            runnerModel:
+              typeof updated.meta?.runnerModel === "string" ? updated.meta.runnerModel : "",
             autopilot: Boolean(updated.meta?.autopilot),
           }
         : null,

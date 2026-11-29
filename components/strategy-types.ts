@@ -119,6 +119,7 @@ export interface StrategySessionBrief {
   pauseState?: PauseState;
   runnerTargetDir?: string;
   runnerExecutor?: RunnerExecutorId;
+  runnerModel?: string;
   autopilot?: boolean;
   updatedAt: number;
 }
