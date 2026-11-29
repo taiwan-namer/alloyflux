@@ -843,74 +843,137 @@ export async function listUserApiKeys(userId: string): Promise<UserApiKeyPublic[
     .all(userId)) as unknown as UserApiKeyPublic[];
 }
 
-/** 新增一把金鑰；完整 apiKey 只在建立當下回傳一次 */
+export async function syncLegacyUserApiKey(
+  userId: string,
+  apiKey: string,
+  keyHint: string,
+): Promise<void> {
+  await db()
+    .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
+    .run(apiKey, keyHint, userId);
+}
+
+/** 新增一把金鑰；單次原子 CTE 查詢完成驗證與寫入，完整 apiKey 只在建立當下回傳一次 */
 export async function createUserApiKey(
   userId: string,
   label?: string,
+  opts?: { deferLegacySync?: boolean },
 ): Promise<UserApiKeyPublic & { apiKey: string }> {
-  const count = Number(
-    (
-      (await db().prepare("SELECT COUNT(*) AS n FROM user_api_keys WHERE user_id = ?").get(userId)) as {
-        n: number | string;
-      }
-    ).n,
-  );
-  if (count >= MAX_USER_API_KEYS) {
-    throw Object.assign(new Error(`每位使用者最多 ${MAX_USER_API_KEYS} 把 API Key`), { status: 400 });
-  }
-  const user = (await db().prepare("SELECT id FROM users WHERE id = ?").get(userId)) as { id: string } | undefined;
-  if (!user) throw Object.assign(new Error("找不到使用者"), { status: 404 });
-
   const id = newId();
   const apiKey = `sk_live_${randomToken(24)}`;
   const keyHint = hintOf(apiKey);
   const now = Date.now();
-  const safeLabel = (label?.trim() || `金鑰 ${count + 1}`).slice(0, 40);
-  await db()
+  const customLabel = (label?.trim() || "").slice(0, 40);
+
+  const row = (await db()
     .prepare(
-      `INSERT INTO user_api_keys (id, user_id, label, api_key, key_hint, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `WITH u AS (
+         SELECT id FROM users WHERE id = ?
+       ),
+       c AS (
+         SELECT COUNT(*)::int AS n FROM user_api_keys WHERE user_id = ?
+       ),
+       ins AS (
+         INSERT INTO user_api_keys (id, user_id, label, api_key, key_hint, created_at)
+         SELECT
+           ?::text,
+           u.id,
+           CASE WHEN ?::text <> '' THEN ?::text ELSE '金鑰 ' || (c.n + 1)::text END,
+           ?::text,
+           ?::text,
+           ?::bigint
+         FROM u, c
+         WHERE c.n < ?::int
+         RETURNING id, label, key_hint AS "keyHint", created_at AS "createdAt"
+       )
+       SELECT
+         (SELECT id FROM u) AS user_exists,
+         (SELECT n FROM c) AS key_count,
+         (SELECT id FROM ins) AS id,
+         (SELECT label FROM ins) AS label,
+         (SELECT "keyHint" FROM ins) AS "keyHint",
+         (SELECT "createdAt" FROM ins) AS "createdAt"`,
     )
-    .run(id, userId, safeLabel, apiKey, keyHint, now);
+    .get(
+      userId,
+      userId,
+      id,
+      customLabel,
+      customLabel,
+      apiKey,
+      keyHint,
+      now,
+      MAX_USER_API_KEYS,
+    )) as
+    | {
+        user_exists: string | null;
+        key_count: number | string;
+        id: string | null;
+        label: string | null;
+        keyHint: string | null;
+        createdAt: number | string | null;
+      }
+    | undefined;
 
-  // 同步舊欄位：若 users.api_key 已空或仍是預設，維持一筆可查的相容值
-  await db()
-    .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
-    .run(apiKey, keyHint, userId);
+  if (!row?.user_exists) {
+    throw Object.assign(new Error("找不到使用者"), { status: 404 });
+  }
+  if (!row.id) {
+    throw Object.assign(new Error(`每位使用者最多 ${MAX_USER_API_KEYS} 把 API Key`), { status: 400 });
+  }
 
-  return { id, label: safeLabel, keyHint, createdAt: now, apiKey };
+  if (!opts?.deferLegacySync) {
+    await syncLegacyUserApiKey(userId, apiKey, keyHint);
+  }
+
+  return {
+    id: row.id,
+    label: String(row.label ?? (customLabel || `金鑰 ${Number(row.key_count) + 1}`)),
+    keyHint: String(row.keyHint ?? keyHint),
+    createdAt: Number(row.createdAt ?? now),
+    apiKey,
+  };
 }
 
-/** 刪除指定金鑰（立即失效）；不可刪他人金鑰 */
-export async function deleteUserApiKey(userId: string, keyId: string): Promise<boolean> {
-  const row = (await db()
-    .prepare("SELECT id, api_key FROM user_api_keys WHERE id = ? AND user_id = ?")
-    .get(keyId, userId)) as { id: string; api_key: string } | undefined;
-  if (!row) return false;
-
-  await db().prepare("DELETE FROM user_api_keys WHERE id = ? AND user_id = ?").run(keyId, userId);
-
-  // 若刪掉的是 users.api_key 指向的那把，改指到剩餘最新一把或寫入撤銷占位
+export async function syncLegacyUserApiKeyAfterDelete(
+  userId: string,
+  deletedApiKey: string,
+): Promise<void> {
   const primary = (await db().prepare("SELECT api_key FROM users WHERE id = ?").get(userId)) as
     | { api_key: string }
     | undefined;
-  if (primary?.api_key === row.api_key) {
-    const next = (await db()
-      .prepare(
-        `SELECT api_key, key_hint FROM user_api_keys WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
-      )
-      .get(userId)) as { api_key: string; key_hint: string } | undefined;
-    if (next) {
-      await db()
-        .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
-        .run(next.api_key, next.key_hint, userId);
-    } else {
-      // 不以 sk_ 開頭，避免被 findUserByApiKey 誤當成有效金鑰
-      const placeholder = `revoked_${randomToken(20)}`;
-      await db()
-        .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
-        .run(placeholder, "已全部撤銷", userId);
-    }
+  if (primary?.api_key !== deletedApiKey) return;
+  const next = (await db()
+    .prepare(
+      `SELECT api_key, key_hint FROM user_api_keys WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
+    )
+    .get(userId)) as { api_key: string; key_hint: string } | undefined;
+  if (next) {
+    await db()
+      .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
+      .run(next.api_key, next.key_hint, userId);
+  } else {
+    // 不以 sk_ 開頭，避免被 findUserByApiKey 誤當成有效金鑰
+    const placeholder = `revoked_${randomToken(20)}`;
+    await db()
+      .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
+      .run(placeholder, "已全部撤銷", userId);
   }
-  return true;
+}
+
+/** 刪除指定金鑰（立即失效）；單次 DELETE RETURNING 完成，不可刪他人金鑰 */
+export async function deleteUserApiKey(
+  userId: string,
+  keyId: string,
+  opts?: { deferLegacySync?: boolean },
+): Promise<{ deleted: boolean; deletedApiKey?: string }> {
+  const row = (await db()
+    .prepare("DELETE FROM user_api_keys WHERE id = ? AND user_id = ? RETURNING api_key")
+    .get(keyId, userId)) as { api_key: string } | undefined;
+  if (!row) return { deleted: false };
+
+  if (!opts?.deferLegacySync) {
+    await syncLegacyUserApiKeyAfterDelete(userId, row.api_key);
+  }
+  return { deleted: true, deletedApiKey: row.api_key };
 }

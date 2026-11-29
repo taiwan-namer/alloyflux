@@ -1,21 +1,32 @@
-import { jsonError, requireUser } from "@/lib/auth";
+import { after } from "next/server";
+import { jsonError, requireSessionUserId } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
-import { deleteUserApiKey, listUserApiKeys } from "@/lib/store";
+import { deleteUserApiKey, syncLegacyUserApiKeyAfterDelete } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 
-/** 刪除／撤銷指定金鑰（立即失效） */
+/** 刪除／撤銷指定金鑰（立即失效，單次 DB 往返完成） */
 export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
   try {
-    const user = await requireUser(req);
+    const userId = requireSessionUserId(req);
     const { id } = await ctx.params;
     if (!id?.trim()) return Response.json({ error: "缺少金鑰 id" }, { status: 400 });
-    const ok = await deleteUserApiKey(user.id, id.trim());
-    if (!ok) return Response.json({ error: "找不到金鑰或無權限" }, { status: 404 });
+    const res = await deleteUserApiKey(userId, id.trim(), { deferLegacySync: true });
+    if (!res.deleted) return Response.json({ error: "找不到金鑰或無權限" }, { status: 404 });
+    if (res.deletedApiKey) {
+      const deletedApiKey = res.deletedApiKey;
+      after(async () => {
+        try {
+          await syncLegacyUserApiKeyAfterDelete(userId, deletedApiKey);
+        } catch {
+          /* ignore legacy sync failure */
+        }
+      });
+    }
     return Response.json(
-      { ok: true, keys: await listUserApiKeys(user.id) },
+      { ok: true, deletedId: id.trim() },
       {
         headers: {
           "Cache-Control": "no-store, no-cache, must-revalidate",

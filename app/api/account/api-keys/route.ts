@@ -1,6 +1,7 @@
-import { jsonError, requireUser } from "@/lib/auth";
+import { after } from "next/server";
+import { jsonError, requireSessionUserId } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
-import { createUserApiKey, listUserApiKeys } from "@/lib/store";
+import { createUserApiKey, listUserApiKeys, syncLegacyUserApiKey } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 
@@ -9,9 +10,9 @@ export async function GET(req: Request) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
   try {
-    const user = await requireUser(req);
+    const userId = requireSessionUserId(req);
     return Response.json(
-      { keys: await listUserApiKeys(user.id) },
+      { keys: await listUserApiKeys(userId) },
       {
         headers: {
           "Cache-Control": "no-store, no-cache, must-revalidate",
@@ -24,14 +25,21 @@ export async function GET(req: Request) {
   }
 }
 
-/** 新增一把金鑰；回應含完整 apiKey（僅此一次） */
+/** 新增一把金鑰；回應含完整 apiKey（僅此一次），單次 DB 往返完成 */
 export async function POST(req: Request) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
   try {
-    const user = await requireUser(req);
+    const userId = requireSessionUserId(req);
     const body = (await req.json().catch(() => ({}))) as { label?: string };
-    const created = await createUserApiKey(user.id, body.label);
+    const created = await createUserApiKey(userId, body.label, { deferLegacySync: true });
+    after(async () => {
+      try {
+        await syncLegacyUserApiKey(userId, created.apiKey, created.keyHint);
+      } catch {
+        /* ignore legacy sync failure */
+      }
+    });
     return Response.json(
       {
         key: {
@@ -41,7 +49,6 @@ export async function POST(req: Request) {
           createdAt: created.createdAt,
         },
         apiKey: created.apiKey,
-        keys: await listUserApiKeys(user.id),
       },
       {
         headers: {

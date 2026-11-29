@@ -3176,7 +3176,11 @@ export default function ChatPage() {
         setRedeemMsg(data.error ?? "新增金鑰失敗");
         return;
       }
-      setApiKeys(Array.isArray(data.keys) ? data.keys : []);
+      if (Array.isArray(data.keys)) {
+        setApiKeys(data.keys);
+      } else if (data.key && typeof data.key === "object") {
+        setApiKeys((prev) => [data.key, ...prev.filter((k) => k.id !== data.key.id)]);
+      }
       setFreshApiKey(String(data.apiKey ?? ""));
       setApiKeyLabel("");
       setRedeemMsg("已新增金鑰，請立即複製保存（之後只會顯示末四碼）");
@@ -3201,7 +3205,11 @@ export default function ChatPage() {
         setRedeemMsg(data.error ?? "刪除金鑰失敗");
         return;
       }
-      setApiKeys(Array.isArray(data.keys) ? data.keys : []);
+      if (Array.isArray(data.keys)) {
+        setApiKeys(data.keys);
+      } else {
+        setApiKeys((prev) => prev.filter((k) => k.id !== id));
+      }
       if (freshApiKey) setFreshApiKey(null);
       setRedeemMsg(`已刪除金鑰 ${hint}`);
     } catch (e) {

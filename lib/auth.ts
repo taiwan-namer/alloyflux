@@ -238,6 +238,13 @@ export async function getSessionUser(req: Request): Promise<User | null> {
   return findUserById(userId);
 }
 
+export function requireSessionUserId(req: Request): string {
+  const token = readCookie(req, SESSION_COOKIE);
+  const userId = token ? parseSessionToken(token) : null;
+  if (!userId) throw Object.assign(new Error("請先登入"), { status: 401 });
+  return userId;
+}
+
 export async function requireUser(req: Request): Promise<User> {
   const u = await getSessionUser(req);
   if (!u) throw Object.assign(new Error("請先登入"), { status: 401 });
