@@ -4767,6 +4767,11 @@ th {
   font-size: 12px;
 }
 
+.strategy-quick-roster-bar {
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.015);
+}
+
 .strategy-runner-dot {
   font-weight: 600;
   opacity: 0.78;

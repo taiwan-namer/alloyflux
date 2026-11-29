@@ -4097,6 +4097,19 @@ export default function ChatPage() {
                   >
                     🧠 記憶與語氣
                   </button>
+                  <button
+                    type="button"
+                    className="ghost memory-entry-btn"
+                    onClick={() => {
+                      setAccountOpen(true);
+                      setTimeout(() => {
+                        apiConnectSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                      }, 90);
+                    }}
+                    title="開啟 API 金鑰與本機代理連線設定"
+                  >
+                    🔌 API 連線
+                  </button>
                   <span className="row" style={{ gap: 10 }}>
                   <Link href="/vendor">算力節點夥伴 →</Link>
                   {authUser.isAdmin && <Link href="/admin">管理後台 →</Link>}
@@ -4760,6 +4773,20 @@ export default function ChatPage() {
           <div className="strategy-room-topbar">
             <div className="strategy-room-topbar-left">
               <strong className="strategy-room-title">載入會議室…</strong>
+            </div>
+            <div className="strategy-room-topbar-actions">
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => {
+                  setAccountOpen(true);
+                  setTimeout(() => {
+                    apiConnectSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }, 90);
+                }}
+              >
+                🔌 API 連線
+              </button>
             </div>
           </div>
           <div className="strategy-room-body">

@@ -197,21 +197,19 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     }
     const ok = await updateStrategySession(auth.user.id, id, patchPatch);
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
-    const updated = await getStrategySession(auth.user.id, id);
     return Response.json({
-      session: updated
-        ? {
-            ...updated,
-            runnerTargetDir:
-              typeof updated.meta?.runnerTargetDir === "string" ? updated.meta.runnerTargetDir : "",
-            runnerExecutor: isValidRunnerExecutor(updated.meta?.runnerExecutor)
-              ? updated.meta.runnerExecutor
-              : "cursor",
-            runnerModel:
-              typeof updated.meta?.runnerModel === "string" ? updated.meta.runnerModel : "",
-            autopilot: Boolean(updated.meta?.autopilot),
-          }
-        : null,
+      session: {
+        ...cur,
+        ...(patchPatch.autoDispatch !== undefined ? { autoDispatch: patchPatch.autoDispatch } : {}),
+        meta: nextMeta,
+        runnerTargetDir:
+          typeof nextMeta.runnerTargetDir === "string" ? nextMeta.runnerTargetDir : "",
+        runnerExecutor: isValidRunnerExecutor(nextMeta.runnerExecutor)
+          ? nextMeta.runnerExecutor
+          : "cursor",
+        runnerModel: typeof nextMeta.runnerModel === "string" ? nextMeta.runnerModel : "",
+        autopilot: Boolean(nextMeta.autopilot),
+      },
     });
   }
 

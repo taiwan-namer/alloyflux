@@ -1512,6 +1512,22 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     setMemberDraft(ensureOneLead(list.map((m) => ({ ...m }))));
   }
 
+  async function quickChangeLeadModel(nextModelId: string) {
+    if (!nextModelId) return;
+    const currentRoster = memberDraft.length ? memberDraft : detail.session.models ?? [];
+    const base = ensureOneLead(currentRoster);
+    const nextModels = base.map((m) => (m.role === "lead" ? { ...m, modelId: nextModelId } : m));
+    setMemberDraft(nextModels);
+    const ok = await onPatchSessionMeta({
+      models: nextModels,
+      templateId: activeTemplateId,
+    });
+    if (ok) {
+      const label = models.find((o) => o.id === nextModelId)?.label ?? nextModelId;
+      setToast({ key: Date.now(), text: `主導模型已切為 ${label}` });
+    }
+  }
+
   async function saveMeta() {
     const modelsOk = ensureOneLead(memberDraft);
     if (modelsOk.length < 1 || modelsOk.length > 4) {
@@ -1981,6 +1997,60 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
               })
             }
           />
+          <div className="strategy-runner-bar strategy-quick-roster-bar" role="region" aria-label="範本與主導模型快選">
+            <label className="strategy-runner-field">
+              <span>📋 範本</span>
+              <select
+                value={activeTemplateId}
+                disabled={streaming}
+                title={activeTemplate?.description || "選擇會議室 SOP 範本"}
+                onChange={(e) => void changeTemplate(e.target.value)}
+              >
+                {templates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="strategy-runner-field">
+              <span>👑 主導</span>
+              <select
+                value={
+                  (memberDraft.find((m) => m.role === "lead") ??
+                    (detail.session.models ?? []).find((m) => m.role === "lead"))?.modelId ?? ""
+                }
+                disabled={streaming}
+                title="一鍵更換會議室主導模型（立即生效）"
+                onChange={(e) => void quickChangeLeadModel(e.target.value)}
+              >
+                {models
+                  .filter(
+                    (o) =>
+                      o.available ||
+                      o.id ===
+                        (memberDraft.find((m) => m.role === "lead") ??
+                          (detail.session.models ?? []).find((m) => m.role === "lead"))?.modelId,
+                  )
+                  .map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.label}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              👥 共 {(memberDraft.length ? memberDraft : detail.session.models ?? []).length} 位成員
+            </span>
+            <button
+              type="button"
+              className={`ghost strategy-runner-cmd-btn${settingsOpen ? " is-active" : ""}`}
+              disabled={streaming}
+              onClick={() => setSettingsOpen((v) => !v)}
+            >
+              {settingsOpen ? "收合詳細成員" : "⚙️ 編輯成員／顧問"}
+            </button>
+          </div>
           <RoadmapMiniBar
             ledger={detail.ledger ?? null}
             drawerOpen={drawerOpen}
@@ -2569,7 +2639,6 @@ function LocalRunnerBar(props: {
           <span>📁</span>
           <select
             value={selectedDir}
-            disabled={saving}
             title={selectedDir || "選擇本機專案資料夾"}
             onChange={(e) => onChangeDir(e.target.value)}
           >
@@ -2588,7 +2657,6 @@ function LocalRunnerBar(props: {
           <span>⚙️</span>
           <select
             value={selectedExecutor}
-            disabled={saving}
             aria-label="執行引擎"
             title="選擇收到派工指令的本機執行工具"
             onChange={(e) => onChangeExecutor(e.target.value as RunnerExecutorId)}
@@ -2606,7 +2674,6 @@ function LocalRunnerBar(props: {
           <span>🧠</span>
           <select
             value={selectedModel}
-            disabled={saving}
             aria-label="本機執行模型"
             title="指定本機執行引擎使用的模型（派工時自動帶入 --model，可選低階省點模型）"
             onChange={(e) => {
