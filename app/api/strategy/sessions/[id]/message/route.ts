@@ -139,7 +139,7 @@ function leanSopBlock(execLabel = "Cursor"): string {
 5. 使用者要求復盤時，再總結得失。
 訊息交付是正常工作：要 ${execLabel} 不跑命令、只用訊息回覆時，照樣下一條可驗收指令；${execLabel} 回訊息後會議繼續。禁止自行寫停止派工／結束本輪／hold／中斷會議／等使用者恢復；真正暫停只能由發起人在網頁按暫停。同一缺口不要連發多次「再回一次訊息」。
 禁止：要求原始碼或拆段上傳；擴大範圍（新點子寫在 reply 的「建議清單」，不要下成指令）；只為了確認而要求額外報告。只有 git push／vercel --prod／部署到正式／正式資料庫寫入寫成「待發起人批准」；本機改碼與測試不要暫扣。
-reply 控制在 800 字內。你擁有完整路線圖管理權限，可用 ledgerOps（add／update／remove／reorder／setStatus／setCurrent／complete）維護右邊路線圖。`;
+reply 控制在 800 字內。你擁有完整路線圖管理權限，改右邊路線圖必須在 JSON 輸出 ledgerOps 陣列，格式：[{"op":"add","id":"P1","title":"…"},{"op":"update","id":"P1","title":"…","note":"…"},{"op":"remove","id":"P2","reason":"…"},{"op":"clear","reason":"…"},{"op":"reorder","ids":["P1","P2"]},{"op":"setStatus","id":"P1","status":"todo|in_progress|parked|blocked|done"},{"op":"setCurrent","id":"P1"},{"op":"complete","id":"P1","conclusion":"…"}]（只寫文字不輸出 ledgerOps 不會生效）。`;
 }
 
 function jsonOnlySystem(template: StrategyTemplate, lean: boolean, execLabel = "Cursor"): string {
