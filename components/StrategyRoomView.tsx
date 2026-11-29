@@ -102,6 +102,7 @@ export type StrategyRoomViewProps = {
     models?: StrategyMemberConfig[];
     templateId?: string;
   }) => Promise<boolean>;
+  onOpenApiConnect?: () => void;
   wsMemorySaving?: boolean;
 };
 
@@ -349,6 +350,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     onSyncPatch,
     onOlderMessages,
     onPatchSessionMeta,
+    onOpenApiConnect,
     wsMemorySaving,
   } = props;
 
@@ -1800,10 +1802,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                 setRunnerSaving(false);
               }
             }}
+            onOpenApiConnect={onOpenApiConnect}
             onCopiedCmd={() =>
               setToast({
                 key: Date.now(),
-                text: "已複製本機代理啟動指令（貼進 PowerShell 填入 API Key 即可常駐）",
+                text: "已複製本機代理啟動指令（貼進終端機填入 API Key 即可常駐）",
               })
             }
           />
@@ -2243,6 +2246,7 @@ function LocalRunnerBar(props: {
   onStatusLoaded: (s: LocalRunnerStatus) => void;
   onChangeDir: (dir: string) => void;
   onChangeExecutor: (exec: RunnerExecutorId) => void;
+  onOpenApiConnect?: () => void;
   onCopiedCmd: () => void;
 }) {
   const {
@@ -2254,6 +2258,7 @@ function LocalRunnerBar(props: {
     onStatusLoaded,
     onChangeDir,
     onChangeExecutor,
+    onOpenApiConnect,
     onCopiedCmd,
   } = props;
 
@@ -2344,7 +2349,16 @@ function LocalRunnerBar(props: {
           ))}
         </select>
       </label>
-      {!runnerStatus?.online ? (
+      {onOpenApiConnect ? (
+        <button
+          type="button"
+          className="ghost strategy-runner-cmd-btn"
+          title="開啟 API 金鑰與本機代理連線設定"
+          onClick={onOpenApiConnect}
+        >
+          {runnerStatus?.online ? "🔌 API 連線設定" : "🔌 API 連線"}
+        </button>
+      ) : !runnerStatus?.online ? (
         <button type="button" className="ghost strategy-runner-cmd-btn" onClick={() => void copyStartCommand()}>
           複製本機啟動指令
         </button>

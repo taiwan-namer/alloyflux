@@ -1493,6 +1493,8 @@ export default function ChatPage() {
   const [apiKeys, setApiKeys] = useState<ApiKeyRow[]>([]);
   const [apiKeyLabel, setApiKeyLabel] = useState("");
   const [freshApiKey, setFreshApiKey] = useState<string | null>(null);
+  const [runnerCustomRoot, setRunnerCustomRoot] = useState("");
+  const apiConnectSectionRef = useRef<HTMLDivElement>(null);
   const [apiKeysBusy, setApiKeysBusy] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -4735,6 +4737,12 @@ export default function ChatPage() {
           onSyncPatch={handleSyncPatch}
           onOlderMessages={handleOlderMessages}
           onPatchSessionMeta={patchStrategySessionMeta}
+          onOpenApiConnect={() => {
+            setAccountOpen(true);
+            setTimeout(() => {
+              apiConnectSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+            }, 90);
+          }}
           wsMemorySaving={wsMemorySaving}
         />
       ) : viewMode !== "chat" && strategyBusy ? (
@@ -5071,7 +5079,7 @@ export default function ChatPage() {
               {redeemMsg && <p className="muted" style={{ fontSize: 12 }}>{redeemMsg}</p>}
             </div>
 
-            <div className="modal-section">
+            <div className="modal-section" ref={apiConnectSectionRef}>
               <h3>2. Cursor / 第三方工具 API Key</h3>
               <p className="muted" style={{ fontSize: 12, lineHeight: 1.55, marginTop: 0 }}>
                 Base URL：<code>{apiBase}</code>
@@ -5154,7 +5162,13 @@ export default function ChatPage() {
               {(() => {
                 const runnerOrigin = apiBase.replace(/\/api\/v1\/?$/, "");
                 const keyVal = freshApiKey || "sk_live_你的金鑰";
-                const cmdText = `node -e "fetch('${runnerOrigin}/alloyflux-runner.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('alloyflux-runner.mjs',t))"\nnode alloyflux-runner.mjs --key=${keyVal}`;
+                const customRoot = runnerCustomRoot.trim();
+                const rootsArg = customRoot
+                  ? /\s/.test(customRoot)
+                    ? ` --roots="${customRoot}"`
+                    : ` --roots=${customRoot}`
+                  : "";
+                const cmdText = `node -e "fetch('${runnerOrigin}/alloyflux-runner.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('alloyflux-runner.mjs',t))"\nnode alloyflux-runner.mjs --key=${keyVal}${rootsArg}`;
                 return (
                   <div
                     style={{
@@ -5177,6 +5191,23 @@ export default function ChatPage() {
                         "點上方「新增金鑰」後會自動填入真實密鑰；同一組指令在 CMD、PowerShell、Cursor、Antigravity 終端機皆可直接貼上。"
                       )}
                     </p>
+                    <label
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        marginBottom: 8,
+                        fontSize: 12,
+                      }}
+                    >
+                      <span className="muted">📁 自訂專案資料夾路徑（選填；留空會自動偵測目前與常見專案目錄）</span>
+                      <input
+                        type="text"
+                        value={runnerCustomRoot}
+                        placeholder="例如：D:\Projects 或 C:\Users\你的名稱\MyProjects"
+                        onChange={(e) => setRunnerCustomRoot(e.target.value)}
+                      />
+                    </label>
                     <pre
                       style={{
                         margin: 0,
