@@ -940,7 +940,7 @@ async function handleInstruction(item, executors) {
   }
   if (executor === "codex" && execInfo?.mode === "cli") {
     log(`[codex] executing in ${cwd}${modelTag}...`);
-    const args = model ? ["exec", "-m", model, "-"] : ["exec", "-"];
+    const args = model ? ["exec", "--full-auto", "-m", model, "-"] : ["exec", "--full-auto", "-"];
     const res = await runCliCapture("codex", args, cwd, text);
     logCliResult("codex", res);
     await markDoneAndReport(item, "codex", cwd, res);
@@ -948,7 +948,9 @@ async function handleInstruction(item, executors) {
   }
   if (executor === "claude" && execInfo?.mode === "cli") {
     log(`[claude] executing in ${cwd}${modelTag}...`);
-    const args = model ? ["--model", model, "-p"] : ["-p"];
+    const args = model
+      ? ["--permission-mode", "acceptEdits", "--model", model, "-p"]
+      : ["--permission-mode", "acceptEdits", "-p"];
     const res = await runCliCapture("claude", args, cwd, text);
     logCliResult("claude", res);
     await markDoneAndReport(item, "claude", cwd, res);
@@ -956,7 +958,9 @@ async function handleInstruction(item, executors) {
   }
   if (executor === "cursor" && execInfo?.mode === "cli") {
     log(`[cursor-agent] executing in ${cwd}${modelTag}...`);
-    const args = model ? ["--model", model, "-p", text] : ["-p", text];
+    const args = model
+      ? ["--trust", "-f", "--model", model, "-p", text]
+      : ["--trust", "-f", "-p", text];
     const res = await runCliCapture("cursor-agent", args, cwd);
     logCliResult("cursor-agent", res);
     await markDoneAndReport(item, "cursor", cwd, res);
@@ -964,7 +968,9 @@ async function handleInstruction(item, executors) {
   }
   if (executor === "antigravity" && execInfo?.mode === "cli") {
     log(`[agy] executing in ${cwd}${modelTag}...`);
-    const args = model ? ["--model", model, "-p", text] : ["-p", text];
+    const args = model
+      ? ["--dangerously-skip-permissions", "--model", model, "-p", text]
+      : ["--dangerously-skip-permissions", "-p", text];
     const res = await runCliCapture("agy", args, cwd);
     logCliResult("agy", res);
     await markDoneAndReport(item, "antigravity", cwd, res);
