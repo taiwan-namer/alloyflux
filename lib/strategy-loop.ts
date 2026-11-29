@@ -2668,28 +2668,38 @@ export async function deleteStrategyTemplate(id: string): Promise<{ ok: true } |
 
 /** 從模型回覆抽出 JSON 物件 */
 export function extractJsonObject(text: string): Record<string, unknown> | null {
-  const trimmed = text.trim();
-  try {
-    return JSON.parse(trimmed) as Record<string, unknown>;
-  } catch {
-    /* continue */
-  }
-  const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence?.[1]) {
+  const tryParseObj = (s: string): Record<string, unknown> | null => {
     try {
-      return JSON.parse(fence[1].trim()) as Record<string, unknown>;
-    } catch {
-      /* continue */
-    }
-  }
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    try {
-      return JSON.parse(trimmed.slice(start, end + 1)) as Record<string, unknown>;
+      const parsed = JSON.parse(s.trim());
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
     } catch {
       return null;
     }
+  };
+  const trimmed = text.trim();
+  const delim = "<<<STRATEGY_STATE_JSON>>>";
+  const delimIdx = trimmed.lastIndexOf(delim);
+  const target = delimIdx >= 0 ? trimmed.slice(delimIdx + delim.length).trim() : trimmed;
+
+  const direct = tryParseObj(target);
+  if (direct) return direct;
+
+  const fences = [...target.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let i = fences.length - 1; i >= 0; i--) {
+    const inner = fences[i]?.[1];
+    if (inner) {
+      const hit = tryParseObj(inner);
+      if (hit) return hit;
+    }
+  }
+
+  const start = target.indexOf("{");
+  const end = target.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    const hit = tryParseObj(target.slice(start, end + 1));
+    if (hit) return hit;
   }
   return null;
 }

@@ -905,14 +905,15 @@ async function handleJsonMode(opts: {
     });
   }
 
-  const stalledWithoutJson = Boolean(cutoff) && !extractJsonObject(tail.getJsonRaw() || answer);
+  const jsonRaw = tail.getJsonRaw();
+  const stalledWithoutJson = Boolean(cutoff) && !extractJsonObject(jsonRaw || answer);
   const structured = await finalizeTurn({
     authUserId,
     session,
     sessionId,
     dossier,
     contextChars: contextBlock.length,
-    answer,
+    answer: jsonRaw || answer,
     leadModelId: model.id,
     writeUser: false,
     content,
