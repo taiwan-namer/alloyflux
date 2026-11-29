@@ -57,14 +57,60 @@ function defaultRoots() {
   return out.length ? out : [cwd];
 }
 
+function findFolderByName(folderName) {
+  const target = folderName.trim().toLowerCase();
+  if (!target) return [];
+  const cwd = path.resolve(process.cwd());
+  const home = os.homedir();
+  const searchBases = [
+    cwd,
+    path.dirname(cwd),
+    home,
+    path.join(home, "MyProjects"),
+    path.join(home, "Projects"),
+    path.join(home, "projects"),
+    path.join(home, "Desktop"),
+    path.join(home, "Documents"),
+    path.join(home, "workspace"),
+    path.join(home, "code"),
+  ];
+  if (process.platform === "win32") {
+    for (const drive of ["C:\\", "D:\\", "E:\\"]) {
+      if (existsSync(drive)) searchBases.push(drive);
+    }
+  }
+  const found = [];
+  const seen = new Set();
+  const push = (p) => {
+    const resolved = path.resolve(p);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key) || !existsSync(resolved)) return;
+    seen.add(key);
+    found.push(resolved);
+  };
+  for (const base of searchBases) {
+    if (!existsSync(base)) continue;
+    if (path.basename(base).toLowerCase() === target) push(base);
+    const direct = path.join(base, folderName);
+    if (existsSync(direct)) push(direct);
+  }
+  return found;
+}
+
 const rawRoots = readArg("roots") || process.env.ALLOYFLUX_ROOTS || "";
+const rawFolder = readArg("folder") || "";
 const ROOTS = rawRoots
   ? rawRoots
       .split(/[;,]/)
       .map((s) => s.trim())
       .filter(Boolean)
       .map((s) => path.resolve(s))
-  : defaultRoots();
+  : rawFolder
+    ? (() => {
+        const hits = findFolderByName(rawFolder);
+        return hits.length ? hits : defaultRoots();
+      })()
+    : defaultRoots();
 
 const IGNORE_DIRS = new Set([
   "node_modules",

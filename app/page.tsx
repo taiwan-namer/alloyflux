@@ -1494,6 +1494,8 @@ export default function ChatPage() {
   const [apiKeyLabel, setApiKeyLabel] = useState("");
   const [freshApiKey, setFreshApiKey] = useState<string | null>(null);
   const [runnerCustomRoot, setRunnerCustomRoot] = useState("");
+  const [runnerPickedFolderName, setRunnerPickedFolderName] = useState("");
+  const runnerDirInputRef = useRef<HTMLInputElement>(null);
   const apiConnectSectionRef = useRef<HTMLDivElement>(null);
   const [apiKeysBusy, setApiKeysBusy] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -5163,12 +5165,35 @@ export default function ChatPage() {
                 const runnerOrigin = apiBase.replace(/\/api\/v1\/?$/, "");
                 const keyVal = freshApiKey || "sk_live_你的金鑰";
                 const customRoot = runnerCustomRoot.trim();
+                const pickedName = runnerPickedFolderName.trim();
                 const rootsArg = customRoot
                   ? /\s/.test(customRoot)
                     ? ` --roots="${customRoot}"`
                     : ` --roots=${customRoot}`
-                  : "";
+                  : pickedName
+                    ? /\s/.test(pickedName)
+                      ? ` --folder="${pickedName}"`
+                      : ` --folder=${pickedName}`
+                    : "";
                 const cmdText = `node -e "fetch('${runnerOrigin}/alloyflux-runner.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('alloyflux-runner.mjs',t))"\nnode alloyflux-runner.mjs --key=${keyVal}${rootsArg}`;
+                const pickFolder = async () => {
+                  const w = window as Window & {
+                    showDirectoryPicker?: () => Promise<{ name?: string }>;
+                  };
+                  if (typeof w.showDirectoryPicker === "function") {
+                    try {
+                      const handle = await w.showDirectoryPicker();
+                      if (handle?.name) {
+                        setRunnerPickedFolderName(handle.name);
+                        setRunnerCustomRoot("");
+                      }
+                      return;
+                    } catch {
+                      return;
+                    }
+                  }
+                  runnerDirInputRef.current?.click();
+                };
                 return (
                   <div
                     style={{
@@ -5191,23 +5216,54 @@ export default function ChatPage() {
                         "點上方「新增金鑰」後會自動填入真實密鑰；同一組指令在 CMD、PowerShell、Cursor、Antigravity 終端機皆可直接貼上。"
                       )}
                     </p>
-                    <label
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                        marginBottom: 8,
-                        fontSize: 12,
-                      }}
-                    >
-                      <span className="muted">📁 自訂專案資料夾路徑（選填；留空會自動偵測目前與常見專案目錄）</span>
-                      <input
-                        type="text"
-                        value={runnerCustomRoot}
-                        placeholder="例如：D:\Projects 或 C:\Users\你的名稱\MyProjects"
-                        onChange={(e) => setRunnerCustomRoot(e.target.value)}
-                      />
-                    </label>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 8, fontSize: 12 }}>
+                      <span className="muted">📁 選擇本機專案資料夾（點選即可，不用手打路徑；代理啟動時會自動定位）</span>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                        <button type="button" className="ghost" onClick={() => void pickFolder()}>
+                          📂 選擇資料夾
+                        </button>
+                        <input
+                          ref={runnerDirInputRef}
+                          type="file"
+                          style={{ display: "none" }}
+                          {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                          onChange={(e) => {
+                            const first = e.target.files?.[0] as (File & { webkitRelativePath?: string }) | undefined;
+                            const rel = first?.webkitRelativePath || "";
+                            const topName = rel.split("/")[0]?.trim() || "";
+                            if (topName) {
+                              setRunnerPickedFolderName(topName);
+                              setRunnerCustomRoot("");
+                            }
+                            e.target.value = "";
+                          }}
+                        />
+                        {pickedName ? (
+                          <span style={{ color: "#93c5fd", fontWeight: 600 }}>
+                            已選擇：{pickedName}
+                            <button
+                              type="button"
+                              className="ghost"
+                              style={{ marginLeft: 6, padding: "1px 6px", fontSize: 11 }}
+                              onClick={() => setRunnerPickedFolderName("")}
+                            >
+                              清除
+                            </button>
+                          </span>
+                        ) : (
+                          <input
+                            type="text"
+                            style={{ flex: 1, minWidth: 180 }}
+                            value={runnerCustomRoot}
+                            placeholder="或貼上完整路徑（選填，留空自動偵測）"
+                            onChange={(e) => {
+                              setRunnerCustomRoot(e.target.value);
+                              if (e.target.value.trim()) setRunnerPickedFolderName("");
+                            }}
+                          />
+                        )}
+                      </div>
+                    </div>
                     <pre
                       style={{
                         margin: 0,
