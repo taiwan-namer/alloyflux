@@ -384,6 +384,61 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   }, [detail.session.id, detail.session.runnerTargetDir, detail.session.runnerExecutor, detail.session.autopilot]);
   const executorLabel = executorDisplayName(runnerExecutor);
 
+  async function mutateLedger(nextLedger: StrategyLedger, doneMsg: string) {
+    setRunnerSaving(true);
+    try {
+      const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ledger: nextLedger }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setToast({ key: Date.now(), text: err.error || "更新路線圖失敗" });
+        return;
+      }
+      setToast({ key: Date.now(), text: doneMsg });
+      void onStreamCommittedRef.current(detail.session.id);
+      void syncPullRef.current(true);
+    } catch {
+      setToast({ key: Date.now(), text: "網路異常，更新路線圖失敗" });
+    } finally {
+      setRunnerSaving(false);
+    }
+  }
+
+  async function clearRoadmapAll() {
+    const cur = detail.ledger;
+    if (!cur || !cur.items?.length) return;
+    if (!confirm(`確定清空全部 ${cur.items.length} 個路線圖項目？（不會刪除程式、對話與報告）`)) return;
+    await mutateLedger(
+      {
+        ...cur,
+        items: [],
+        currentItemId: null,
+        currentPackage: null,
+      },
+      `已清空全部 ${cur.items.length} 個路線圖項目`,
+    );
+  }
+
+  async function deleteRoadmapItem(itemId: string, title: string) {
+    const cur = detail.ledger;
+    if (!cur) return;
+    const nextItems = (cur.items ?? [])
+      .filter((i) => i.id !== itemId)
+      .map((i) => (i.parentId === itemId ? { ...i, parentId: undefined } : i));
+    await mutateLedger(
+      {
+        ...cur,
+        items: nextItems,
+        currentItemId: cur.currentItemId === itemId ? null : cur.currentItemId,
+        currentPackage: cur.currentPackage?.itemId === itemId ? null : cur.currentPackage,
+      },
+      `已刪除路線圖項目 ${itemId}（${title}）`,
+    );
+  }
+
   async function toggleAutopilot(next: boolean) {
     setAutopilot(next);
     setRunnerSaving(true);
@@ -2062,10 +2117,12 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
               ledger={detail.ledger ?? null}
               sessionName={detail.session.name || "策略會議室"}
               forceOpenSeq={roadmapOpenSeq}
-              disabled={streaming || detail.session.status === "closed"}
+              disabled={streaming || runnerSaving || detail.session.status === "closed"}
               onApplyPrompt={(prompt) => {
                 applyChip(prompt);
               }}
+              onClearAll={() => void clearRoadmapAll()}
+              onDeleteItem={(id, title) => void deleteRoadmapItem(id, title)}
             />
 
             <div className="modal-section">
@@ -2623,12 +2680,16 @@ function LedgerRoadmapPanel({
   forceOpenSeq,
   disabled,
   onApplyPrompt,
+  onClearAll,
+  onDeleteItem,
 }: {
   ledger: StrategyLedger | null;
   sessionName: string;
   forceOpenSeq?: number;
   disabled?: boolean;
   onApplyPrompt: (prompt: string) => void;
+  onClearAll?: () => void;
+  onDeleteItem?: (id: string, title: string) => void;
 }) {
   const [filter, setFilter] = useState<RoadmapFilter>("all");
   const [copiedReport, setCopiedReport] = useState(false);
@@ -2709,9 +2770,22 @@ function LedgerRoadmapPanel({
             完成 {done}/{items.length}（{pct}%）
           </span>
         </div>
-        <button type="button" className="ghost strategy-roadmap-copy-btn" onClick={() => void copyReport()}>
-          {copiedReport ? "已複製 ✓" : "📋 複製報告"}
-        </button>
+        <div className="row" style={{ gap: 4 }}>
+          <button type="button" className="ghost strategy-roadmap-copy-btn" onClick={() => void copyReport()}>
+            {copiedReport ? "已複製 ✓" : "📋 複製報告"}
+          </button>
+          {items.length > 0 && onClearAll ? (
+            <button
+              type="button"
+              className="ghost strategy-roadmap-copy-btn"
+              disabled={disabled}
+              title="一鍵清空右側全部路線圖項目（不扣 Token）"
+              onClick={onClearAll}
+            >
+              🗑 清空
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {pkg ? (
@@ -2838,6 +2912,17 @@ function LedgerRoadmapPanel({
                         }
                       >
                         抽查驗收
+                      </button>
+                    ) : null}
+                    {onDeleteItem ? (
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={disabled}
+                        title={`刪除 ${item.id}（不扣 Token）`}
+                        onClick={() => onDeleteItem(item.id, item.title)}
+                      >
+                        ✕ 刪除
                       </button>
                     ) : null}
                   </div>

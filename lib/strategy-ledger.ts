@@ -507,6 +507,15 @@ function applyOps(ledger: StrategyLedger, opsRaw: unknown, now: number, events: 
       events.push(`專案簡介更新：${clip(brief.topic, 60)}`);
       continue;
     }
+    if (kind === "clear" || kind === "clearItems") {
+      const count = ledger.items.length;
+      ledger.items = [];
+      ledger.currentItemId = null;
+      ledger.currentPackage = null;
+      const reason = str(op.reason);
+      events.push(`清空全部路線圖項目（共 ${count} 項）${reason ? `（${clip(reason, 60)}）` : ""}`);
+      continue;
+    }
     if (kind === "reorder") {
       const rawIds = Array.isArray(op.ids) ? op.ids.map((x) => str(x)).filter(Boolean) : [];
       if (!rawIds.length) continue;
@@ -995,6 +1004,7 @@ export function ledgerProtocolBlock(executorLabel = "Cursor"): string {
    {"op":"add","id":"P1","title":"…","parentId":"…"},
    {"op":"update","id":"P1","title":"…","note":"…"},
    {"op":"remove","id":"P2","reason":"…"},
+   {"op":"clear","reason":"…"},
    {"op":"reorder","ids":["P1","P3","P2"]},
    {"op":"setCurrent","id":"…"},
    {"op":"complete","id":"…","conclusion":"…"},
