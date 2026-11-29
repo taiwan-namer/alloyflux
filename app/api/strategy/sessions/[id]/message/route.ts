@@ -1510,7 +1510,7 @@ async function handleStreamMode(opts: {
                   return null;
                 }
 
-                if (aborted || req.signal.aborted) {
+                if (aborted || (req.signal.aborted && !inputReleased)) {
                   aborted = true;
                   return null;
                 }
@@ -1647,7 +1647,10 @@ async function handleStreamMode(opts: {
         };
 
         const upstream = new AbortController();
-        const relayClientAbort = () => upstream.abort();
+        // 可見正文已經結束（inputReleased）後，就算前端重整或切頁也不要中斷隱藏 JSON 收尾，避免路線圖與派工遺失
+        const relayClientAbort = () => {
+          if (!inputReleased) upstream.abort();
+        };
         if (req.signal.aborted) upstream.abort();
         else req.signal.addEventListener("abort", relayClientAbort, { once: true });
         let lastEventAt = Date.now();
@@ -1758,7 +1761,7 @@ async function handleStreamMode(opts: {
 
         leadVisiblePartial = tail.getVisibleText();
 
-        if (aborted || req.signal.aborted) {
+        if (aborted || (req.signal.aborted && !inputReleased)) {
           await releaseTurnEarly();
           checkpointsClosed = true;
           await finishCheckpoints();
