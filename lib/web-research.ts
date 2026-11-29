@@ -49,7 +49,7 @@ const SEARCH_SYSTEM = [
 
 /** 口語化／明確要求聯網或找外部即時資訊的意圖 */
 const WEB_RESEARCH_INTENT_RE =
-  /上網|網路|网上|网上搜|爬文|搜一下|查一下|找看看|搜尋|搜索|查證|google|googling|瀏覽|浏览|大神|分享|評價|评价|推薦|推荐|災情|灾情|PTT|Dcard|Reddit|Threads|最新|現況|现况|勝率|胜率|行情|股市|新聞|新闻|股價|股价|今天|今日|明天|明日|時事|时事|論壇|论坛|八卦|傳聞|传闻|誰贏|谁赢|選舉|选举|天氣|天气|匯率|汇率/i;
+  /上網|網路|网上|网上搜|爬文|搜一下|查一下|找看看|搜尋|搜索|查證|google|googling|瀏覽|浏览|大神|分享|評價|评价|推薦|推荐|災情|灾情|PTT|Dcard|Reddit|Threads|最新|現況|现况|勝率|胜率|行情|股市|新聞|新闻|股價|股价|今天|今日|明天|明日|時事|时事|論壇|论坛|八卦|傳聞|传闻|誰贏|谁赢|選舉|选举|幾席|几席|席次|當選|当选|落選|落选|九合一|開票|开票|得票|選情|选情|大選|大选|補選|补选|公投|罷免|罢免|幾比幾|比分|戰績|战绩|奪冠|夺冠|賽果|赛果|賠率|赔率|賭盤|赌盘|天氣|天气|匯率|汇率/i;
 
 async function ensureFresh(sourceId: string, creds: OAuthCredentials): Promise<OAuthCredentials> {
   if (creds.expiresAt && creds.expiresAt - Date.now() < 5 * 60_000 && creds.refreshToken) {
@@ -952,6 +952,10 @@ export async function fetchLiveResearchSearchHit(
   opts?: {
     prefer?: { sourceId: string; creds: OAuthCredentials };
     signal?: AbortSignal;
+    /** 強制使用 Google Search（忽略 shouldSkipLiveResearch 並禁止 NO_SEARCH） */
+    forceSearch?: boolean;
+    /** 灰色地帶（general）由 Flash 自行判定：涉及外部即時事實就搜尋，純閒聊／常識則回 NO_SEARCH */
+    allowNoSearch?: boolean;
   },
 ): Promise<{
   brief: string;
@@ -962,11 +966,13 @@ export async function fetchLiveResearchSearchHit(
 } | null> {
   const q = query.trim();
   if (!q) return null;
-  if (shouldSkipLiveResearch(q)) return null;
+  if (!opts?.forceSearch && shouldSkipLiveResearch(q)) return null;
 
-  const searchQuery = needsWebResearch(q)
+  const searchQuery = opts?.forceSearch || (!opts?.allowNoSearch && needsWebResearch(q))
     ? `【必須使用 Google Search，禁止回覆 NO_SEARCH】\n${q}\n【優先】官方文件／新聞室、法院公開卷宗、產品官方 Docs／Pricing／ToS、路透／美聯社／BBC／大型報紙；排除維基百科與 YouTube。`
-    : `${q}\n【查證時優先官方文件、法院卷宗、產品官方 Docs 與主流媒體，排除維基百科與 YouTube。】`;
+    : opts?.allowNoSearch
+      ? `${q}\n【判斷指引】若問題涉及任何即時資訊、最新動態、特定人物／事件／選舉／賽事／股價／產品現況或需要外部查證的事實，請立即使用 Google Search 查證並條列事實（優先官方文件與主流媒體，排除維基百科與 YouTube）；若純屬一般常識、閒聊、創作或與外部即時事實無關，請只回覆一行：NO_SEARCH`
+      : `${q}\n【查證時優先官方文件、法院卷宗、產品官方 Docs 與主流媒體，排除維基百科與 YouTube。】`;
 
   let hit: {
     brief: string;

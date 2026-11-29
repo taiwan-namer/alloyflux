@@ -1458,6 +1458,7 @@ export default function ChatPage() {
   const [familyId, setFamilyId] = useState(AUTO_FAMILY_ID);
   /** 僅手動選 top 模型時可開；預設關閉 */
   const [deepThink, setDeepThink] = useState(false);
+  const [webSearchMode, setWebSearchMode] = useState<"auto" | "force" | "off">("auto");
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -3526,6 +3527,7 @@ export default function ChatPage() {
           content: content || "（見附圖）",
           images: imgs.map((img) => ({ mimeType: img.mimeType, data: img.data })),
           deepThink: showDeepThink && deepThink,
+          webSearchMode,
           autoForce: isAuto && opts?.forceMain ? "main" : undefined,
           strategyWorkspaceId: authUser && attachedWorkspaceId ? attachedWorkspaceId : undefined,
         }),
@@ -4623,6 +4625,21 @@ export default function ChatPage() {
                   <span className="deep-think-warn">高 token</span>
                 </label>
               )}
+              <select
+                className="composer-model-select composer-ws-select"
+                value={webSearchMode}
+                disabled={busy}
+                aria-label="聯網查證模式"
+                title="自動聯網：AI 自動判斷是否需要上網查證；強制聯網：必查最新資料；關閉聯網：純模型作答"
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setWebSearchMode(v === "force" || v === "off" ? v : "auto");
+                }}
+              >
+                <option value="auto">🌐 自動聯網</option>
+                <option value="force">🌐 強制聯網</option>
+                <option value="off">🌐 關閉聯網</option>
+              </select>
               {authUser && strategyWorkspaces.length > 0 && (
                 <select
                   className="composer-model-select composer-ws-select"

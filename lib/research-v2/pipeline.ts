@@ -18,6 +18,9 @@ import type {
 
 export type ChatTurn = { role: "user" | "assistant"; content: string };
 
+/** 聯網查證模式：auto（預設：快篩＋灰色地帶交 Flash 判定）、force（強制聯網）、off（關閉聯網） */
+export type WebSearchMode = "auto" | "force" | "off";
+
 export type PipelineOptions = {
   messages: ChatTurn[];
   now?: Date;
@@ -26,6 +29,8 @@ export type PipelineOptions = {
   signal?: AbortSignal;
   supplyPath?: ResearchSupplyPath;
   requestId?: string;
+  /** 聯網查證模式（預設 auto） */
+  webSearchMode?: WebSearchMode;
   /** 測試用：完全不連網 */
   mockHit?: RawSearchHit | null;
   /** 測試用：強制搜尋錯誤 */
@@ -102,16 +107,24 @@ function composeLiveQuery(plan: ResearchPlan): string {
 async function liveFetchHit(
   plan: ResearchPlan,
   opts: PipelineOptions,
-): Promise<{ hit: RawSearchHit | null; modelCallCount: number; error?: string }> {
+  extra?: { forceSearch?: boolean; allowNoSearch?: boolean },
+): Promise<{ hit: RawSearchHit | null; modelCallCount: number; error?: string; declinedByModel?: boolean }> {
   let modelCallCount = 0;
   try {
-    const q = composeLiveQuery(plan);
+    const q = extra?.allowNoSearch ? plan.rawUserQuery : composeLiveQuery(plan);
     modelCallCount += 1; // Flash / search（層 1，未經 V1 700 字／3 頁截斷）
     const searchHit = await fetchLiveResearchSearchHit(q, {
       prefer: opts.prefer,
       signal: opts.signal,
+      forceSearch: extra?.forceSearch,
+      allowNoSearch: extra?.allowNoSearch,
     });
-    if (!searchHit) return { hit: null, modelCallCount, error: "live_search_hit_null" };
+    if (!searchHit) {
+      if (extra?.allowNoSearch) {
+        return { hit: null, modelCallCount, declinedByModel: true };
+      }
+      return { hit: null, modelCallCount, error: "live_search_hit_null" };
+    }
 
     // 層 2：由 V2 plan.limits.maxPages 控制（預設 4），傳入原始問題供官網優先排序，並回填轉址後的真實 URL
     const { pages, resolvedByOriginalUri } = await fetchPagesWithResolutions(
@@ -237,10 +250,51 @@ export async function runResearchPipelineV2(opts: PipelineOptions): Promise<Rese
   const started = Date.now();
   const requestId = opts.requestId || crypto.randomUUID();
   const supplyPath = opts.supplyPath ?? "unknown";
+  const mode: WebSearchMode = opts.webSearchMode ?? "auto";
   const text = resolveResearchUserText(opts.messages);
-  const plan = planResearch({ text, now: opts.now, timeZone: opts.timeZone });
+  let plan = planResearch({ text, now: opts.now, timeZone: opts.timeZone });
 
-  if (!plan.requireLive || plan.intent === "skip") {
+  if (mode === "off") {
+    const skippedPlan: ResearchPlan = {
+      ...plan,
+      intent: "skip",
+      requireLive: false,
+      skipReason: "user_web_search_off",
+    };
+    const verdict = gateEvidence({ plan: skippedPlan, corpus: null });
+    return attachDebugIfEnabled(
+      verdict,
+      buildDebugSnapshot({
+        requestId,
+        supplyPath,
+        plan: skippedPlan,
+        verdict,
+        durationMs: Date.now() - started,
+        modelCallCount: 0,
+      }),
+    );
+  }
+
+  const isForced = mode === "force" && Boolean(text.trim());
+  const isGreyZoneAuto =
+    mode === "auto" &&
+    plan.intent === "general" &&
+    !plan.requireLive &&
+    opts.mockHit === undefined &&
+    !opts.mockError &&
+    Boolean(text.trim());
+
+  if (isForced && (!plan.requireLive || plan.intent === "skip")) {
+    plan = {
+      ...plan,
+      intent: "news",
+      requireLive: true,
+      skipReason: undefined,
+      queries: plan.queries.length ? plan.queries : [text.trim()],
+    };
+  }
+
+  if (!isGreyZoneAuto && (!plan.requireLive || plan.intent === "skip")) {
     const verdict = gateEvidence({ plan, corpus: null });
     const snap = buildDebugSnapshot({
       requestId,
@@ -262,10 +316,43 @@ export async function runResearchPipelineV2(opts: PipelineOptions): Promise<Rese
   } else if (opts.mockHit !== undefined) {
     hit = opts.mockHit;
   } else {
-    const live = await liveFetchHit(plan, opts);
+    const live = await liveFetchHit(plan, opts, {
+      forceSearch: isForced,
+      allowNoSearch: isGreyZoneAuto,
+    });
     hit = live.hit;
     modelCallCount = live.modelCallCount;
     errorMessage = live.error;
+    // 灰色地帶由 Flash 判定不需查證（NO_SEARCH）→ 乾淨 skip，不報查證失敗
+    if (isGreyZoneAuto && live.declinedByModel) {
+      const skippedPlan: ResearchPlan = {
+        ...plan,
+        intent: "general",
+        requireLive: false,
+        skipReason: "flash_no_search",
+      };
+      const verdict = gateEvidence({ plan: skippedPlan, corpus: null });
+      return attachDebugIfEnabled(
+        verdict,
+        buildDebugSnapshot({
+          requestId,
+          supplyPath,
+          plan: skippedPlan,
+          verdict,
+          durationMs: Date.now() - started,
+          modelCallCount,
+        }),
+      );
+    }
+    if (isGreyZoneAuto && hit) {
+      plan = {
+        ...plan,
+        intent: "general",
+        requireLive: true,
+        skipReason: undefined,
+        queries: hit.queries.length ? hit.queries : [text.trim()],
+      };
+    }
   }
 
   const corpus = hit

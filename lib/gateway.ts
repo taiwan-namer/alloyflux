@@ -22,6 +22,7 @@ import {
   preparePlatformResearch,
   withPlatformResearchScope,
   type ResearchVerdict,
+  type WebSearchMode,
 } from "./research-v2";
 import { planResearch } from "./research-v2/planner";
 import {
@@ -43,6 +44,8 @@ export type RouteChatOptions = {
    * 跟供給者 ChatGPT 帳號無關；連續輪次必須相同才能命中快取。
    */
   cacheAffinityId?: string;
+  /** 聯網查證模式：auto（預設：快篩＋灰色地帶交 Flash）、force（強制聯網）、off（關閉聯網） */
+  webSearchMode?: WebSearchMode;
 };
 
 function skippedResearchVerdict(): ResearchVerdict {
@@ -257,18 +260,27 @@ export async function* routeChat(
 
   const supplyPath = nodeAvailable || model.category === "node-agent" ? "node" : "local";
   const researchQuery = options?.researchQuery;
+  const webSearchMode: WebSearchMode = options?.webSearchMode ?? "auto";
   let prepared: ResearchVerdict | null = null;
-  if (researchQuery !== undefined) {
+  if (webSearchMode === "off") {
+    prepared = skippedResearchVerdict();
+  } else if (researchQuery !== undefined) {
     const q = researchQuery.trim();
     prepared = q
-      ? await preparePlatformResearch({ messages: [{ role: "user", content: q }], supplyPath, signal })
+      ? await preparePlatformResearch({
+          messages: [{ role: "user", content: q }],
+          supplyPath,
+          signal,
+          webSearchMode,
+        })
       : null;
     prepared ??= skippedResearchVerdict();
-  } else if (modelNeedsPlatformResearch(model)) {
+  } else if (webSearchMode === "force" || modelNeedsPlatformResearch(model)) {
     prepared = await preparePlatformResearch({
       messages: upstreamMessages.map((m) => ({ role: m.role, content: m.content })),
       supplyPath,
       signal,
+      webSearchMode,
     });
   }
 

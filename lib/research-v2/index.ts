@@ -54,8 +54,10 @@ export {
   isResearchPipelineV2Enabled,
   verdictToLegacyBundle,
   buildResearchFlowTrace,
+  resolveResearchUserText,
   type PipelineOptions,
   type ChatTurn,
+  type WebSearchMode,
 } from "./pipeline";
 export {
   getPreparedVerdict,
@@ -97,7 +99,13 @@ import {
   extractUserInstructionText,
   hasExplicitLiveDemand,
 } from "./instruction-text";
-import { isResearchPipelineV2Enabled, runResearchPipelineV2, type ChatTurn } from "./pipeline";
+import {
+  isResearchPipelineV2Enabled,
+  resolveResearchUserText,
+  runResearchPipelineV2,
+  type ChatTurn,
+  type WebSearchMode,
+} from "./pipeline";
 import { planResearch } from "./planner";
 import type { ResearchSupplyPath, ResearchVerdict } from "./types";
 
@@ -108,24 +116,31 @@ export async function preparePlatformResearch(input: {
   signal?: AbortSignal;
   now?: Date;
   timeZone?: string;
+  webSearchMode?: WebSearchMode;
 }): Promise<ResearchVerdict | null> {
   if (!isResearchPipelineV2Enabled()) return null;
-  const last = [...input.messages].reverse().find((m) => m.role === "user")?.content ?? "";
-  if (!last.trim()) return null;
-  // 與 Planner 同一剝離規則；intent=skip 時不進 pipeline（省 Flash）
-  const early = planResearch({ text: last, now: input.now, timeZone: input.timeZone });
-  if (!early.requireLive || early.intent === "skip") return null;
-  // 雙保險：剝離後仍無聯網意圖
-  const instruction = extractUserInstructionText(last);
-  if (
-    instruction &&
-    !hasExplicitLiveDemand(instruction) &&
-    shouldSkipLiveResearch(instruction) &&
-    !needsWebResearch(instruction) &&
-    early.intent !== "news" &&
-    early.intent !== "factcheck"
-  ) {
-    return null;
+  const mode: WebSearchMode = input.webSearchMode ?? "auto";
+  if (mode === "off") return null;
+
+  const resolved = resolveResearchUserText(input.messages);
+  if (!resolved.trim()) return null;
+
+  if (mode !== "force") {
+    // 與 Planner 同一剝離規則；確定不需查證（skip）直接跳過（0ms、省 Flash）。
+    // 灰色地帶（general）則放行給 pipeline，由 Flash 自行判定搜尋或回 NO_SEARCH。
+    const early = planResearch({ text: resolved, now: input.now, timeZone: input.timeZone });
+    if (early.intent === "skip") return null;
+    const instruction = extractUserInstructionText(resolved);
+    if (
+      early.intent !== "news" &&
+      early.intent !== "factcheck" &&
+      instruction &&
+      !hasExplicitLiveDemand(instruction) &&
+      shouldSkipLiveResearch(instruction) &&
+      !needsWebResearch(instruction)
+    ) {
+      return null;
+    }
   }
 
   return runResearchPipelineV2({
@@ -134,6 +149,7 @@ export async function preparePlatformResearch(input: {
     signal: input.signal,
     now: input.now,
     timeZone: input.timeZone,
+    webSearchMode: mode,
   });
 }
 

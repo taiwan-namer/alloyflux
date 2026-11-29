@@ -65,6 +65,8 @@ export async function POST(req: Request) {
       autoForce?: "main";
       /** 附加策略主體：注入主體共用記憶與各會議室摘要 */
       strategyWorkspaceId?: string;
+      /** 聯網查證模式：auto（預設）／force（強制聯網）／off（關閉） */
+      webSearchMode?: "auto" | "force" | "off";
     };
 
     const isAuto = body.model === AUTO_MODEL_ID;
@@ -187,6 +189,8 @@ export async function POST(req: Request) {
     }
 
     const workspaceId = sessionUser && typeof body.strategyWorkspaceId === "string" ? body.strategyWorkspaceId : "";
+    const webSearchMode =
+      body.webSearchMode === "force" || body.webSearchMode === "off" ? body.webSearchMode : "auto";
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
       async start(controller) {
@@ -255,7 +259,7 @@ export async function POST(req: Request) {
                 extraSystemContext,
                 undefined,
                 styleOverrideContext,
-                { cacheAffinityId: convId! },
+                { cacheAffinityId: convId!, webSearchMode },
               )) {
                 if (ev.type === "text" || ev.type === "thinking") streamed = true;
                 if (ev.type === "text") answer += ev.text;
