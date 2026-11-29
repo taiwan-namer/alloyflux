@@ -15,13 +15,17 @@ export async function POST(req: Request) {
     rootDirs?: unknown;
     folders?: unknown;
     executors?: unknown;
+    setupStatus?: unknown;
+    clearSetupId?: unknown;
   };
-  const { lastSeenAt } = await recordLocalRunnerHeartbeat({
+  const { lastSeenAt, pendingSetup } = await recordLocalRunnerHeartbeat({
     userId: auth.user.id,
     hostname: body.hostname,
     rootDirs: body.rootDirs,
     folders: body.folders,
     executors: body.executors,
+    setupStatus: body.setupStatus,
+    clearSetupId: body.clearSetupId,
   });
-  return Response.json({ ok: true, lastSeenAt });
+  return Response.json({ ok: true, lastSeenAt, pendingSetup });
 }

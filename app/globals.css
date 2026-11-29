@@ -4753,14 +4753,17 @@ th {
 }
 
 /* Strategy Room Unified Local Runner Bar */
+.strategy-runner-wrap {
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.025);
+}
+
 .strategy-runner-bar {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
   padding: 6px 14px;
-  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
-  background: rgba(255, 255, 255, 0.025);
   font-size: 12px;
 }
 
@@ -4791,8 +4794,69 @@ th {
   max-width: 210px;
 }
 
+.strategy-runner-install-btn {
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.24), rgba(99, 102, 241, 0.24));
+  color: #e0f2fe;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.strategy-runner-install-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.36), rgba(99, 102, 241, 0.36));
+}
+
+.strategy-runner-install-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.strategy-runner-login-btn {
+  padding: 2px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
 .strategy-runner-cmd-btn {
   margin-left: auto;
   padding: 2px 9px;
   font-size: 11.5px;
+}
+
+.strategy-runner-setup-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(14, 165, 233, 0.1);
+  color: #bae6fd;
+  font-size: 11.5px;
+}
+
+.strategy-runner-setup-banner.is-success {
+  background: rgba(34, 197, 94, 0.12);
+  color: #bbf7d0;
+}
+
+.strategy-runner-setup-banner.is-error {
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca;
+}
+
+.strategy-runner-setup-msg {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.4;
+}
+
+.strategy-runner-setup-action,
+.strategy-runner-setup-close {
+  padding: 1px 8px;
+  font-size: 11px;
+  white-space: nowrap;
 }

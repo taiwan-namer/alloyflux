@@ -132,17 +132,65 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function ensureCommonBinPaths(readRegistry = false) {
+  const home = os.homedir();
+  const candidates =
+    process.platform === "win32"
+      ? [
+          path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "agy", "bin"),
+          path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "cursor-agent"),
+          path.join(process.env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Programs", "cursor-agent"),
+          path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm"),
+          path.join(home, ".local", "bin"),
+          path.join(home, ".cursor", "bin"),
+        ]
+      : [
+          path.join(home, ".local", "bin"),
+          path.join(home, ".cursor", "bin"),
+          "/usr/local/bin",
+          "/opt/homebrew/bin",
+        ];
+
+  if (readRegistry && process.platform === "win32") {
+    try {
+      const regPath = execFileSync(
+        "powershell",
+        ["-NoProfile", "-Command", "[Environment]::GetEnvironmentVariable('Path','User')"],
+        { encoding: "utf8", timeout: 8_000 },
+      ).trim();
+      for (const p of regPath.split(";")) {
+        if (p.trim()) candidates.push(p.trim());
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const sep = process.platform === "win32" ? ";" : ":";
+  const current = (process.env.PATH || "").split(sep).filter(Boolean);
+  const seen = new Set(current.map((p) => (process.platform === "win32" ? p.toLowerCase() : p)));
+  for (const dir of candidates) {
+    if (!dir || !existsSync(dir)) continue;
+    const key = process.platform === "win32" ? dir.toLowerCase() : dir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    current.unshift(dir);
+  }
+  process.env.PATH = current.join(sep);
+}
+
 function hasCli(cmd) {
   try {
     const checker = process.platform === "win32" ? "where" : "which";
-    execFileSync(checker, [cmd], { stdio: "ignore" });
+    execFileSync(checker, [cmd], { stdio: "ignore", env: process.env });
     return true;
   } catch {
     return false;
   }
 }
 
-function detectExecutors() {
+function detectExecutors(readRegistry = false) {
+  ensureCommonBinPaths(readRegistry);
   const hasCursorAgent = hasCli("cursor-agent");
   const hasCursorIde = hasCli("cursor");
   const hasAgy = hasCli("agy");
@@ -217,7 +265,7 @@ function isAllowedDir(dirPath) {
   });
 }
 
-async function sendHeartbeat(executors) {
+async function sendHeartbeat(executors, extra = {}) {
   const folders = await scanFolders();
   const res = await fetch(`${BASE}/api/strategy/runner/heartbeat`, {
     method: "POST",
@@ -230,12 +278,14 @@ async function sendHeartbeat(executors) {
       rootDirs: ROOTS,
       folders,
       executors,
+      ...extra,
     }),
   });
   if (!res.ok) {
     throw new Error(`heartbeat HTTP ${res.status}`);
   }
-  return folders;
+  const data = await res.json().catch(() => ({}));
+  return { folders, pendingSetup: data.pendingSetup || null };
 }
 
 async function waitOnce() {
@@ -311,6 +361,156 @@ async function markDoneAndReport(item, executor, cwd, result) {
   }
 }
 
+const EXECUTOR_SETUP = {
+  cursor: {
+    label: "Cursor CLI (cursor-agent)",
+    loginCmd: "cursor-agent login",
+    install: () =>
+      process.platform === "win32"
+        ? { cmd: "powershell", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm 'https://cursor.com/install?win32=true' | iex"] }
+        : { cmd: "sh", args: ["-c", "curl https://cursor.com/install -fsS | bash"] },
+  },
+  antigravity: {
+    label: "Antigravity CLI (agy)",
+    loginCmd: "agy",
+    install: () =>
+      process.platform === "win32"
+        ? { cmd: "powershell", args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm 'https://antigravity.google/cli/install.ps1' | iex"] }
+        : { cmd: "sh", args: ["-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"] },
+  },
+  codex: {
+    label: "Codex CLI",
+    loginCmd: "codex",
+    install: () => ({ cmd: "npm", args: ["install", "-g", "@openai/codex"] }),
+  },
+  claude: {
+    label: "Claude Code CLI",
+    loginCmd: "claude",
+    install: () => ({ cmd: "npm", args: ["install", "-g", "@anthropic-ai/claude-code"] }),
+  },
+};
+
+function openLoginTerminal(executor, cwd) {
+  const cfg = EXECUTOR_SETUP[executor];
+  if (!cfg) return false;
+  try {
+    if (process.platform === "win32") {
+      const child = spawn(
+        "cmd.exe",
+        ["/c", "start", `AlloyFlux ${cfg.label}`, "cmd", "/k", cfg.loginCmd],
+        { cwd, env: process.env, detached: true, stdio: "ignore" },
+      );
+      child.unref();
+      return true;
+    }
+    if (process.platform === "darwin") {
+      const child = spawn(
+        "osascript",
+        ["-e", `tell application "Terminal" to do script "cd ${cwd.replace(/"/g, '\\"')} && ${cfg.loginCmd}"`],
+        { detached: true, stdio: "ignore" },
+      );
+      child.unref();
+      return true;
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
+
+function runCommandCapture(cmd, args, cwd) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      cwd,
+      env: process.env,
+      shell: process.platform === "win32" && cmd === "npm",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    const push = (chunk) => {
+      out += chunk.toString("utf8");
+      if (out.length > 8_000) out = out.slice(-8_000);
+    };
+    child.stdout?.on("data", push);
+    child.stderr?.on("data", push);
+    child.on("close", (code) => resolve({ code: code ?? 1, out: out.trim() }));
+    child.on("error", (err) => resolve({ code: 1, out: err.message }));
+  });
+}
+
+let currentExecutors = detectExecutors(false);
+let runningSetupId = "";
+
+async function runSetupJob(job) {
+  if (!job || !job.id || runningSetupId === job.id) return;
+  const cfg = EXECUTOR_SETUP[job.executor];
+  if (!cfg) return;
+  runningSetupId = job.id;
+  const cwd = ROOTS[0] || process.cwd();
+
+  const report = async (state, message, clear = false) => {
+    try {
+      await sendHeartbeat(currentExecutors, {
+        clearSetupId: clear ? job.id : undefined,
+        setupStatus: {
+          id: job.id,
+          executor: job.executor,
+          action: job.action || "install",
+          state,
+          message,
+        },
+      });
+    } catch (e) {
+      log(`[setup] report failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  try {
+    if (job.action === "login") {
+      log(`[setup] opening login terminal for ${cfg.label}...`);
+      const opened = openLoginTerminal(job.executor, cwd);
+      await report(
+        "installed_needs_login",
+        opened
+          ? `已在本機開啟 ${cfg.label} 登入視窗，請在視窗中完成一次帳號授權。`
+          : `請在本機終端機執行 \`${cfg.loginCmd}\` 完成一次帳號授權。`,
+        true,
+      );
+      return;
+    }
+
+    log(`[setup] installing ${cfg.label}...`);
+    await report("installing", `正在本機背景安裝 ${cfg.label}，約需 15～60 秒…`, true);
+    const spec = cfg.install();
+    const res = await runCommandCapture(spec.cmd, spec.args, cwd);
+    currentExecutors = detectExecutors(true);
+    const updated = currentExecutors.find((e) => e.id === job.executor);
+    log(
+      `[setup] ${cfg.label} install exit=${res.code} detected=${updated?.mode || "mailbox"}`,
+    );
+
+    if (updated?.mode === "cli") {
+      const opened = openLoginTerminal(job.executor, cwd);
+      await report(
+        "installed_needs_login",
+        opened
+          ? `✅ ${cfg.label} 安裝完成並已切換為全自動！已自動開啟本機登入視窗，完成一次帳號登入即可直接派工。`
+          : `✅ ${cfg.label} 安裝完成並已切換為全自動！首次使用請在本機終端機執行 \`${cfg.loginCmd}\` 登入一次。`,
+      );
+    } else if (res.code === 0) {
+      await report(
+        "installed_needs_login",
+        `${cfg.label} 安裝指令已執行完成，若仍顯示信箱請重啟本機代理以載入新 PATH。`,
+      );
+    } else {
+      const tail = (res.out || "").split(/\r?\n/).filter(Boolean).slice(-2).join(" | ").slice(0, 180);
+      await report("error", `${cfg.label} 安裝失敗（exit=${res.code}）：${tail || "請檢查本機網路或權限"}`);
+    }
+  } finally {
+    runningSetupId = "";
+  }
+}
+
 async function handleInstruction(item, executors) {
   const cwd = item.targetDir && isAllowedDir(item.targetDir) && existsSync(item.targetDir) ? path.resolve(item.targetDir) : ROOTS[0];
   const executor = item.executor || "cursor";
@@ -354,6 +554,13 @@ async function handleInstruction(item, executors) {
     await markDoneAndReport(item, "cursor", cwd, res);
     return;
   }
+  if (executor === "antigravity" && execInfo?.mode === "cli") {
+    log(`[agy] executing in ${cwd}...`);
+    const res = await runCliCapture("agy", ["-p", text], cwd);
+    log(`[agy] done exit=${res.code}`);
+    await markDoneAndReport(item, "antigravity", cwd, res);
+    return;
+  }
   if (executor === "cursor" && OPEN_IDE && hasCli("cursor")) {
     spawn("cursor", [cwd], { shell: process.platform === "win32", detached: true, stdio: "ignore" }).unref();
   }
@@ -364,24 +571,31 @@ async function main() {
     console.error(`請先設定 ALLOYFLUX_API_KEY="sk_live_你的金鑰"`);
     process.exit(1);
   }
-  const executors = detectExecutors();
+  currentExecutors = detectExecutors(true);
   log(`roots: ${ROOTS.join(", ")}`);
   log(
-    `executors: ${executors.map((e) => `${e.id}=${e.mode === "cli" ? "CLI" : e.available ? "IDE/mailbox" : "mailbox"}`).join(" | ")}`,
+    `executors: ${currentExecutors.map((e) => `${e.id}=${e.mode === "cli" ? "CLI" : e.available ? "IDE/mailbox" : "mailbox"}`).join(" | ")}`,
   );
 
+  const pulse = async (initial = false) => {
+    const { folders, pendingSetup } = await sendHeartbeat(currentExecutors);
+    if (initial) log(`connected to ${BASE} (${folders.length} folders reported)`);
+    if (pendingSetup && !runningSetupId) {
+      void runSetupJob(pendingSetup);
+    }
+  };
+
   try {
-    const folders = await sendHeartbeat(executors);
-    log(`connected to ${BASE} (${folders.length} folders reported)`);
+    await pulse(true);
   } catch (e) {
     log(`initial heartbeat failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 
   setInterval(() => {
-    void sendHeartbeat(executors).catch((e) => {
+    void pulse(false).catch((e) => {
       log(`heartbeat failed: ${e instanceof Error ? e.message : String(e)}`);
     });
-  }, 15_000);
+  }, 5_000);
 
   let backoff = 1_000;
   const seenIds = new Set();
@@ -402,7 +616,7 @@ async function main() {
           const oldest = seenIds.values().next().value;
           if (oldest) seenIds.delete(oldest);
         }
-        await handleInstruction(it, executors);
+        await handleInstruction(it, currentExecutors);
       }
     } catch (e) {
       log(`wait failed: ${e instanceof Error ? e.message : String(e)}; retry in ${backoff}ms`);

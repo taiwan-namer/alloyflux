@@ -2262,6 +2262,14 @@ function LocalRunnerBar(props: {
     onCopiedCmd,
   } = props;
 
+  const [requestingSetup, setRequestingSetup] = useState(false);
+  const [dismissedSetupId, setDismissedSetupId] = useState("");
+  const [localSetupError, setLocalSetupError] = useState("");
+
+  const setupStatus = runnerStatus?.setupStatus ?? null;
+  const setupInProgress =
+    requestingSetup || setupStatus?.state === "queued" || setupStatus?.state === "installing";
+
   useEffect(() => {
     let alive = true;
     const poll = async () => {
@@ -2275,12 +2283,12 @@ function LocalRunnerBar(props: {
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), 15_000);
+    const timer = setInterval(() => void poll(), setupInProgress ? 3_000 : 15_000);
     return () => {
       alive = false;
       clearInterval(timer);
     };
-  }, [sessionId, onStatusLoaded]);
+  }, [sessionId, onStatusLoaded, setupInProgress]);
 
   const folders = runnerStatus?.folders ?? [];
   const hasSelectedInList = !selectedDir || folders.some((f) => f.path === selectedDir);
@@ -2292,6 +2300,36 @@ function LocalRunnerBar(props: {
         { id: "codex", label: "Codex", mode: "mailbox", available: false },
         { id: "claude", label: "Claude", mode: "mailbox", available: false },
       ] as LocalRunnerStatus["executors"]);
+  const selectedExecInfo = executors.find((e) => e.id === selectedExecutor) ?? executors[0];
+
+  async function triggerRunnerSetup(executor: RunnerExecutorId, action: "install" | "login") {
+    setRequestingSetup(true);
+    setLocalSetupError("");
+    setDismissedSetupId("");
+    try {
+      const res = await fetch("/api/strategy/runner/setup", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ executor, action }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        setupStatus?: LocalRunnerStatus["setupStatus"];
+      };
+      if (!res.ok || !data.ok) {
+        setLocalSetupError(data.error || "無法送出安裝指令，請稍後再試。");
+        return;
+      }
+      if (runnerStatus && data.setupStatus) {
+        onStatusLoaded({ ...runnerStatus, setupStatus: data.setupStatus });
+      }
+    } catch {
+      setLocalSetupError("網路異常，無法送出安裝指令。");
+    } finally {
+      setRequestingSetup(false);
+    }
+  }
 
   async function copyStartCommand() {
     const origin = typeof window !== "undefined" ? window.location.origin : "https://www.alloyflux.com";
@@ -2307,61 +2345,142 @@ function LocalRunnerBar(props: {
     }
   }
 
+  const showSetupBanner =
+    Boolean(localSetupError) ||
+    Boolean(setupStatus && setupStatus.id !== dismissedSetupId && (runnerStatus?.online || setupStatus.state === "error"));
+
   return (
-    <div className="strategy-runner-bar" role="region" aria-label="本機代理與目標資料夾">
-      <span className={`strategy-runner-dot${runnerStatus?.online ? " is-online" : ""}`}>
-        {runnerStatus?.online
-          ? `🟢 本機已連線${runnerStatus.hostname ? `（${runnerStatus.hostname}）` : ""}`
-          : "⚪ 本機未連線"}
-      </span>
-      <label className="strategy-runner-field">
-        <span>📁</span>
-        <select
-          value={selectedDir}
-          disabled={saving}
-          title={selectedDir || "選擇本機專案資料夾"}
-          onChange={(e) => onChangeDir(e.target.value)}
+    <div className="strategy-runner-wrap" role="region" aria-label="本機代理與目標資料夾">
+      <div className="strategy-runner-bar">
+        <span className={`strategy-runner-dot${runnerStatus?.online ? " is-online" : ""}`}>
+          {runnerStatus?.online
+            ? `🟢 本機已連線${runnerStatus.hostname ? `（${runnerStatus.hostname}）` : ""}`
+            : "⚪ 本機未連線"}
+        </span>
+        <label className="strategy-runner-field">
+          <span>📁</span>
+          <select
+            value={selectedDir}
+            disabled={saving}
+            title={selectedDir || "選擇本機專案資料夾"}
+            onChange={(e) => onChangeDir(e.target.value)}
+          >
+            <option value="">{folders.length ? "自動（代理根目錄）" : "尚未偵測到資料夾"}</option>
+            {!hasSelectedInList && selectedDir ? (
+              <option value={selectedDir}>{selectedDir.split(/[\\/]/).pop() || selectedDir}（已儲存）</option>
+            ) : null}
+            {folders.map((f) => (
+              <option key={f.path} value={f.path} title={f.path}>
+                {f.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="strategy-runner-field">
+          <span>⚙️</span>
+          <select
+            value={selectedExecutor}
+            disabled={saving}
+            aria-label="執行引擎"
+            title="選擇收到派工指令的本機執行工具"
+            onChange={(e) => onChangeExecutor(e.target.value as RunnerExecutorId)}
+          >
+            {executors.map((ex) => (
+              <option key={ex.id} value={ex.id}>
+                {ex.label}（{ex.mode === "cli" ? "⚡ 全自動" : "📥 信箱"}）
+              </option>
+            ))}
+          </select>
+        </label>
+        {runnerStatus?.online && selectedExecInfo && selectedExecInfo.mode !== "cli" ? (
+          <button
+            type="button"
+            className="strategy-runner-install-btn"
+            disabled={setupInProgress}
+            title={`透過已連線的本機代理一鍵安裝 ${selectedExecInfo.label} CLI，升級為全自動執行`}
+            onClick={() => void triggerRunnerSetup(selectedExecInfo.id, "install")}
+          >
+            {setupInProgress && setupStatus?.executor === selectedExecInfo.id
+              ? `⏳ 安裝 ${selectedExecInfo.label} 中…`
+              : `⚡ 一鍵安裝 ${selectedExecInfo.label} 全自動`}
+          </button>
+        ) : runnerStatus?.online && selectedExecInfo?.mode === "cli" ? (
+          <button
+            type="button"
+            className="ghost strategy-runner-login-btn"
+            disabled={setupInProgress}
+            title={`在本機開啟 ${selectedExecInfo.label} 登入視窗（首次使用或授權過期時點擊）`}
+            onClick={() => void triggerRunnerSetup(selectedExecInfo.id, "login")}
+          >
+            🔑 登入
+          </button>
+        ) : null}
+        {onOpenApiConnect ? (
+          <button
+            type="button"
+            className="ghost strategy-runner-cmd-btn"
+            title="開啟 API 金鑰與本機代理連線設定"
+            onClick={onOpenApiConnect}
+          >
+            {runnerStatus?.online ? "🔌 API 連線設定" : "🔌 API 連線"}
+          </button>
+        ) : !runnerStatus?.online ? (
+          <button type="button" className="ghost strategy-runner-cmd-btn" onClick={() => void copyStartCommand()}>
+            複製本機啟動指令
+          </button>
+        ) : null}
+      </div>
+      {showSetupBanner ? (
+        <div
+          className={`strategy-runner-setup-banner${
+            localSetupError || setupStatus?.state === "error"
+              ? " is-error"
+              : setupStatus?.state === "installed_needs_login" || setupStatus?.state === "ready"
+                ? " is-success"
+                : ""
+          }`}
         >
-          <option value="">{folders.length ? "自動（代理根目錄）" : "尚未偵測到資料夾"}</option>
-          {!hasSelectedInList && selectedDir ? (
-            <option value={selectedDir}>{selectedDir.split(/[\\/]/).pop() || selectedDir}（已儲存）</option>
+          <span className="strategy-runner-setup-msg">
+            {localSetupError
+              ? `⚠️ ${localSetupError}`
+              : setupStatus?.state === "queued" || setupStatus?.state === "installing"
+                ? `⏳ ${setupStatus.message}`
+                : setupStatus?.state === "error"
+                  ? `⚠️ ${setupStatus.message}`
+                  : setupStatus?.message}
+          </span>
+          {!localSetupError && setupStatus?.state === "installed_needs_login" ? (
+            <button
+              type="button"
+              className="ghost strategy-runner-setup-action"
+              onClick={() => void triggerRunnerSetup(setupStatus.executor, "login")}
+            >
+              🔑 開啟登入視窗
+            </button>
           ) : null}
-          {folders.map((f) => (
-            <option key={f.path} value={f.path} title={f.path}>
-              {f.name}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="strategy-runner-field">
-        <span>⚙️</span>
-        <select
-          value={selectedExecutor}
-          disabled={saving}
-          aria-label="執行引擎"
-          title="選擇收到派工指令的本機執行工具"
-          onChange={(e) => onChangeExecutor(e.target.value as RunnerExecutorId)}
-        >
-          {executors.map((ex) => (
-            <option key={ex.id} value={ex.id}>
-              {ex.label}（{ex.mode === "cli" ? "⚡ 全自動" : "📥 信箱"}）
-            </option>
-          ))}
-        </select>
-      </label>
-      {onOpenApiConnect ? (
-        <button
-          type="button"
-          className="ghost strategy-runner-cmd-btn"
-          title="開啟 API 金鑰與本機代理連線設定"
-          onClick={onOpenApiConnect}
-        >
-          {runnerStatus?.online ? "🔌 API 連線設定" : "🔌 API 連線"}
-        </button>
-      ) : !runnerStatus?.online ? (
-        <button type="button" className="ghost strategy-runner-cmd-btn" onClick={() => void copyStartCommand()}>
-          複製本機啟動指令
-        </button>
+          {!localSetupError && setupStatus?.state === "error" ? (
+            <button
+              type="button"
+              className="ghost strategy-runner-setup-action"
+              onClick={() => void triggerRunnerSetup(setupStatus.executor, "install")}
+            >
+              重試安裝
+            </button>
+          ) : null}
+          {setupStatus?.state !== "queued" && setupStatus?.state !== "installing" ? (
+            <button
+              type="button"
+              className="ghost strategy-runner-setup-close"
+              aria-label="關閉提示"
+              onClick={() => {
+                setLocalSetupError("");
+                if (setupStatus?.id) setDismissedSetupId(setupStatus.id);
+              }}
+            >
+              ✕
+            </button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

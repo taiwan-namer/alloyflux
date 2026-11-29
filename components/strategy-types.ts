@@ -85,6 +85,15 @@ export type StreamingMemberBubble = {
 
 export type RunnerExecutorId = "cursor" | "antigravity" | "codex" | "claude";
 
+export type RunnerSetupStatus = {
+  id: string;
+  executor: RunnerExecutorId;
+  action: "install" | "login";
+  state: "queued" | "installing" | "installed_needs_login" | "ready" | "error";
+  message: string;
+  updatedAt: number;
+};
+
 export interface LocalRunnerStatus {
   online: boolean;
   lastSeenAt: number | null;
@@ -92,6 +101,7 @@ export interface LocalRunnerStatus {
   rootDirs: string[];
   folders: { name: string; path: string }[];
   executors: { id: RunnerExecutorId; label: string; mode: "cli" | "mailbox"; available: boolean }[];
+  setupStatus?: RunnerSetupStatus | null;
 }
 
 export interface StrategySessionBrief {

@@ -21,6 +21,26 @@ export type RunnerExecutorInfo = {
   available: boolean;
 };
 
+export type RunnerSetupAction = "install" | "login";
+
+export type RunnerSetupJob = {
+  id: string;
+  executor: RunnerExecutorId;
+  action: RunnerSetupAction;
+  requestedAt: number;
+};
+
+export type RunnerSetupState = "queued" | "installing" | "installed_needs_login" | "ready" | "error";
+
+export type RunnerSetupStatus = {
+  id: string;
+  executor: RunnerExecutorId;
+  action: RunnerSetupAction;
+  state: RunnerSetupState;
+  message: string;
+  updatedAt: number;
+};
+
 export type LocalRunnerState = {
   online: boolean;
   lastSeenAt: number | null;
@@ -28,13 +48,25 @@ export type LocalRunnerState = {
   rootDirs: string[];
   folders: RunnerFolder[];
   executors: RunnerExecutorInfo[];
+  setupStatus: RunnerSetupStatus | null;
 };
 
 const ONLINE_TTL_MS = 45_000;
+const SETUP_STATUS_TTL_MS = 30 * 60_000;
+const EXECUTOR_LABELS: Record<RunnerExecutorId, string> = {
+  cursor: "Cursor",
+  antigravity: "Antigravity",
+  codex: "Codex",
+  claude: "Claude",
+};
 let runnerTableReady = false;
 
 export function isValidRunnerExecutor(v: unknown): v is RunnerExecutorId {
   return typeof v === "string" && (RUNNER_EXECUTOR_IDS as string[]).includes(v);
+}
+
+export function isValidRunnerSetupAction(v: unknown): v is RunnerSetupAction {
+  return v === "install" || v === "login";
 }
 
 async function ensureLocalRunnerTable(): Promise<void> {
@@ -46,9 +78,13 @@ async function ensureLocalRunnerTable(): Promise<void> {
       root_dirs TEXT NOT NULL DEFAULT '[]',
       folders TEXT NOT NULL DEFAULT '[]',
       executors TEXT NOT NULL DEFAULT '[]',
-      last_seen_at BIGINT NOT NULL DEFAULT 0
+      last_seen_at BIGINT NOT NULL DEFAULT 0,
+      pending_setup TEXT NOT NULL DEFAULT '',
+      setup_status TEXT NOT NULL DEFAULT ''
     )
   `);
+  await db().exec(`ALTER TABLE local_runners ADD COLUMN IF NOT EXISTS pending_setup TEXT NOT NULL DEFAULT ''`);
+  await db().exec(`ALTER TABLE local_runners ADD COLUMN IF NOT EXISTS setup_status TEXT NOT NULL DEFAULT ''`);
   runnerTableReady = true;
 }
 
@@ -104,13 +140,57 @@ function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
   );
 }
 
+function sanitizeSetupJob(raw: unknown): RunnerSetupJob | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as { id?: unknown; executor?: unknown; action?: unknown; requestedAt?: unknown };
+  const id = String(rec.id ?? "").trim().slice(0, 80);
+  if (!id || !isValidRunnerExecutor(rec.executor)) return null;
+  const action: RunnerSetupAction = isValidRunnerSetupAction(rec.action) ? rec.action : "install";
+  const requestedAt = Number(rec.requestedAt) || 0;
+  return { id, executor: rec.executor, action, requestedAt };
+}
+
+function sanitizeSetupStatus(raw: unknown): RunnerSetupStatus | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as {
+    id?: unknown;
+    executor?: unknown;
+    action?: unknown;
+    state?: unknown;
+    message?: unknown;
+    updatedAt?: unknown;
+  };
+  const id = String(rec.id ?? "").trim().slice(0, 80);
+  if (!id || !isValidRunnerExecutor(rec.executor)) return null;
+  const action: RunnerSetupAction = isValidRunnerSetupAction(rec.action) ? rec.action : "install";
+  const stateRaw = String(rec.state ?? "");
+  const validStates: RunnerSetupState[] = ["queued", "installing", "installed_needs_login", "ready", "error"];
+  const state: RunnerSetupState = (validStates as string[]).includes(stateRaw)
+    ? (stateRaw as RunnerSetupState)
+    : "queued";
+  const message = String(rec.message ?? "").trim().slice(0, 400);
+  const updatedAt = Number(rec.updatedAt) || Date.now();
+  return { id, executor: rec.executor, action, state, message, updatedAt };
+}
+
+function parseJsonSafe(raw: string | null | undefined): unknown {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function recordLocalRunnerHeartbeat(input: {
   userId: string;
   hostname?: unknown;
   rootDirs?: unknown;
   folders?: unknown;
   executors?: unknown;
-}): Promise<{ lastSeenAt: number }> {
+  setupStatus?: unknown;
+  clearSetupId?: unknown;
+}): Promise<{ lastSeenAt: number; pendingSetup: RunnerSetupJob | null }> {
   await ensureLocalRunnerTable();
   const now = Date.now();
   const hostname = String(input.hostname ?? "").trim().slice(0, 120);
@@ -122,6 +202,8 @@ export async function recordLocalRunnerHeartbeat(input: {
     : [];
   const folders = sanitizeFolders(input.folders);
   const executors = sanitizeExecutors(input.executors);
+  const incomingStatus = sanitizeSetupStatus(input.setupStatus);
+  const clearSetupId = String(input.clearSetupId ?? "").trim().slice(0, 80);
 
   await db()
     .prepare(
@@ -142,14 +224,69 @@ export async function recordLocalRunnerHeartbeat(input: {
       JSON.stringify(executors),
       now,
     );
-  return { lastSeenAt: now };
+
+  const row = (await db()
+    .prepare(`SELECT pending_setup FROM local_runners WHERE user_id = ?`)
+    .get(input.userId)) as { pending_setup?: string } | undefined;
+
+  let pendingSetup = sanitizeSetupJob(parseJsonSafe(row?.pending_setup));
+  if (pendingSetup && clearSetupId && pendingSetup.id === clearSetupId) {
+    await db().prepare(`UPDATE local_runners SET pending_setup = '' WHERE user_id = ?`).run(input.userId);
+    pendingSetup = null;
+  }
+  if (incomingStatus) {
+    await db()
+      .prepare(`UPDATE local_runners SET setup_status = ? WHERE user_id = ?`)
+      .run(JSON.stringify({ ...incomingStatus, updatedAt: now }), input.userId);
+  }
+
+  return { lastSeenAt: now, pendingSetup };
+}
+
+export async function requestLocalRunnerSetup(input: {
+  userId: string;
+  executor: RunnerExecutorId;
+  action?: RunnerSetupAction;
+}): Promise<{ ok: true; setupStatus: RunnerSetupStatus } | { ok: false; error: string }> {
+  await ensureLocalRunnerTable();
+  const state = await getLocalRunnerState(input.userId);
+  if (!state.online) {
+    return { ok: false, error: "本機代理尚未連線，請先點『🔌 API 連線』啟動本機代理。" };
+  }
+  const now = Date.now();
+  const action: RunnerSetupAction = input.action === "login" ? "login" : "install";
+  const id = `setup_${now}_${Math.random().toString(36).slice(2, 7)}`;
+  const label = EXECUTOR_LABELS[input.executor];
+  const job: RunnerSetupJob = {
+    id,
+    executor: input.executor,
+    action,
+    requestedAt: now,
+  };
+  const status: RunnerSetupStatus = {
+    id,
+    executor: input.executor,
+    action,
+    state: "queued",
+    message:
+      action === "login"
+        ? `已送出 ${label} 登入視窗指令，等待本機開啟…`
+        : `已送出 ${label} 一鍵安裝指令，等待本機代理開始…`,
+    updatedAt: now,
+  };
+
+  await db()
+    .prepare(`UPDATE local_runners SET pending_setup = ?, setup_status = ? WHERE user_id = ?`)
+    .run(JSON.stringify(job), JSON.stringify(status), input.userId);
+
+  return { ok: true, setupStatus: status };
 }
 
 export async function getLocalRunnerState(userId: string): Promise<LocalRunnerState> {
   await ensureLocalRunnerTable();
   const row = (await db()
     .prepare(
-      `SELECT hostname, root_dirs, folders, executors, last_seen_at
+      `SELECT hostname, root_dirs, folders, executors, last_seen_at, setup_status
        FROM local_runners
        WHERE user_id = ?`,
     )
@@ -160,6 +297,7 @@ export async function getLocalRunnerState(userId: string): Promise<LocalRunnerSt
         folders: string;
         executors: string;
         last_seen_at: number;
+        setup_status?: string;
       }
     | undefined;
 
@@ -171,24 +309,23 @@ export async function getLocalRunnerState(userId: string): Promise<LocalRunnerSt
       rootDirs: [],
       folders: [],
       executors: sanitizeExecutors([]),
+      setupStatus: null,
     };
   }
 
   const lastSeenAt = Number(row.last_seen_at) || 0;
-  const parseJson = (s: string) => {
-    try {
-      return JSON.parse(s);
-    } catch {
-      return [];
-    }
-  };
+  const parsedRoots = parseJsonSafe(row.root_dirs);
+  const parsedStatus = sanitizeSetupStatus(parseJsonSafe(row.setup_status));
+  const freshStatus =
+    parsedStatus && Date.now() - parsedStatus.updatedAt < SETUP_STATUS_TTL_MS ? parsedStatus : null;
 
   return {
     online: lastSeenAt > 0 && Date.now() - lastSeenAt < ONLINE_TTL_MS,
     lastSeenAt: lastSeenAt || null,
     hostname: String(row.hostname || ""),
-    rootDirs: Array.isArray(parseJson(row.root_dirs)) ? (parseJson(row.root_dirs) as string[]) : [],
-    folders: sanitizeFolders(parseJson(row.folders)),
-    executors: sanitizeExecutors(parseJson(row.executors)),
+    rootDirs: Array.isArray(parsedRoots) ? (parsedRoots as string[]) : [],
+    folders: sanitizeFolders(parseJsonSafe(row.folders)),
+    executors: sanitizeExecutors(parseJsonSafe(row.executors)),
+    setupStatus: freshStatus,
   };
 }
