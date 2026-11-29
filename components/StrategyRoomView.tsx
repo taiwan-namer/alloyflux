@@ -513,6 +513,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   /** generating：串流接收中；committing 保留相容（#9 後收尾改背景，不再擋輸入／送出） */
   const [generating, setGenerating] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [applyingTail, setApplyingTail] = useState(false);
   const streaming = generating;
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [streamBubbles, setStreamBubbles] = useState<StreamingMemberBubble[]>([]);
@@ -1256,6 +1257,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       }
 
       if (sawDone && (completion?.completionStatus === "ok" || completion?.completionStatus === "degraded")) {
+        setApplyingTail(false);
         if (completion.completionStatus === "degraded") setDegradedHint(true);
         setHoldHint(null);
         // input_ready 多半已解鎖；舊後端無此事件時在此補解鎖
@@ -1265,6 +1267,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       }
 
       // 連線先斷時，伺服器可能還在查資料。有進行中的回覆就讓畫面接上，不要先喊斷線。
+      setApplyingTail(false);
       setPendingUser(null);
       setGenerating(false);
       beginBackgroundReconcile(runId, sid);
@@ -1276,6 +1279,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       }
     } catch (e) {
       if (!isCurrent()) return;
+      setApplyingTail(false);
       setPendingUser(null);
       if ((e as Error)?.name === "AbortError") {
         // 使用者停止：stopGeneration 已 reconcileOnce，這裡略過
@@ -1382,12 +1386,14 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       return;
     }
     if (ev.type === "input_ready") {
-      // 伺服器：可見文字已完，落庫仍在跑 → 立刻可打字
+      // 伺服器：可見文字已完，落庫仍在跑 → 立刻可打字，但顯示套用中提示
+      setApplyingTail(true);
       unlockComposerAfterVisibleRef.current();
       return;
     }
     if (ev.type === "done") {
       // 收尾：顯示立刻對齊已接收全文（不卡住 committing）
+      setApplyingTail(false);
       flushDripNow();
     }
   }
@@ -1412,6 +1418,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   useEffect(() => {
     outboundRef.current = [];
     setOutbound([]);
+    setApplyingTail(false);
   }, [sessionId]);
 
   useEffect(() => {
@@ -2108,6 +2115,14 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   查看明細
                 </button>
               </div>
+            </div>
+          ) : null}
+
+          {applyingTail ? (
+            <div className="strategy-runner-setup-banner" role="status" aria-live="polite">
+              <span className="strategy-runner-setup-msg">
+                ⏳ 正在套用路線圖與派工變更…（完成後自動更新右側面板）
+              </span>
             </div>
           ) : null}
 

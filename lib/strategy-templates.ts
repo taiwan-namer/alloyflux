@@ -47,7 +47,7 @@ export const DEFAULT_3_AI_PRESET: RecommendedModelSlot[] = [
 ];
 
 /** stream 模式：JSON reply 留空，正文以分隔線前可見文字為準 */
-export const STREAM_REPLY_EMPTY_RULE = `重要（stream）：分隔線後 JSON 的 "reply" 必須固定填空字串 ""，不要把分隔線前已寫過的長文再重寫進 reply（節省輸出時間與費用）。其他欄位照常填。`;
+export const STREAM_REPLY_EMPTY_RULE = `重要（stream 加速）：分隔線後 JSON 務必極簡——絕對不要重寫 "reply"（省略即可），且「只輸出本回合實際有變動的欄位」，空陣列、false、或未變動的 summary／memoryUpdates／openQuestions／roomQueries／reportRequests 一律省略！例如單純清空路線圖只需輸出 {"ledgerOps":[{"op":"clear"}]}，不要多吐無用欄位拖慢收尾。`;
 
 const AUTOMAX_FLOW = `## 流程（phase）
 1. discovery：透過 Cursor 了解過往策略與證據。

@@ -154,9 +154,8 @@ function streamLeadSystem(template: StrategyTemplate, lean: boolean, execLabel =
 
 ${lean ? leanSopBlock(execLabel) : `${limitsBlock(execLabel)}\n\n${ledgerProtocolBlock(execLabel)}`}
 
-結構化 JSON 欄位必須包含：reply, phase, instructions, reportRequests, memoryUpdates, canStartRun, openQuestions, summary, suggestedAsks, roomQueries；需要時另加 ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision${lean ? "" : ", reportFocus"}。
-suggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 summary 裡的項目或缺口，禁止泛用盤點句，每句 40 字內。
 分隔標記必須單獨一行：${STRATEGY_STATE_DELIMITER}
+分隔線後 JSON 採「極簡差異輸出」——只填本回合真的有變動的欄位（可選欄位：phase, instructions, ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision, reportRequests, memoryUpdates, canStartRun, openQuestions, summary, suggestedAsks, roomQueries${lean ? "" : ", reportFocus"}），未變動或空陣列一律省略。
 要 ${execLabel} 做事時，分隔線前只寫「判定」（最多 5 行）和「交付命令」，命令原文放入 instructions。
 ${STREAM_REPLY_EMPTY_RULE}`;
 }
@@ -434,7 +433,8 @@ function parseAssistantStructured(
   if (nextStatus === "await_code" && instructions.length > 0) nextStatus = "reviewing";
 
   const nextDossier = mergeDossier(dossier, parsed.memoryUpdates);
-  const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+  const rawSummary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+  const summary = rawSummary || session.summary || "";
   const suggestedAsks = normalizeSuggestedAsks(parsed.suggestedAsks);
   const roomQueries = Array.isArray(parsed.roomQueries) ? parsed.roomQueries.slice(0, L.roomQueriesPerTurn) : [];
 
@@ -1112,7 +1112,6 @@ async function finalizeTurn(input: {
       ...(ledgerResult ? { ledger: ledgerResult.ledger } : {}),
     };
     if (suggestedAsks.length) nextMeta.suggestedAsks = suggestedAsks;
-    else delete nextMeta.suggestedAsks;
     await updateStrategySession(input.authUserId, input.sessionId, {
       status: nextStatus,
       ...(shouldAutoDispatch ? { pendingInstructions: toDispatch } : {}),
