@@ -316,13 +316,56 @@ function instructionText(raw) {
   return JSON.stringify(raw ?? "");
 }
 
-function runCliCapture(cmd, args, cwd) {
+function resolveCliExecution(cmd, args) {
+  if (process.platform !== "win32") {
+    return { file: cmd, args, shell: false };
+  }
+  try {
+    const raw = execFileSync("where", [cmd], { encoding: "utf8", env: process.env });
+    const hits = raw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const exe = hits.find((p) => /\.(exe|com)$/i.test(p));
+    if (exe) return { file: exe, args, shell: false };
+    const ps1 = hits.find((p) => /\.ps1$/i.test(p));
+    if (ps1) {
+      return {
+        file: "powershell.exe",
+        args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, ...args],
+        shell: false,
+      };
+    }
+    const cmdHit = hits.find((p) => /\.(cmd|bat)$/i.test(p));
+    if (cmdHit) {
+      const siblingPs1 = cmdHit.replace(/\.(cmd|bat)$/i, ".ps1");
+      if (existsSync(siblingPs1)) {
+        return {
+          file: "powershell.exe",
+          args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", siblingPs1, ...args],
+          shell: false,
+        };
+      }
+      return { file: "cmd.exe", args: ["/d", "/s", "/c", cmdHit, ...args], shell: false };
+    }
+  } catch {
+    /* fallback below */
+  }
+  return { file: cmd, args, shell: false };
+}
+
+function runCliCapture(cmd, args, cwd, stdinText = null) {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, {
+    const spec = resolveCliExecution(cmd, args);
+    const child = spawn(spec.file, spec.args, {
       cwd,
-      shell: process.platform === "win32",
-      stdio: ["ignore", "pipe", "pipe"],
+      env: process.env,
+      shell: spec.shell,
+      stdio: [stdinText != null ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    if (stdinText != null && child.stdin) {
+      child.stdin.end(stdinText, "utf8");
+    }
     let out = "";
     const push = (chunk) => {
       out += chunk.toString("utf8");
@@ -479,6 +522,21 @@ async function runSetupJob(job) {
       return;
     }
 
+    currentExecutors = detectExecutors(true);
+    const already = currentExecutors.find((e) => e.id === job.executor);
+    if (already?.mode === "cli") {
+      log(`[setup] ${cfg.label} already installed (cli); skipping reinstall`);
+      const opened = openLoginTerminal(job.executor, cwd);
+      await report(
+        "installed_needs_login",
+        opened
+          ? `✅ ${cfg.label} 已安裝並啟用全自動！已為你開啟本機登入視窗（若已登入過可直接關閉視窗）。`
+          : `✅ ${cfg.label} 已安裝並啟用全自動！`,
+        true,
+      );
+      return;
+    }
+
     log(`[setup] installing ${cfg.label}...`);
     await report("installing", `正在本機背景安裝 ${cfg.label}，約需 15～60 秒…`, true);
     const spec = cfg.install();
@@ -532,32 +590,40 @@ async function handleInstruction(item, executors) {
   );
   log(`[${executor}] written → ${mailbox}`);
 
+  const logCliResult = (name, res) => {
+    log(`[${name}] done exit=${res.code}`);
+    if (res.code !== 0 && res.out) {
+      const tail = res.out.split(/\r?\n/).filter(Boolean).slice(-2).join(" | ").slice(0, 240);
+      if (tail) log(`[${name}] output: ${tail}`);
+    }
+  };
+
   const execInfo = executors.find((e) => e.id === executor);
   if (executor === "codex" && execInfo?.mode === "cli") {
     log(`[codex] executing in ${cwd}...`);
-    const res = await runCliCapture("codex", ["exec", text], cwd);
-    log(`[codex] done exit=${res.code}`);
+    const res = await runCliCapture("codex", ["exec", "-"], cwd, text);
+    logCliResult("codex", res);
     await markDoneAndReport(item, "codex", cwd, res);
     return;
   }
   if (executor === "claude" && execInfo?.mode === "cli") {
     log(`[claude] executing in ${cwd}...`);
-    const res = await runCliCapture("claude", ["-p", text], cwd);
-    log(`[claude] done exit=${res.code}`);
+    const res = await runCliCapture("claude", ["-p"], cwd, text);
+    logCliResult("claude", res);
     await markDoneAndReport(item, "claude", cwd, res);
     return;
   }
   if (executor === "cursor" && execInfo?.mode === "cli") {
     log(`[cursor-agent] executing in ${cwd}...`);
     const res = await runCliCapture("cursor-agent", ["-p", text], cwd);
-    log(`[cursor-agent] done exit=${res.code}`);
+    logCliResult("cursor-agent", res);
     await markDoneAndReport(item, "cursor", cwd, res);
     return;
   }
   if (executor === "antigravity" && execInfo?.mode === "cli") {
     log(`[agy] executing in ${cwd}...`);
     const res = await runCliCapture("agy", ["-p", text], cwd);
-    log(`[agy] done exit=${res.code}`);
+    logCliResult("agy", res);
     await markDoneAndReport(item, "antigravity", cwd, res);
     return;
   }
