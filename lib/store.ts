@@ -500,18 +500,26 @@ export function looksSensitive(text: string): boolean {
   return SENSITIVE_RE.test(text);
 }
 
-/** 事實擷取（語氣改由 persona-style；此處不再把「請用…語氣」當 fact） */
+/** 事實擷取（僅抓長期身分／職業／專案背景；排除臨時操作、數值假設與疑問句） */
 const MEMORY_EXTRACT_RES: RegExp[] = [
-  /我是[^。！？\n]{2,80}/,
-  /我的職業[是為][^。！？\n]{2,80}/,
-  /我做[的]?[是為][^。！？\n]{2,80}/,
-  /我的專案[是為叫名稱]?[^。！？\n]{2,80}/,
+  /我是(?!(?:在|要|想|改|抓|負|正|用|說|問|看|猜|賭|買|賣|做多|做空|開倉|平倉|進場|出場|停損|停利|幫|把|從|以|這|那|有|沒|不|\d))[^。！？?？\n]{2,48}/,
+  /我的職業[是為][^。！？?？\n]{2,60}/,
+  /我做[的]?[是為](?!多|空|紙上|paper)[^。！？?？\n]{2,60}/,
+  /我的專案[是為叫名稱]?[^。！？?？\n]{2,60}/,
 ];
+
+function looksLikeTransientStatement(fact: string): boolean {
+  if (/[?？]/.test(fact)) return true;
+  if (/\d+\s*[uU%％]|停損|停利|槓桿|杠杆|K線|k線|反方向|掛價|回測|手續費|確定一次|猶豫/.test(fact)) {
+    return true;
+  }
+  return false;
+}
 
 function normalizeFact(raw: string): string | null {
   const fact = raw.replace(/\s+/g, " ").trim().slice(0, FACT_MAX_LEN);
   if (fact.length < FACT_MIN_LEN || fact.length > FACT_MAX_LEN) return null;
-  if (looksSensitive(fact)) return null;
+  if (looksSensitive(fact) || looksLikeTransientStatement(fact)) return null;
   return fact;
 }
 

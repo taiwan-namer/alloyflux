@@ -19,23 +19,22 @@ export type StyleDirective = {
 const SESSION_HINT_RE =
   /這[次篇輪則題回]|這一[次題輪]|本[次題篇輪]|先暫時|暫時先|只這一|僅此一|這一則/;
 
-const GLOBAL_HINT_RE =
-  /以後|之后|之後|每次|從今|从今|一律|永久|都這樣|都这样|當成習慣|記成習慣|記住這個|记住这个|請記住|请记住|幫我記住|帮我记住/;
-
-/** 明確語氣／排版／稱呼偏好 */
+/** 明確語氣／排版／稱呼偏好（避免誤抓「詳細文件」「之後的三分K」等一般內容） */
 const STYLE_LINE_RES: RegExp[] = [
-  /(?:以後|之后|之後|請|请)?[^。！？\n]{0,24}(?:簡短|短回|簡要|详细|詳細|详尽|詳盡)[^。！？\n]{0,40}/,
+  /(?:以後|之后|之後|請|请|回答|回覆|回复|盡量|尽量|都)[^。！？\n]{0,16}(?:簡短|短回|簡要|詳細|详细|詳盡|详尽)(?:一點|一点|回|回覆|回复|回答|說明|说明|講|讲|寫|写|即可|就好|點|点)/,
+  /(?:回答|回覆|回复)[^。！？\n]{0,8}(?:簡短|短回|簡要|詳細|详细|詳盡|详尽)[^。！？\n]{0,24}/,
   /(?:不要|別|别|别再|別再)(?:用)?(?:條列|列表|條列式|markdown\s*列表)[^。！？\n]{0,20}/,
   /(?:用|改成|改為|换成|換成)[^。！？\n]{1,24}(?:口吻|語氣|语气|腔調|腔调)/,
-  /(?:像|當|当)[^。！？\n]{1,16}(?:朋友|同事|顧問|老师|老師|老闆|老板)[^。！？\n]{0,24}(?:一樣|一样|般|聊天|說話|说话)?/,
+  /(?:像|當|当)[^。！？\n]{1,16}(?:朋友|同事|顧問|老师|老師|老闆|老板)[^。！？\n]{0,24}(?:一樣|一样|般|聊天|說話|说话)/,
   /叫我[^。！？\n]{1,20}/,
   /稱呼我[^。！？\n]{1,20}/,
   /先給(?:我)?(?:程式碼|代码|code)[^。！？\n]{0,30}/,
   /(?:不要|別|别)(?:先)?解釋[^。！？\n]{0,24}/,
   /回答[^。！？\n]{0,16}(?:不超過|不超过|最多|控制在)\s*\d+\s*(?:行|句|字|段)/,
-  /請用[^。！？\n]{1,40}(?:語氣|语气|語言|语言|回覆|回答|口吻)/,
+  /請用[^。！？\n]{1,30}(?:語氣|语气|語言|语言|口吻|方式回覆|方式回答)/,
   /說話[^。！？\n]{0,20}(?:毒舌|直接|溫柔|温柔|正式|隨便|随便)[^。！？\n]{0,20}/,
-  /排版[^。！？\n]{0,40}/,
+  /(?:回答|回覆|回复|以後|之后|之後|請|请|不要|別|别)[^。！？\n]{0,10}排版[^。！？\n]{0,24}/,
+  /排版(?:請|请|改為|改成|換成|换成|盡量|尽量|不要|別|别)[^。！？\n]{1,24}/,
 ];
 
 function normalizeStyleText(raw: string): string | null {
@@ -64,11 +63,16 @@ export function stripSessionStylePrefix(text: string): string {
  * - 僅有風格句、無範圍詞 → 預設 global（長期偏好）
  */
 export function extractStyleDirectives(content: string): StyleDirective[] {
-  const text = content?.trim() ?? "";
+  // 剝離貼上附件區塊，避免附件內的報告／規範標題被誤記成使用者語氣偏好
+  const stripped = (content ?? "")
+    .replace(/\n*--- \[附件檔案[:：][^\]]+\] ---[\s\S]*?(?:--- \[附件結束\] ---|$)/g, "")
+    .trim();
+  const text = stripped;
   if (!text) return [];
+  // 過長貼文（非語氣指令）或純提問句不擷取語氣偏好
+  if (text.length > 600) return [];
 
   const hasSession = SESSION_HINT_RE.test(text);
-  const hasGlobal = GLOBAL_HINT_RE.test(text);
 
   // 若只有 session 提示但沒有抓到風格句，整句可能是「這篇用小學生…」
   const found: string[] = [];
@@ -76,7 +80,10 @@ export function extractStyleDirectives(content: string): StyleDirective[] {
     re.lastIndex = 0;
     const m = text.match(re);
     if (m?.[0]) {
-      const n = normalizeStyleText(m[0]);
+      const rawHit = m[0].trim();
+      // 忽略 Markdown 標題／編號標題／表格列／純疑問句
+      if (/^(?:#{1,4}\s|\d+\.\s|\|)/.test(rawHit) || /[?？]$/.test(rawHit)) continue;
+      const n = normalizeStyleText(rawHit);
       if (n) found.push(n);
     }
   }
@@ -94,20 +101,13 @@ export function extractStyleDirectives(content: string): StyleDirective[] {
         found.push(n.startsWith("這") || n.startsWith("这") ? n : normalizeStyleText(text.slice(0, 100)) || n);
       }
     }
-    if (!found.length && hasGlobal) {
-      const n = normalizeStyleText(
-        text.match(/(?:以後|之后|之後|請記住|请记住|記住)[^。！？\n]{2,100}/)?.[0] || "",
-      );
-      if (n) found.push(n);
-    }
+    // 注意：不再因單純出現「之後／以後」就整句存入 style（會把「之後的三分K…」「以後看怎麼執行」污染成全局語氣）
   }
 
-  // 無範圍詞也無風格句 → 不擷取
+  // 無風格句 → 不擷取
   if (!found.length) return [];
 
-  // 純 session 提示優先；否則有風格句時：
-  // - 明確 session → session
-  // - 明確 global 或無範圍 → global
+  // 明確 session → session；明確 global 或純風格句 → global
   const finalScope: StyleScope = hasSession ? "session" : "global";
 
   const seen = new Set<string>();

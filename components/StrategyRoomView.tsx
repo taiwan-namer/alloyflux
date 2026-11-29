@@ -37,6 +37,7 @@ import {
 } from "@/components/strategy-types";
 import SafeLightMarkdown from "@/components/SafeLightMarkdown";
 import { createAdaptiveDripDriver } from "@/lib/adaptive-drip";
+import { previewUserText, shouldCollapseUserText } from "@/lib/user-message-display";
 import { asksFromSummary, normalizeSuggestedAsks } from "@/lib/strategy-suggested-asks";
 import {
   applyServerTemplateId,
@@ -151,13 +152,62 @@ type MessageItemProps = {
   m: StrategySessionMessage;
 };
 
+function StrategyCopyButton({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  if (!text.trim()) return null;
+  return (
+    <button
+      type="button"
+      className="ghost strategy-msg-copy-btn"
+      title={done ? "已複製" : "複製全文"}
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          setDone(true);
+          setTimeout(() => setDone(false), 1500);
+        } catch {
+          /* ignore */
+        }
+      }}
+    >
+      {done ? "已複製 ✓" : "複製"}
+    </button>
+  );
+}
+
+function StrategyUserBody({ content }: { content: string }) {
+  const collapse = shouldCollapseUserText(content);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    setExpanded(false);
+  }, [content]);
+
+  if (!collapse) {
+    return <pre className="strategy-msg-body">{content}</pre>;
+  }
+  return (
+    <div className="strategy-msg-collapse">
+      <pre className="strategy-msg-body">{expanded ? content : previewUserText(content)}</pre>
+      <button
+        type="button"
+        className="ghost strategy-msg-collapse-btn"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        {expanded ? "收合" : `展開全文（${content.length.toLocaleString("zh-TW")} 字）`}
+      </button>
+    </div>
+  );
+}
+
 const MessageItem = memo(
   function MessageItem({ m }: MessageItemProps) {
     return (
-      <div className={`strategy-msg strategy-msg-${m.role}`}>
+      <div className={`strategy-msg strategy-msg-${m.role}${m.structured?.source === "cursor" ? " is-cursor" : ""}`}>
         <div className="strategy-msg-role">
           {messageRoleLabel(m)}
           <ReplyClock at={m.createdAt} />
+          <StrategyCopyButton text={m.content} />
         </div>
         {m.role === "assistant" && m.completionStatus === "partial" ? (
           <div className="muted" style={{ fontSize: 12, marginBottom: 4 }}>
@@ -171,7 +221,7 @@ const MessageItem = memo(
             </div>
           )
         ) : (
-          <pre className="strategy-msg-body">{m.content}</pre>
+          <StrategyUserBody content={m.content} />
         )}
       </div>
     );
@@ -1102,7 +1152,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     if (ev.type === "thinking" || ev.type === "ping") return;
     if (ev.type === "stage") {
       if (ev.stage === "queued") setHoldHint("上一則還在查資料，這則已排隊");
-      else if (!bubblesRef.current.some((b) => b.content.trim())) setHoldHint("主持人正在整理");
+      else if (ev.stage === "thinking" && !bubblesRef.current.some((b) => b.content.trim())) {
+        setHoldHint("AI 正在深度思考中…");
+      } else if (!bubblesRef.current.some((b) => b.content.trim())) {
+        setHoldHint("主持人正在整理");
+      }
       return;
     }
     if (ev.type === "notice" && ev.message) {
@@ -1130,7 +1184,16 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     if (ev.type === "text" && ev.text) {
       setHoldHint(null);
       const buf = bubblesRef.current;
-      if (!buf.length) {
+      const target =
+        [...buf]
+          .reverse()
+          .find(
+            (b) =>
+              !b.done &&
+              (!ev.role || b.role === ev.role) &&
+              (!ev.modelId || b.modelId === ev.modelId),
+          ) ?? buf[buf.length - 1];
+      if (!target) {
         buf.push({
           key: `lead-${Date.now()}`,
           role: String(ev.role || "lead"),
@@ -1140,14 +1203,23 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           done: false,
         });
       } else {
-        buf[buf.length - 1]!.content += ev.text;
+        target.content += ev.text;
       }
       syncDripFromReceived();
       return;
     }
     if (ev.type === "member_done") {
       const buf = bubblesRef.current;
-      if (buf.length) buf[buf.length - 1]!.done = true;
+      const target =
+        [...buf]
+          .reverse()
+          .find(
+            (b) =>
+              !b.done &&
+              (!ev.role || b.role === ev.role) &&
+              (!ev.modelId || b.modelId === ev.modelId),
+          ) ?? buf[buf.length - 1];
+      if (target) target.done = true;
       syncDripFromReceived();
       return;
     }

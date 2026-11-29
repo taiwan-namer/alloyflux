@@ -35,6 +35,15 @@ describe("extractStyleDirectives 全局 vs 本串", () => {
     assert.ok(d.some((x) => /程式碼|代码|解釋/.test(x.text)));
     assert.ok(d.every((x) => x.scope === "global"));
   });
+
+  it("一般對話含「之後／以後／詳細文件／排版問題」不可誤記成全局 style", () => {
+    assert.deepEqual(extractStyleDirectives("之後的三分K都是追多的時機"), []);
+    assert.deepEqual(extractStyleDirectives("之後回撤 1% 出場"), []);
+    assert.deepEqual(extractStyleDirectives("之後怎進場? 他是要超過剛剛那跟的量才會進場嗎"), []);
+    assert.deepEqual(extractStyleDirectives("以後看怎麼執行"), []);
+    assert.deepEqual(extractStyleDirectives("3. 詳細文件與規範："), []);
+    assert.deepEqual(extractStyleDirectives("幫我看看這份簡報的排版有沒有問題？"), []);
+  });
 });
 
 describe("style 衝突覆蓋", () => {

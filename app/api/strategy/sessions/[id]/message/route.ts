@@ -145,8 +145,14 @@ suggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 su
 ${STREAM_REPLY_EMPTY_RULE}`;
 }
 
-function advisorSystem(label: string): string {
-  return `你是會議室顧問「${label}」。用繁體中文給出精簡審查意見（風險、漏洞、可執行建議）。只要純文字，不要 JSON、不要程式碼圍欄、不要分隔標記。控制在 400 字內。`;
+function advisorSystem(label: string, role?: string): string {
+  const focus =
+    role === "critic"
+      ? "聚焦：指出反例、未驗證假設、邏輯漏洞或隱藏風險。"
+      : role === "engineer"
+        ? "聚焦：評估實作代價、最小改動範圍、回歸風險與可驗證的測試方式。"
+        : "聚焦：提出盲點、風險與可執行建議。";
+  return `你是會議室顧問「${label}」。用繁體中文給出精煉審查意見。${focus}不要重複已知背景或客套話；若無新增盲點可簡短附議。只要純文字，不要 JSON、不要程式碼圍欄、不要分隔標記。控制在 300 字內。`;
 }
 
 async function buildContextBlock(
@@ -163,7 +169,7 @@ async function buildContextBlock(
   const pkg = ledger.currentPackage;
   const packageSince = pkg && pkg.status !== "accepted" ? pkg.createdAt : 0;
   const sourceBlock = fromWeb
-    ? "## 發言來源\n本回合訊息來自：使用者（網頁）"
+    ? "## 發言來源\n本回合訊息來自：使用者（網頁）。請直接回答使用者問題（結論、取捨、風險或選項，排版清楚）；只有確實需要 Cursor 動手時才附交付命令與 instructions，單純討論或問答時 instructions 可留空。"
     : "## 發言來源\n本回合訊息來自：Cursor。可見回覆只能是短「判定」（最多 5 行）加「交付命令」。交付命令必須完整（路徑／要跑的指令或「僅用訊息回覆」／不做的事／驗收），並全文寫進 instructions。若 instructions 留空或過短，平台會用交付命令補派。禁止只給結語、方向，或「請依下列／接續／先補證據」。通過且有下一項就接 workPackage 與完整命令；結案且無下一項則判定段寫結論即可，不要派 hold／停止派工。還差就寫「還差」加一條修正命令，phase 填 reviewing；禁止寫「不通過」或 phase=await_code。訊息交付≠停會；禁止停止派工／中斷會議／等使用者恢復。";
 
   if (lean) {
@@ -185,15 +191,19 @@ async function buildContextBlock(
     return { contextBlock, dossier };
   }
 
-  const reports = await listSessionReports(authUserId, session.id, 30);
-  const runs = await listRunsForSession(authUserId, session.id, 3);
-  const { text: workspaceBrief } = await buildWorkspaceBrief(authUserId, session.workspaceId, {
-    excludeSessionId: session.id,
-  });
+  const [reports, runs, wsBriefPack, dispatchList] = await Promise.all([
+    listSessionReports(authUserId, session.id, 30),
+    listRunsForSession(authUserId, session.id, 3),
+    buildWorkspaceBrief(authUserId, session.workspaceId, {
+      excludeSessionId: session.id,
+    }),
+    session.autoDispatch ? Promise.resolve([]) : listSessionDispatch(authUserId, session.id, 50),
+  ]);
+  const { text: workspaceBrief } = wsBriefPack;
   const queryResults = readRoomQueryResults(session.meta);
   const awaitingApproval = session.autoDispatch
     ? []
-    : (await listSessionDispatch(authUserId, session.id, 50)).filter((d) => d.status === "pending");
+    : dispatchList.filter((d) => d.status === "pending");
 
   const { bodies: reportBodies, index: reportIndex } = buildReportInjection(reports, {
     lastHostTurnAt: ledger.lastHostTurn?.at ?? 0,
@@ -465,38 +475,44 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     if (countCursorTurnsSinceWeb(recent) >= L.leanCursorTurnsPerTask) return saveNote("turn_budget");
   }
 
-  if (!fromWeb && body.stream !== true) {
-    const dup = await findRecentDuplicateTurn(auth.user.id, sessionId, content);
-    if (dup) {
-      return Response.json({
-        session: await getStrategySession(auth.user.id, sessionId),
-        assistant: { ...dup.structured, reply: dup.content, duplicate: true },
-        dossier: readDossier(session.meta),
-        limits: L,
-      });
-    }
+  const wantStream = body.stream === true;
+  const [dupTurn, webRepeat, userBalance, template] = await Promise.all([
+    !fromWeb && !wantStream ? findRecentDuplicateTurn(auth.user.id, sessionId, content) : Promise.resolve(null),
+    fromWeb ? findRecentWebRepeat(auth.user.id, sessionId, content) : Promise.resolve(false),
+    balance(auth.user.id),
+    resolveTemplateForSession(auth.user.id, session),
+  ]);
+
+  if (dupTurn) {
+    return Response.json({
+      session: await getStrategySession(auth.user.id, sessionId),
+      assistant: { ...dupTurn.structured, reply: dupTurn.content, duplicate: true },
+      dossier: readDossier(session.meta),
+      limits: L,
+    });
   }
 
-  if (fromWeb && (await findRecentWebRepeat(auth.user.id, sessionId, content))) {
+  if (webRepeat) {
     return Response.json(
       { error: "同一句剛剛已送出並回覆過；若要主持人重新處理，請換個說法或補充內容", duplicate: true },
       { status: 409 },
     );
   }
 
-  if ((await balance(auth.user.id)) <= 0) {
+  if (userBalance <= 0) {
     return Response.json({ error: "Insufficient credits" }, { status: 402 });
   }
 
   // 排隊，不拒絕。上一則還在寫就等到它收完再處理；沒心跳的鎖約一分鐘後失效。
   // 網頁串流要先把連線打開再等：Cursor 查資料時這段可能很久，空等會被中間層切斷，畫面就變成「連線中斷」。
   const lockToken = `lock_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-  const wantStreamEarly = body.stream === true;
+  const wantStreamEarly = wantStream;
   if (!wantStreamEarly) {
     const queued = await waitForRoomTurn(auth.user.id, sessionId, lockToken, req.signal);
     if (!queued) {
       return Response.json({ error: "aborted", aborted: true }, { status: 499 });
     }
+    session = (await getStrategySession(auth.user.id, sessionId)) ?? session;
   }
   const heartbeat = setInterval(() => {
     void refreshTurnLock(auth.user.id, sessionId, lockToken).catch(() => {});
@@ -508,9 +524,6 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     });
   };
 
-  session = (await getStrategySession(auth.user.id, sessionId)) ?? session;
-  const wantStream = body.stream === true;
-  const template = await resolveTemplateForSession(auth.user.id, session);
   const members = resolveSessionMembers(session).map((m) => ({ ...m }));
   if (body.model?.trim()) {
     const lead = members.find((m) => m.role === "lead");
@@ -1025,7 +1038,7 @@ async function finalizeTurn(input: {
   });
 
   if (!skipLedger) {
-    let nextMeta: Record<string, unknown> = {
+    const nextMeta: Record<string, unknown> = {
       ...baseMeta,
       dossier: nextDossier,
       roomQueryResults: nextQueryResults,
@@ -1034,22 +1047,31 @@ async function finalizeTurn(input: {
     };
     if (suggestedAsks.length) nextMeta.suggestedAsks = suggestedAsks;
     else delete nextMeta.suggestedAsks;
-    try {
-      nextMeta = await absorbStrategyRoomMemory({
-        userId: input.authUserId,
-        sessionId: input.sessionId,
-        meta: nextMeta,
-        lean: readRoomMode(baseMeta) === "lean",
-      });
-    } catch (e) {
-      console.warn("[strategy-memory] absorb failed", e instanceof Error ? e.message : e);
-    }
     await updateStrategySession(input.authUserId, input.sessionId, {
       status: nextStatus,
       ...(shouldAutoDispatch ? { pendingInstructions: toDispatch } : {}),
       meta: nextMeta,
       model: input.leadModelId,
       summary,
+    });
+    // 記憶吸收移到背景執行（重讀最新 meta 再寫入），不阻塞本回合 done 與鎖釋放
+    const absorbUserId = input.authUserId;
+    const absorbSessionId = input.sessionId;
+    const absorbLean = readRoomMode(baseMeta) === "lean";
+    after(async () => {
+      try {
+        const latest = await getStrategySession(absorbUserId, absorbSessionId);
+        if (!latest) return;
+        const absorbedMeta = await absorbStrategyRoomMemory({
+          userId: absorbUserId,
+          sessionId: absorbSessionId,
+          meta: latest.meta,
+          lean: absorbLean,
+        });
+        await updateStrategySession(absorbUserId, absorbSessionId, { meta: absorbedMeta });
+      } catch (e) {
+        console.warn("[strategy-memory] background absorb failed", e instanceof Error ? e.message : e);
+      }
     });
   } else {
     await updateStrategySession(input.authUserId, input.sessionId, {
@@ -1337,91 +1359,103 @@ async function handleStreamMode(opts: {
       };
 
       try {
-        // Advisors
-        for (const adv of advisors) {
-          if (req.signal.aborted) {
-            aborted = true;
-            break;
-          }
+        // Advisors：多顧問並行執行（3 AI 會議室可將顧問等待時間減半），各自即時串流到前端氣泡
+        if (advisors.length > 0 && !req.signal.aborted) {
           if (Date.now() - startedAt > ADVISOR_BUDGET_MS) {
             send({
               type: "notice",
               message: "已超過 180 秒顧問預算，略過剩餘顧問，交由主導彙總",
             });
-            break;
-          }
-          if ((await balance(authUserId)) <= 0) {
+          } else if ((await balance(authUserId)) <= 0) {
             send({ type: "notice", message: "餘額不足，略過剩餘顧問" });
-            break;
-          }
-          const advModel = findModel(adv.modelId);
-          if (!advModel) {
-            send({ type: "notice", message: `略過未知模型 ${adv.modelId}` });
-            continue;
-          }
+          } else {
+            const advResults = await Promise.all(
+              advisors.map(async (adv) => {
+                if (req.signal.aborted) {
+                  aborted = true;
+                  return null;
+                }
+                const advModel = findModel(adv.modelId);
+                if (!advModel) {
+                  send({ type: "notice", message: `略過未知模型 ${adv.modelId}` });
+                  return null;
+                }
 
-          send({
-            type: "member_start",
-            role: adv.role,
-            modelId: adv.modelId,
-            label: adv.label,
-          });
+                send({
+                  type: "member_start",
+                  role: adv.role,
+                  modelId: adv.modelId,
+                  label: adv.label,
+                });
 
-          let text = "";
-          let doneEv: DoneBill | null = null;
-          const advUpstream: ChatMessage[] = [
-            ...upstreamBase,
-            {
-              role: "user",
-              content: `請針對上一則使用者訊息與脈絡，以「${adv.label}」視角給出審查意見。`,
-            },
-          ];
-          try {
-            for await (const ev of routeChat(
-              advModel,
-              advUpstream,
-              authUserId,
-              req.signal,
-              undefined,
-              advisorSystem(adv.label),
-              undefined,
-              { researchQuery: "", cacheAffinityId: sessionId },
-            )) {
-              // thinking 靜默丟棄，不轉發前端
-              if (ev.type === "text") {
-                text += ev.text;
-                send({ type: "text", text: ev.text, modelId: adv.modelId, role: adv.role });
-              }
-              if (ev.type === "done") {
-                doneEv = {
-                  usage: ev.usage,
-                  officialCostPoints: ev.officialCostPoints,
-                  chargedPoints: ev.chargedPoints,
-                  sourceId: ev.sourceId,
-                  jobId: ev.jobId,
-                };
-              }
+                let text = "";
+                let doneEv: DoneBill | null = null;
+                let advSentThinking = false;
+                const advUpstream: ChatMessage[] = [
+                  ...upstreamBase,
+                  {
+                    role: "user",
+                    content: `請針對上一則使用者訊息與脈絡，以「${adv.label}」視角給出審查意見。`,
+                  },
+                ];
+                try {
+                  for await (const ev of routeChat(
+                    advModel,
+                    advUpstream,
+                    authUserId,
+                    req.signal,
+                    undefined,
+                    advisorSystem(adv.label, adv.role),
+                    undefined,
+                    { researchQuery: "", cacheAffinityId: sessionId },
+                  )) {
+                    if (ev.type === "thinking" && !text && !advSentThinking) {
+                      advSentThinking = true;
+                      send({ type: "stage", stage: "thinking" });
+                    }
+                    if (ev.type === "text") {
+                      text += ev.text;
+                      send({ type: "text", text: ev.text, modelId: adv.modelId, role: adv.role });
+                    }
+                    if (ev.type === "done") {
+                      doneEv = {
+                        usage: ev.usage,
+                        officialCostPoints: ev.officialCostPoints,
+                        chargedPoints: ev.chargedPoints,
+                        sourceId: ev.sourceId,
+                        jobId: ev.jobId,
+                      };
+                    }
+                  }
+                } catch (e) {
+                  if (isAbortError(e) || req.signal.aborted) {
+                    aborted = true;
+                    return null;
+                  }
+                  send({
+                    type: "notice",
+                    message: `顧問 ${adv.label} 失敗：${e instanceof Error ? e.message : String(e)}`,
+                  });
+                  return null;
+                }
+
+                if (aborted || req.signal.aborted) {
+                  aborted = true;
+                  return null;
+                }
+                if (doneEv && text.trim()) {
+                  send({ type: "member_done", role: adv.role, modelId: adv.modelId, label: adv.label });
+                  return { adv, advModel, text: text.trim(), doneEv };
+                }
+                return null;
+              }),
+            );
+
+            for (const r of advResults) {
+              if (!r) continue;
+              advisorTexts.push({ member: r.adv, text: r.text });
+              await settle(r.advModel, r.text, r.doneEv);
             }
-          } catch (e) {
-            if (isAbortError(e) || req.signal.aborted) {
-              aborted = true;
-              break;
-            }
-            send({
-              type: "notice",
-              message: `顧問 ${adv.label} 失敗：${e instanceof Error ? e.message : String(e)}`,
-            });
-            continue;
-          }
-
-          if (aborted || req.signal.aborted) {
-            aborted = true;
-            break;
-          }
-          if (doneEv && text.trim()) {
-            await settle(advModel, text, doneEv);
-            advisorTexts.push({ member: adv, text: text.trim() });
-            send({ type: "member_done", role: adv.role, modelId: adv.modelId, label: adv.label });
           }
         }
 
@@ -1566,6 +1600,7 @@ async function handleStreamMode(opts: {
           stopUpstream(action);
         }, 1000);
 
+        let leadSentThinking = false;
         try {
           for await (const ev of routeChat(
             leadModel,
@@ -1588,7 +1623,10 @@ async function handleStreamMode(opts: {
               stopUpstream(action);
               break;
             }
-            // thinking 靜默丟棄，不轉發前端
+            if (ev.type === "thinking" && !leadVisiblePartial && !leadSentThinking) {
+              leadSentThinking = true;
+              send({ type: "stage", stage: "thinking" });
+            }
             if (ev.type === "text") {
               const visible = tail.push(ev.text);
               if (visible) {

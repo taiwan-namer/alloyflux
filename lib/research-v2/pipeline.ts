@@ -39,8 +39,44 @@ export function isResearchPipelineV2Enabled(): boolean {
   return true;
 }
 
-function lastUserText(messages: ChatTurn[]): string {
-  return [...messages].reverse().find((m) => m.role === "user")?.content?.trim() ?? "";
+const FOLLOWUP_SEARCH_NUDGE_RE =
+  /上網查|幫我查|去查|查一下|查查看|叫你查|沒查|沒有查|最新狀況|最新進度|最新結果|重查|再查|搜尋一下|搜一下|有了啦|你查|查了/;
+
+const PURE_NUDGE_RE =
+  /^(?:[?？!！.。…\s]+|(?:有了啦|對啊|那現在|目前呢|結果呢|你上網查啊|上網查啊?|你都沒查(?:最新狀況)?|幫我查(?:一下)?|去查(?:一下)?|查一下|再查一次)[?？!！.。…\s]*)$/;
+
+function stripAttachmentBodies(text: string): string {
+  return text
+    .replace(/\n*--- \[附件檔案[:：][^\]]+\] ---[\s\S]*?(?:--- \[附件結束\] ---|$)/g, "")
+    .trim();
+}
+
+/**
+ * 解析要送進 Research Planner 的使用者查詢：
+ * 若本輪為簡短追問／催促上網查（如「有了啦 你上網查啊」「…都已經叫你查了2026-11/28ㄟ」「你都沒查最新狀況」），
+ * 自動補上前一則有實質主題的使用者提問，避免搜尋引擎只搜「上網查」而抓回無關新聞。
+ */
+export function resolveResearchUserText(messages: ChatTurn[]): string {
+  const userMsgs = messages
+    .filter((m) => m.role === "user")
+    .map((m) => m.content?.trim() ?? "")
+    .filter(Boolean);
+  if (!userMsgs.length) return "";
+  const last = userMsgs[userMsgs.length - 1]!;
+  const isShortNudge =
+    last.length <= 48 &&
+    (FOLLOWUP_SEARCH_NUDGE_RE.test(last) || PURE_NUDGE_RE.test(last));
+  if (!isShortNudge || userMsgs.length < 2) return last;
+
+  for (let i = userMsgs.length - 2; i >= 0; i--) {
+    const prev = stripAttachmentBodies(userMsgs[i]!);
+    if (prev.length < 6) continue;
+    if (PURE_NUDGE_RE.test(prev)) continue;
+    if (prev.length <= 24 && FOLLOWUP_SEARCH_NUDGE_RE.test(prev)) continue;
+    const clippedPrev = prev.length > 220 ? `${prev.slice(0, 220)}…` : prev;
+    return `${clippedPrev}\n（使用者追問：${last}）`;
+  }
+  return last;
 }
 
 function composeLiveQuery(plan: ResearchPlan): string {
@@ -201,7 +237,7 @@ export async function runResearchPipelineV2(opts: PipelineOptions): Promise<Rese
   const started = Date.now();
   const requestId = opts.requestId || crypto.randomUUID();
   const supplyPath = opts.supplyPath ?? "unknown";
-  const text = lastUserText(opts.messages);
+  const text = resolveResearchUserText(opts.messages);
   const plan = planResearch({ text, now: opts.now, timeZone: opts.timeZone });
 
   if (!plan.requireLive || plan.intent === "skip") {

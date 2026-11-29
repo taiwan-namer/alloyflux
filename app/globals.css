@@ -4434,3 +4434,50 @@ th {
     grid-template-columns: 1fr;
   }
 }
+
+/* Markdown blockquote & h4 (general chat + strategy room) */
+.md blockquote.md-quote {
+  margin: 10px 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--accent, #60a5fa);
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 0 8px 8px 0;
+  color: inherit;
+}
+
+.md blockquote.md-quote p {
+  margin: 4px 0;
+}
+
+.md blockquote.md-quote p:first-child {
+  margin-top: 0;
+}
+
+.md blockquote.md-quote p:last-child {
+  margin-bottom: 0;
+}
+
+.md h4 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 12px 0 6px;
+}
+
+/* Strategy room message copy & collapse controls */
+.strategy-msg-copy-btn {
+  margin-left: auto;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  opacity: 0.72;
+}
+
+.strategy-msg-copy-btn:hover {
+  opacity: 1;
+}
+
+.strategy-msg-collapse-btn {
+  margin-top: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+}

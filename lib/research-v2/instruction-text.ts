@@ -8,7 +8,7 @@
  * 不用裸「搜尋／上網」——會誤中「原生搜尋」「不要上網」。
  */
 export const EXPLICIT_LIVE_DEMAND_RE =
-  /今天|今日|最新|最近\s*\d+\s*天|過去\s*\d+\s*天|近\s*\d+\s*天|過去一週|近一週|本週|本周|幫我查|請查(?!證)|查一下|細查|詳查|深查|查明|搜一下|找看看|上網查|幫我搜|請搜尋|搜尋一下|搜索一下|找全文|查全文|google(?:\s*(?:一下|search))?|breaking\s*news|latest\s+news|past\s+\d+\s+days?/i;
+  /今天|今日|最新|最近\s*\d+\s*天|過去\s*\d+\s*天|近\s*\d+\s*天|過去一週|近一週|本週|本周|幫我查|請查(?!證)|查一下|細查|詳查|深查|查明|搜一下|找看看|上網查|叫你查|去查|開票|賠率|幫我搜|請搜尋|搜尋一下|搜索一下|找全文|查全文|google(?:\s*(?:一下|search))?|breaking\s*news|latest\s+news|past\s+\d+\s+days?/i;
 
 /** 深度查證／案例／判例／法規／運作機制關鍵詞（不含開發語法） */
 export const DEEP_RESEARCH_CUE_RE =

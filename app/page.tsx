@@ -727,9 +727,9 @@ function SourceChip({ href, label }: { href: string; label?: string }) {
 
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
-  // 順序：<br> 換行 → 粗斜體 → 粗體 → 斜體 → 行內碼 → Markdown 連結 → 裸 URL
+  // 順序：<br> 換行 → 粗斜體 → 粗體 → 斜體 → 刪除線 → 行內碼 → Markdown 連結 → 裸 URL
   const re =
-    /(<br\s*\/?>|\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)|`[^`]+`|\[[^\]]+\]\([^)\s]+\)|https?:\/\/[^\s<>\[\]（）]+)/gi;
+    /(<br\s*\/?>|\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|(?<!\*)\*(?!\s)([^*\n]+?)(?<!\s)\*(?!\*)|~~[^~\n]+~~|`[^`]+`|\[[^\]]+\]\([^)\s]+\)|https?:\/\/[^\s<>\[\]（）]+)/gi;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -748,6 +748,8 @@ function renderInline(text: string): ReactNode[] {
       nodes.push(<strong key={`b${key++}`}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith("*") && token.endsWith("*")) {
       nodes.push(<em key={`i${key++}`}>{token.slice(1, -1)}</em>);
+    } else if (token.startsWith("~~") && token.endsWith("~~")) {
+      nodes.push(<del key={`s${key++}`}>{token.slice(2, -2)}</del>);
     } else if (token.startsWith("`")) {
       nodes.push(
         <code key={`c${key++}`} className="inline">
@@ -914,11 +916,23 @@ function LightMarkdown({
     let listItems: { ordered: boolean; text: string }[] = [];
     let listOrdered = false;
     let para: string[] = [];
+    let quoteLines: string[] = [];
 
     const flushPara = () => {
       if (!para.length) return;
       out.push(<p key={`p${keyBase}-${out.length}`}>{renderInline(para.join("\n"))}</p>);
       para = [];
+    };
+    const flushQuote = () => {
+      if (!quoteLines.length) return;
+      out.push(
+        <blockquote key={`q${keyBase}-${out.length}`} className="md-quote">
+          {quoteLines.map((ql, qi) => (
+            <p key={qi}>{renderInline(ql)}</p>
+          ))}
+        </blockquote>,
+      );
+      quoteLines = [];
     };
     const flushList = () => {
       if (!listItems.length) return;
@@ -936,9 +950,10 @@ function LightMarkdown({
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       // 因 stable 以 \n 結尾，最後一個空行代表段落結束，交給 trim === "" 處理
-      const heading = /^(#{1,3})\s+(.+)$/.exec(line);
-      const bullet = /^[-*]\s+(.+)$/.exec(line);
-      const numbered = /^(\d+)\.\s+(.+)$/.exec(line);
+      const heading = /^(#{1,4})\s+(.+)$/.exec(line);
+      const quote = /^>\s?(.*)$/.exec(line);
+      const bullet = /^\s*[-*]\s+(.+)$/.exec(line);
+      const numbered = /^\s*(\d+)\.\s+(.+)$/.exec(line);
       const hr = /^(-{3,}|\*{3,}|_{3,})\s*$/.test(line);
       const tableStart =
         line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]);
@@ -946,6 +961,7 @@ function LightMarkdown({
       if (tableStart) {
         flushList();
         flushPara();
+        flushQuote();
         const header = parseTableRow(line);
         i += 1; // skip separator
         const rows: string[][] = [];
@@ -979,33 +995,44 @@ function LightMarkdown({
       } else if (heading) {
         flushList();
         flushPara();
-        const level = heading[1].length;
-        const Tag = `h${level}` as "h1" | "h2" | "h3";
+        flushQuote();
+        const level = Math.min(heading[1].length, 4);
+        const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4";
         out.push(<Tag key={`h${keyBase}-${out.length}`}>{renderInline(heading[2])}</Tag>);
+      } else if (quote) {
+        flushList();
+        flushPara();
+        quoteLines.push(quote[1]);
       } else if (hr) {
         flushList();
         flushPara();
+        flushQuote();
         out.push(<hr key={`hr${keyBase}-${out.length}`} />);
       } else if (bullet) {
         flushPara();
+        flushQuote();
         if (listItems.length && listOrdered) flushList();
         listOrdered = false;
         listItems.push({ ordered: false, text: bullet[1] });
       } else if (numbered) {
         flushPara();
+        flushQuote();
         if (listItems.length && !listOrdered) flushList();
         listOrdered = true;
         listItems.push({ ordered: true, text: numbered[2] });
       } else if (line.trim() === "") {
         flushList();
         flushPara();
+        flushQuote();
       } else {
         flushList();
+        flushQuote();
         para.push(line);
       }
     }
     flushList();
     flushPara();
+    flushQuote();
     if (tail) {
       out.push(
         <p key={`tail${keyBase}`} className="md-stream-tail">
