@@ -2811,9 +2811,9 @@ export default function ChatPage() {
     return true;
   }
 
-  async function decideDispatch(action: "dispatch" | "reject") {
+  async function decideDispatch(action: "dispatch" | "reject", overrideIds?: string[]) {
     const sessionId = strategyDetail?.session.id;
-    const ids = [...dispatchSelected];
+    const ids = overrideIds?.length ? overrideIds : [...dispatchSelected];
     if (!sessionId || !ids.length) return;
     setStrategyError(null);
     const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(sessionId)}/dispatch`, {
@@ -4727,7 +4727,7 @@ export default function ChatPage() {
             void refreshWallet();
           }}
           onStreamingChange={setStrategySending}
-          onDecideDispatch={(action) => void decideDispatch(action)}
+          onDecideDispatch={(action, ids) => void decideDispatch(action, ids)}
           onToggleAutoDispatch={(next) => void toggleAutoDispatch(next)}
           onSaveMemory={() => void saveWorkspaceMemory()}
           onPauseAction={(action) => void handlePauseAction(action)}

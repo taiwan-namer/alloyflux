@@ -68,6 +68,7 @@ import {
   readLedger,
   renderLedgerAnchor,
   renderLedgerForHost,
+  userAuthorizedIrreversible,
   type HeldInstruction,
 } from "@/lib/strategy-ledger";
 import { randomUUID } from "crypto";
@@ -941,6 +942,7 @@ async function finalizeTurn(input: {
 
   const freshSession = await getStrategySession(input.authUserId, input.sessionId);
   const baseMeta = freshSession?.meta ?? input.session.meta;
+  const allowIrreversible = input.fromWeb && userAuthorizedIrreversible(input.content);
   const ledgerResult = skipLedger
     ? null
     : applyLedgerTurn(readLedger(baseMeta), {
@@ -952,6 +954,7 @@ async function finalizeTurn(input: {
         escalationDecision: parsedPack.parsed.escalationDecision,
         instructions,
         reportRequests,
+        allowIrreversible,
       });
   const allowedInstructions = ledgerResult?.allowedInstructions ?? [];
   const allowedReportRequests = ledgerResult?.allowedReportRequests ?? [];

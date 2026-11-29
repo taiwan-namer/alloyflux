@@ -12,6 +12,7 @@ import {
   readLedger,
   renderLedgerAnchor,
   renderLedgerForHost,
+  userAuthorizedIrreversible,
   validateLedgerInput,
   type StrategyLedger,
 } from "./strategy-ledger";
@@ -532,5 +533,25 @@ describe("renderLedgerAnchor", () => {
     const text = renderLedgerAnchor(v.ledger);
     assert.match(text, /4A「地基與效能期」/);
     assert.ok(text.length < 400);
+  });
+});
+
+describe("userAuthorizedIrreversible 發起人本輪授權部署放行", () => {
+  it("明確要求部署／push 放行，禁令句仍不放行", () => {
+    assert.equal(userAuthorizedIrreversible("幫我部屬到正式環境"), true);
+    assert.equal(userAuthorizedIrreversible("請 git push 並執行 vercel --prod"), true);
+    assert.equal(userAuthorizedIrreversible("這次只改碼，不要部署"), false);
+    assert.equal(userAuthorizedIrreversible("禁止部署到正式"), false);
+  });
+
+  it("allowIrreversible=true 時部署指令不再被暫扣", () => {
+    const ledger = readLedger(null);
+    const res = applyLedgerTurn(ledger, {
+      instructions: ["請執行 git push 並 vercel --prod 部署到正式環境"],
+      reportRequests: [],
+      allowIrreversible: true,
+    });
+    assert.equal(res.held.length, 0);
+    assert.equal(res.allowedInstructions.length, 1);
   });
 });

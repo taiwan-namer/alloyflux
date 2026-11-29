@@ -83,7 +83,7 @@ export type StrategyRoomViewProps = {
   onStreamCommitted: (sessionId: string) => Promise<void>;
   onRefreshWallet: () => void;
   onStreamingChange: (streaming: boolean) => void;
-  onDecideDispatch: (action: "dispatch" | "reject") => void;
+  onDecideDispatch: (action: "dispatch" | "reject", overrideIds?: string[]) => void;
   onToggleAutoDispatch: (next: boolean) => void;
   onSaveMemory: () => void;
   onPauseAction: (action: PauseAction) => void;
@@ -351,6 +351,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   } = props;
 
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [roadmapOpenSeq, setRoadmapOpenSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** generating：串流接收中；committing 保留相容（#9 後收尾改背景，不再擋輸入／送出） */
   const [generating, setGenerating] = useState(false);
@@ -1521,6 +1522,27 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           <span className="strategy-exec-chip" title="依平台派送狀態統計">
             執行中 {dispatchedCount}
           </span>
+          {dispatchedCount > 0 ? (
+            <button
+              type="button"
+              className="ghost"
+              title="若 Cursor 閒置未接上，一鍵複製目前執行中指令直接貼給 Cursor"
+              onClick={async () => {
+                const active = detail.dispatch.filter((d) => d.status === "dispatched");
+                const text = active
+                  .map((d, idx) => `【指令 ${idx + 1}｜${d.id}】\n${dispatchText(d.instruction)}`)
+                  .join("\n\n");
+                try {
+                  await navigator.clipboard.writeText(text);
+                  setToast({ key: Date.now(), text: `已複製 ${active.length} 條執行中指令，可直接貼給 Cursor` });
+                } catch {
+                  /* ignore */
+                }
+              }}
+            >
+              📋 複製派工
+            </button>
+          ) : null}
           <button
             type="button"
             className={`ghost${settingsOpen ? " is-active" : ""}`}
@@ -1724,6 +1746,14 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
       <div className={`strategy-room-body${drawerOpen ? " drawer-open" : ""}`}>
         <div className="strategy-room-main">
+          <RoadmapMiniBar
+            ledger={detail.ledger ?? null}
+            drawerOpen={drawerOpen}
+            onOpenRoadmap={() => {
+              setDrawerOpen(true);
+              setRoadmapOpenSeq((n) => n + 1);
+            }}
+          />
           <div className="strategy-room-msg-list" ref={roomScrollRef} onScroll={onScroll}>
             {/* spacer：短對話貼底；min-height:0 可收縮，桌面可上捲到第一則 */}
             <div className="strategy-room-msg-spacer" aria-hidden />
@@ -1829,6 +1859,30 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             </div>
           ) : null}
 
+          {pending.length > 0 ? (
+            <div className="strategy-pending-banner" role="region" aria-label="待批准指令">
+              <div className="strategy-pending-banner-text">
+                <strong>🚀 有 {pending.length} 項待批准指令（含部署／派工）</strong>
+                <span className="muted">
+                  {dispatchText(pending[0]?.instruction).slice(0, 90)}
+                  {dispatchText(pending[0]?.instruction).length > 90 ? "…" : ""}
+                </span>
+              </div>
+              <div className="strategy-pending-banner-actions">
+                <button
+                  type="button"
+                  disabled={paused || busy}
+                  onClick={() => onDecideDispatch("dispatch", pending.map((p) => p.id))}
+                >
+                  全部批准並派給 Cursor
+                </button>
+                <button type="button" className="ghost" onClick={() => setDrawerOpen(true)}>
+                  查看明細
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           {quickChips.length ? (
             <div className="strategy-quick-chips" aria-label="依摘要的快捷問句">
               {quickChips.map((p) => (
@@ -1897,7 +1951,15 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
               )}
             </div>
 
-            <LedgerRoadmapPanel ledger={detail.ledger ?? null} />
+            <LedgerRoadmapPanel
+              ledger={detail.ledger ?? null}
+              sessionName={detail.session.name || "策略會議室"}
+              forceOpenSeq={roadmapOpenSeq}
+              disabled={streaming || detail.session.status === "closed"}
+              onApplyPrompt={(prompt) => {
+                applyChip(prompt);
+              }}
+            />
 
             <div className="modal-section">
               <label className="strategy-auto-toggle">
@@ -2033,8 +2095,19 @@ function RoomSummary({ text }: { text: string }) {
   );
 }
 
-function DrawerFold({ title, children }: { title: string; children: ReactNode }) {
+function DrawerFold({
+  title,
+  children,
+  forceOpenSeq,
+}: {
+  title: string;
+  children: ReactNode;
+  forceOpenSeq?: number;
+}) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (forceOpenSeq && forceOpenSeq > 0) setOpen(true);
+  }, [forceOpenSeq]);
   return (
     <div className="modal-section">
       <button
@@ -2053,10 +2126,140 @@ function DrawerFold({ title, children }: { title: string; children: ReactNode })
   );
 }
 
-function LedgerRoadmapPanel({ ledger }: { ledger: StrategyLedger | null }) {
+const PKG_STATUS_LABEL: Record<string, string> = {
+  executing: "施工中",
+  reviewing: "驗收中",
+  accepted: "已通過",
+  escalated: "僵局處理",
+};
+
+function formatLedgerMarkdown(ledger: StrategyLedger, sessionName: string): string {
+  const items = ledger.items ?? [];
+  const done = items.filter((i) => i.status === "done").length;
+  const pct = items.length ? Math.round((done / items.length) * 100) : 0;
+  const lines: string[] = [`# ${sessionName}｜路線圖進度（${done}/${items.length}，${pct}%）`];
+  if (ledger.brief?.topic) lines.push(`- 主題：${ledger.brief.topic}`);
+  if (ledger.currentPackage) {
+    const pkg = ledger.currentPackage;
+    lines.push(
+      `\n## 目前工作包（${PKG_STATUS_LABEL[pkg.status] ?? pkg.status}${pkg.rejectCount > 0 ? `｜退回 ${pkg.rejectCount} 次` : ""}）`,
+    );
+    lines.push(`- 項目：${pkg.itemId}｜目標：${pkg.goal}`);
+    if (pkg.acceptance?.length) {
+      lines.push(`- 驗收標準：`);
+      for (const a of pkg.acceptance) lines.push(`  - ${a}`);
+    }
+    if (pkg.lastRejectReason) lines.push(`- 上次退回原因：${pkg.lastRejectReason}`);
+  }
+  if (items.length) {
+    lines.push(`\n## 項目清單`);
+    for (const it of items) {
+      const mark = it.status === "done" ? "[x]" : "[ ]";
+      const cur = ledger.currentItemId === it.id ? "（目前）" : "";
+      const tail = it.conclusion
+        ? ` — ${it.conclusion}`
+        : it.parkedReason
+          ? ` — 暫停：${it.parkedReason}`
+          : it.note
+            ? ` — ${it.note}`
+            : "";
+      lines.push(`- ${mark} **${it.id}** ${it.title}${cur} [${LEDGER_STATUS_LABEL[it.status]}]${tail}`);
+    }
+  }
+  if (ledger.brief?.constraints?.length) {
+    lines.push(`\n## 硬性邊界`);
+    for (const c of ledger.brief.constraints) lines.push(`- ${c}`);
+  }
+  return lines.join("\n");
+}
+
+function RoadmapMiniBar({
+  ledger,
+  drawerOpen,
+  onOpenRoadmap,
+}: {
+  ledger: StrategyLedger | null;
+  drawerOpen: boolean;
+  onOpenRoadmap: () => void;
+}) {
+  if (!ledger) return null;
+  const items = ledger.items ?? [];
+  const pkg = ledger.currentPackage;
+  if (!items.length && !pkg) return null;
+  const done = items.filter((i) => i.status === "done").length;
+  const pct = items.length ? Math.round((done / items.length) * 100) : 0;
+  const currentItem = items.find((i) => i.id === ledger.currentItemId) ?? items.find((i) => i.status === "in_progress");
+  const attention = items.filter((i) => i.status === "blocked" || i.status === "parked").length;
+
+  return (
+    <button
+      type="button"
+      className="strategy-roadmap-minibar"
+      onClick={onOpenRoadmap}
+      title={drawerOpen ? "展開右側路線圖控制台" : "點擊開啟路線圖控制台"}
+    >
+      <span className="strategy-roadmap-minibar-label">
+        {currentItem ? (
+          <>
+            <span className="strategy-roadmap-minibar-tag">目前主線</span>
+            <strong>{currentItem.id}</strong> {currentItem.title}
+          </>
+        ) : pkg ? (
+          <>
+            <span className="strategy-roadmap-minibar-tag">目前工作包</span>
+            {pkg.goal}
+          </>
+        ) : done === items.length && items.length > 0 ? (
+          <>
+            <span className="strategy-roadmap-minibar-tag is-done">全部完成</span>
+            共 {items.length} 項已結案
+          </>
+        ) : (
+          <>
+            <span className="strategy-roadmap-minibar-tag">路線圖</span>
+            共 {items.length} 項
+          </>
+        )}
+      </span>
+      <span className="strategy-roadmap-minibar-right">
+        {attention > 0 ? <span className="strategy-roadmap-minibar-warn">卡住/暫停 {attention}</span> : null}
+        {items.length > 0 ? (
+          <>
+            <span className="strategy-roadmap-minibar-bar" aria-hidden>
+              <i style={{ width: `${pct}%` }} />
+            </span>
+            <span className="strategy-roadmap-minibar-pct">
+              {done}/{items.length}
+            </span>
+          </>
+        ) : null}
+        <span className="strategy-roadmap-minibar-cta">路線圖 ▸</span>
+      </span>
+    </button>
+  );
+}
+
+type RoadmapFilter = "all" | "active" | "attention" | "done";
+
+function LedgerRoadmapPanel({
+  ledger,
+  sessionName,
+  forceOpenSeq,
+  disabled,
+  onApplyPrompt,
+}: {
+  ledger: StrategyLedger | null;
+  sessionName: string;
+  forceOpenSeq?: number;
+  disabled?: boolean;
+  onApplyPrompt: (prompt: string) => void;
+}) {
+  const [filter, setFilter] = useState<RoadmapFilter>("all");
+  const [copiedReport, setCopiedReport] = useState(false);
+
   if (!ledger) {
     return (
-      <DrawerFold title="路線圖進度">
+      <DrawerFold title="路線圖進度" forceOpenSeq={forceOpenSeq}>
         <p className="muted" style={{ fontSize: 12, margin: 0 }}>
           載入中…
         </p>
@@ -2065,15 +2268,19 @@ function LedgerRoadmapPanel({ ledger }: { ledger: StrategyLedger | null }) {
   }
   if (!ledger.items?.length && !ledger.brief && !ledger.currentPackage) {
     return (
-      <DrawerFold title="路線圖進度">
+      <DrawerFold title="路線圖進度" forceOpenSeq={forceOpenSeq}>
         <p className="muted" style={{ fontSize: 12, margin: 0 }}>
-          尚無路線圖。討論定案後由主持人排項目；完成時由主持人打勾，此處僅供查看。
+          尚無路線圖。討論定案後由主持人排項目；完成時由主持人打勾，你也可以點項目直接下指令。
         </p>
       </DrawerFold>
     );
   }
   const items = ledger.items ?? [];
   const done = items.filter((i) => i.status === "done").length;
+  const activeCount = items.filter((i) => i.status === "todo" || i.status === "in_progress").length;
+  const attentionCount = items.filter((i) => i.status === "blocked" || i.status === "parked").length;
+  const pct = items.length ? Math.round((done / items.length) * 100) : 0;
+
   const children = new Map<string, StrategyLedgerItem[]>();
   const roots: StrategyLedgerItem[] = [];
   const ids = new Set(items.map((i) => i.id));
@@ -2094,22 +2301,102 @@ function LedgerRoadmapPanel({ ledger }: { ledger: StrategyLedger | null }) {
   };
   for (const r of roots) walk(r, 0);
 
+  const visibleRows = rows.filter(({ item }) => {
+    if (filter === "active") return item.status === "todo" || item.status === "in_progress";
+    if (filter === "attention") return item.status === "blocked" || item.status === "parked";
+    if (filter === "done") return item.status === "done";
+    return true;
+  });
+
+  async function copyReport() {
+    if (!ledger) return;
+    try {
+      await navigator.clipboard.writeText(formatLedgerMarkdown(ledger, sessionName));
+      setCopiedReport(true);
+      setTimeout(() => setCopiedReport(false), 1500);
+    } catch {
+      /* ignore */
+    }
+  }
+
   return (
-    <DrawerFold title={items.length ? `路線圖進度（${done}/${items.length}）` : "路線圖進度"}>
-      <p className="muted strategy-ledger-hint">進度由主持人更新，此處不可點選。</p>
-      {ledger.brief?.topic ? (
-        <p className="strategy-ledger-topic">主題：{ledger.brief.topic}</p>
-      ) : null}
+    <DrawerFold
+      title={items.length ? `路線圖進度（${done}/${items.length} · ${pct}%）` : "路線圖進度"}
+      forceOpenSeq={forceOpenSeq}
+    >
+      <div className="strategy-roadmap-head">
+        <div className="strategy-roadmap-progress" aria-label={`總進度 ${pct}%`}>
+          <div className="strategy-roadmap-progress-bar">
+            <i style={{ width: `${pct}%` }} />
+          </div>
+          <span className="muted" style={{ fontSize: 11 }}>
+            完成 {done}/{items.length}（{pct}%）
+          </span>
+        </div>
+        <button type="button" className="ghost strategy-roadmap-copy-btn" onClick={() => void copyReport()}>
+          {copiedReport ? "已複製 ✓" : "📋 複製報告"}
+        </button>
+      </div>
+
       {pkg ? (
-        <p className="strategy-ledger-pkg">
-          目前工作包：{pkg.goal}
-          {pkg.status === "escalated" ? "（僵局）" : ""}
-          {pkg.rejectCount > 0 ? `｜退回 ${pkg.rejectCount}` : ""}
-        </p>
+        <div className={`strategy-pkg-card status-${pkg.status}`}>
+          <div className="strategy-pkg-head">
+            <span className="strategy-pkg-badge">{PKG_STATUS_LABEL[pkg.status] ?? pkg.status}</span>
+            <span className="strategy-pkg-id">{pkg.itemId}</span>
+            {pkg.rejectCount > 0 ? <span className="strategy-pkg-reject">退回 {pkg.rejectCount} 次</span> : null}
+          </div>
+          <div className="strategy-pkg-goal">{pkg.goal}</div>
+          {pkg.lastRejectReason ? (
+            <div className="strategy-pkg-reason">上次退回：{pkg.lastRejectReason}</div>
+          ) : null}
+          {pkg.acceptance?.length ? (
+            <ul className="strategy-pkg-acceptance">
+              {pkg.acceptance.map((a, idx) => (
+                <li key={idx}>{a}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
       ) : null}
-      {rows.length ? (
+
+      {items.length > 0 ? (
+        <div className="strategy-ledger-filters" role="tablist" aria-label="篩選路線圖項目">
+          <button
+            type="button"
+            className={`ghost${filter === "all" ? " is-active" : ""}`}
+            onClick={() => setFilter("all")}
+          >
+            全部 {items.length}
+          </button>
+          <button
+            type="button"
+            className={`ghost${filter === "active" ? " is-active" : ""}`}
+            onClick={() => setFilter("active")}
+          >
+            未完成 {activeCount}
+          </button>
+          {attentionCount > 0 ? (
+            <button
+              type="button"
+              className={`ghost${filter === "attention" ? " is-active" : ""}`}
+              onClick={() => setFilter("attention")}
+            >
+              卡住/暫停 {attentionCount}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={`ghost${filter === "done" ? " is-active" : ""}`}
+            onClick={() => setFilter("done")}
+          >
+            已完成 {done}
+          </button>
+        </div>
+      ) : null}
+
+      {visibleRows.length ? (
         <ul className="strategy-ledger-list" aria-label="路線圖項目">
-          {rows.map(({ item, depth }) => {
+          {visibleRows.map(({ item, depth }) => {
             const current = ledger.currentItemId === item.id;
             const checked = item.status === "done";
             return (
@@ -2136,12 +2423,109 @@ function LedgerRoadmapPanel({ ledger }: { ledger: StrategyLedger | null }) {
                     {LEDGER_STATUS_LABEL[item.status]}
                     {item.conclusion ? `｜${item.conclusion}` : item.note ? `｜${item.note}` : ""}
                     {item.parkedReason ? `｜暫停：${item.parkedReason}` : ""}
+                    {item.resumeTrigger ? `｜恢復條件：${item.resumeTrigger}` : ""}
+                  </div>
+                  <div className="strategy-ledger-actions">
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={disabled}
+                      onClick={() =>
+                        onApplyPrompt(`針對 ${item.id}（${item.title}），目前進度、證據與缺口是什麼？`)
+                      }
+                    >
+                      問進度
+                    </button>
+                    {!checked && !current ? (
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={disabled}
+                        onClick={() =>
+                          onApplyPrompt(
+                            `請把目前工作包切到 ${item.id}（${item.title}），並給出最小可驗收步驟。`,
+                          )
+                        }
+                      >
+                        {item.status === "parked" || item.status === "blocked" ? "恢復並切到這項" : "切到這項"}
+                      </button>
+                    ) : null}
+                    {checked ? (
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={disabled}
+                        onClick={() =>
+                          onApplyPrompt(
+                            `針對已結案的 ${item.id}（${item.title}），請對照原始規格確認哪些已驗證、哪些不能宣稱。`,
+                          )
+                        }
+                      >
+                        抽查驗收
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               </li>
             );
           })}
         </ul>
+      ) : items.length > 0 ? (
+        <p className="muted" style={{ fontSize: 12, margin: "6px 0 0" }}>
+          此篩選條件下沒有項目。
+        </p>
+      ) : null}
+
+      {ledger.brief &&
+      (ledger.brief.topic ||
+        ledger.brief.requirements?.length ||
+        ledger.brief.constraints?.length ||
+        ledger.brief.problems?.length) ? (
+        <details className="strategy-ledger-subfold">
+          <summary>專案目標與硬性邊界</summary>
+          {ledger.brief.topic ? <p className="strategy-ledger-topic">主題：{ledger.brief.topic}</p> : null}
+          {ledger.brief.requirements?.length ? (
+            <div className="strategy-brief-group">
+              <div className="muted">核心需求</div>
+              <ul>
+                {ledger.brief.requirements.map((r, idx) => (
+                  <li key={idx}>{r}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {ledger.brief.constraints?.length ? (
+            <div className="strategy-brief-group">
+              <div className="muted">硬性邊界</div>
+              <ul>
+                {ledger.brief.constraints.map((c, idx) => (
+                  <li key={idx}>{c}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {ledger.brief.problems?.length ? (
+            <div className="strategy-brief-group">
+              <div className="muted">已知問題</div>
+              <ul>
+                {ledger.brief.problems.map((p, idx) => (
+                  <li key={idx}>{p}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </details>
+      ) : null}
+
+      {ledger.log?.length ? (
+        <details className="strategy-ledger-subfold">
+          <summary>帳本變更紀錄（最近 {ledger.log.length} 筆）</summary>
+          <ul className="strategy-ledger-log">
+            {[...ledger.log].reverse().map((entry, idx) => (
+              <li key={idx}>{entry}</li>
+            ))}
+          </ul>
+        </details>
       ) : null}
     </DrawerFold>
   );

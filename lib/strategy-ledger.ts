@@ -98,6 +98,17 @@ export function isIrreversibleInstruction(text: string): boolean {
     .some((clause) => !PROHIBITION_RE.test(clause) && IRREVERSIBLE_RE.test(clause));
 }
 
+/** 發起人在網頁本輪親口明確要求部署／push／上線（排除禁令句）→ 本輪可放行不可逆指令 */
+const USER_DEPLOY_AUTH_RE = /部署|部屬|上線|發佈|發布|git\s+push|vercel\s+(--prod|deploy)/i;
+
+export function userAuthorizedIrreversible(text: string): boolean {
+  const t = text?.trim() ?? "";
+  if (!t || !USER_DEPLOY_AUTH_RE.test(t)) return false;
+  return t
+    .split(/[，,。；;！!？?\n]+/)
+    .some((clause) => !PROHIBITION_RE.test(clause) && USER_DEPLOY_AUTH_RE.test(clause));
+}
+
 /**
  * 假暫停／停會指令：主持人用「不執行命令」收尾時，常誤寫成停止派工／hold／等使用者恢復。
  * 這類文字會讓 Cursor 以為會議結束；真正暫停只能走網頁 pauseAction。
@@ -315,6 +326,8 @@ export type LedgerTurnInput = {
   escalationDecision?: unknown;
   instructions: unknown[];
   reportRequests: unknown[];
+  /** 發起人於網頁本輪明確授權部署／push，放行不可逆動作 */
+  allowIrreversible?: boolean;
 };
 
 export type LedgerTurnResult = {
@@ -745,7 +758,7 @@ export function applyLedgerTurn(
       haltedDropped += 1;
       continue;
     }
-    if (isIrreversibleInstruction(text)) {
+    if (!turn.allowIrreversible && isIrreversibleInstruction(text)) {
       held.push({ text: clip(text, 400), itemId, reason: "不可逆動作（部署／push／正式資料庫）需發起人批准" });
       continue;
     }
@@ -766,7 +779,7 @@ export function applyLedgerTurn(
       haltedDropped += 1;
       return false;
     }
-    if (text && isIrreversibleInstruction(text)) {
+    if (!turn.allowIrreversible && text && isIrreversibleInstruction(text)) {
       held.push({ text: clip(text, 400), itemId: instructionItemId(r), reason: "不可逆動作需發起人批准" });
       return false;
     }

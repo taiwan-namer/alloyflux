@@ -4481,3 +4481,273 @@ th {
   padding: 3px 10px;
   font-size: 12px;
 }
+
+/* Strategy Room Roadmap Mini-Bar & Interactive Control Panel */
+.strategy-roadmap-minibar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 14px;
+  border: none;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  background: rgba(96, 165, 250, 0.08);
+  color: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.strategy-roadmap-minibar:hover {
+  background: rgba(96, 165, 250, 0.14);
+}
+
+.strategy-roadmap-minibar-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.strategy-roadmap-minibar-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(96, 165, 250, 0.22);
+  color: #93c5fd;
+}
+
+.strategy-roadmap-minibar-tag.is-done {
+  background: rgba(34, 197, 94, 0.22);
+  color: #86efac;
+}
+
+.strategy-roadmap-minibar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.strategy-roadmap-minibar-warn {
+  font-size: 11px;
+  color: #fbbf24;
+}
+
+.strategy-roadmap-minibar-bar,
+.strategy-roadmap-progress-bar {
+  display: inline-block;
+  width: 68px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.strategy-roadmap-minibar-bar i,
+.strategy-roadmap-progress-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6, #22c55e);
+  transition: width 0.25s ease;
+}
+
+.strategy-roadmap-minibar-pct,
+.strategy-roadmap-minibar-cta {
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+
+.strategy-roadmap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.strategy-roadmap-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.strategy-roadmap-progress-bar {
+  width: 90px;
+}
+
+.strategy-roadmap-copy-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.strategy-pkg-card {
+  margin: 8px 0 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  background: rgba(96, 165, 250, 0.08);
+  font-size: 12.5px;
+}
+
+.strategy-pkg-card.status-escalated {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.1);
+}
+
+.strategy-pkg-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 11.5px;
+}
+
+.strategy-pkg-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(96, 165, 250, 0.22);
+  color: #93c5fd;
+  font-weight: 600;
+}
+
+.strategy-pkg-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  opacity: 0.85;
+}
+
+.strategy-pkg-reject {
+  margin-left: auto;
+  color: #fca5a5;
+  font-weight: 600;
+}
+
+.strategy-pkg-goal {
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.strategy-pkg-reason {
+  margin-top: 5px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(248, 113, 113, 0.14);
+  color: #fecaca;
+  font-size: 12px;
+}
+
+.strategy-pkg-acceptance {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  opacity: 0.9;
+}
+
+.strategy-pkg-acceptance li {
+  margin: 2px 0;
+}
+
+.strategy-ledger-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 6px 0 8px;
+}
+
+.strategy-ledger-filters button {
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+.strategy-ledger-filters button.is-active {
+  background: rgba(96, 165, 250, 0.22);
+  color: #93c5fd;
+  border-color: rgba(96, 165, 250, 0.45);
+}
+
+.strategy-ledger-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.strategy-ledger-actions button {
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 1.5;
+  opacity: 0.85;
+}
+
+.strategy-ledger-actions button:hover {
+  opacity: 1;
+}
+
+.strategy-ledger-subfold {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  font-size: 12px;
+}
+
+.strategy-ledger-subfold summary {
+  cursor: pointer;
+  font-weight: 600;
+  opacity: 0.85;
+  margin-bottom: 6px;
+}
+
+.strategy-brief-group {
+  margin: 6px 0;
+}
+
+.strategy-brief-group ul,
+.strategy-ledger-log {
+  margin: 3px 0 0;
+  padding-left: 16px;
+}
+
+.strategy-brief-group li,
+.strategy-ledger-log li {
+  margin: 2px 0;
+  line-height: 1.45;
+}
+
+/* Strategy Room Pending Deploy/Dispatch Banner */
+.strategy-pending-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  margin: 0 12px 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  background: rgba(251, 191, 36, 0.1);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+
+.strategy-pending-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.strategy-pending-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}

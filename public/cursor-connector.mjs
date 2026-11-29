@@ -12,10 +12,11 @@
 import { appendFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-const BASE = (process.env.ALLOYFLUX_URL || "https://alloyflux.vercel.app").replace(/\/$/, "");
+const BASE = (process.env.ALLOYFLUX_URL || "https://www.alloyflux.com").replace(/\/$/, "");
 const KEY = process.env.ALLOYFLUX_API_KEY?.trim() || "";
 const WAIT_MS = Math.min(Math.max(Number(process.env.DISPATCH_WAIT_MS || 25_000) || 25_000, 1_000), 55_000);
 const MAILBOX = resolve(process.env.DISPATCH_MAILBOX || "alloyflux-dispatch-mailbox.jsonl");
+const EXEC_CMD = process.env.DISPATCH_EXEC_CMD?.trim() || "";
 
 function log(msg) {
   console.log(`[alloyflux-connect ${new Date().toISOString()}] ${msg}`);
@@ -57,21 +58,34 @@ async function main() {
   log(`mailbox ${MAILBOX}`);
   log(`改檔請用 Cursor 開啟「你的專案資料夾」（連線器不綁定特定 repo）`);
   let backoff = 1_000;
+  const seenIds = new Set();
 
   for (;;) {
     try {
       const items = await waitOnce();
       backoff = 1_000;
       if (!items.length) continue;
-      log(`got ${items.length} instruction(s)`);
-      for (const it of items) {
+      const fresh = items.filter((it) => it.id && !seenIds.has(it.id));
+      if (!fresh.length) {
+        await sleep(4_000);
+        continue;
+      }
+      for (const it of fresh) {
+        seenIds.add(it.id);
+        if (seenIds.size > 500) {
+          const oldest = seenIds.values().next().value;
+          if (oldest) seenIds.delete(oldest);
+        }
+      }
+      log(`got ${fresh.length} new instruction(s)`);
+      for (const it of fresh) {
         const preview =
           typeof it.instruction === "string"
             ? it.instruction.slice(0, 120)
             : JSON.stringify(it.instruction ?? null).slice(0, 120);
         log(`- ${it.id} @${it.sessionName || it.sessionId || "?"} ${preview}`);
       }
-      const lines = items.map((it) =>
+      const lines = fresh.map((it) =>
         JSON.stringify({
           receivedAt: Date.now(),
           id: it.id,
@@ -82,6 +96,18 @@ async function main() {
       );
       await appendFile(MAILBOX, `${lines.join("\n")}\n`, "utf8");
       log(`written → ${MAILBOX}`);
+      if (EXEC_CMD) {
+        const { spawn } = await import("node:child_process");
+        spawn(EXEC_CMD, {
+          shell: true,
+          stdio: "inherit",
+          env: {
+            ...process.env,
+            ALLOYFLUX_MAILBOX: MAILBOX,
+            ALLOYFLUX_NEW_IDS: fresh.map((x) => x.id).join(","),
+          },
+        });
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       log(`wait failed: ${msg}; retry in ${backoff}ms`);

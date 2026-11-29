@@ -13,10 +13,11 @@
  *   DISPATCH_MAILBOX    預設 ./alloyflux-dispatch-mailbox.jsonl
  */
 
-const BASE = (process.env.ALLOYFLUX_URL || "https://alloyflux.vercel.app").replace(/\/$/, "");
+const BASE = (process.env.ALLOYFLUX_URL || "https://www.alloyflux.com").replace(/\/$/, "");
 const KEY = process.env.ALLOYFLUX_API_KEY?.trim() || "";
 const WAIT_MS = Math.min(Math.max(Number(process.env.DISPATCH_WAIT_MS || 25_000) || 25_000, 1_000), 55_000);
 const MAILBOX = process.env.DISPATCH_MAILBOX || "alloyflux-dispatch-mailbox.jsonl";
+const EXEC_CMD = process.env.DISPATCH_EXEC_CMD?.trim() || "";
 
 type DispatchItem = {
   id: string;
@@ -80,8 +81,9 @@ async function listenLoop() {
     console.error("請設定 ALLOYFLUX_API_KEY=sk_live_…（帳號頁 API Key）");
     process.exit(1);
   }
-  log(`listening ${BASE} waitMs=${WAIT_MS} mailbox=${MAILBOX}`);
+  log(`listening ${BASE} waitMs=${WAIT_MS} mailbox=${MAILBOX}${EXEC_CMD ? " exec=on" : ""}`);
   let backoff = 1_000;
+  const seenIds = new Set<string>();
   for (;;) {
     try {
       const items = await waitOnce();
@@ -90,16 +92,41 @@ async function listenLoop() {
         // 空列表＝正常超時，立刻再連（長輪詢本體）
         continue;
       }
-      log(`got ${items.length} instruction(s)`);
-      for (const it of items) {
+      const fresh = items.filter((it) => it.id && !seenIds.has(it.id));
+      if (!fresh.length) {
+        // 尚有未標記 /done 的舊指令：稍候再輪詢，避免無限重複寫入信箱
+        await sleep(4_000);
+        continue;
+      }
+      for (const it of fresh) {
+        seenIds.add(it.id);
+        if (seenIds.size > 500) {
+          const oldest = seenIds.values().next().value;
+          if (oldest) seenIds.delete(oldest);
+        }
+      }
+      log(`got ${fresh.length} new instruction(s)`);
+      for (const it of fresh) {
         const preview =
           typeof it.instruction === "string"
             ? it.instruction.slice(0, 120)
             : JSON.stringify(it.instruction ?? null).slice(0, 120);
         log(`- ${it.id} @${it.sessionName || it.sessionId || "?"} ${preview}`);
       }
-      await appendMailbox(items);
+      await appendMailbox(fresh);
       log(`appended to ${MAILBOX}（請在 Cursor 依信箱執行後呼叫 POST /api/strategy/dispatch/:id/done）`);
+      if (EXEC_CMD) {
+        const { spawn } = await import("node:child_process");
+        spawn(EXEC_CMD, {
+          shell: true,
+          stdio: "inherit",
+          env: {
+            ...process.env,
+            ALLOYFLUX_MAILBOX: MAILBOX,
+            ALLOYFLUX_NEW_IDS: fresh.map((x) => x.id).join(","),
+          },
+        });
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       // 紅字／網路／401：只重試，不退出（避免「一次失敗就停住五分鐘排程」）
