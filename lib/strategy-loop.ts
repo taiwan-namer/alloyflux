@@ -1719,17 +1719,30 @@ export async function listDispatchByStatus(
   params.push(Math.min(Math.max(opts.limit ?? 50, 1), 200));
   const rows = (await db()
     .prepare(
-      `SELECT d.*, s.name AS session_name, s.workspace_id AS session_workspace_id
+      `SELECT d.*, s.name AS session_name, s.workspace_id AS session_workspace_id, s.meta_json AS session_meta_json
        FROM strategy_dispatch_items d JOIN strategy_sessions s ON s.id = d.session_id
        WHERE ${where.join(" AND ")}
        ORDER BY d.created_at ASC LIMIT ?`,
     )
     .all(...params)) as Record<string, unknown>[];
-  return rows.map((row) => ({
-    ...mapDispatch(row),
-    sessionName: String(row.session_name ?? ""),
-    workspaceId: String(row.session_workspace_id ?? ""),
-  }));
+  return rows.map((row) => {
+    let targetDir = "";
+    let executor = "cursor";
+    try {
+      const m = JSON.parse(String(row.session_meta_json || "{}")) as Record<string, unknown>;
+      if (typeof m.runnerTargetDir === "string") targetDir = m.runnerTargetDir;
+      if (typeof m.runnerExecutor === "string" && m.runnerExecutor) executor = m.runnerExecutor;
+    } catch {
+      /* ignore */
+    }
+    return {
+      ...mapDispatch(row),
+      sessionName: String(row.session_name ?? ""),
+      workspaceId: String(row.session_workspace_id ?? ""),
+      targetDir,
+      executor,
+    };
+  });
 }
 
 /** 使用者在網頁勾選後派送或駁回；派送的指令同時併入會議室的 pendingInstructions。 */

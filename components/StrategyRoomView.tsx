@@ -20,7 +20,9 @@ import {
   dispatchText,
   speakerBadge,
   strategyStatusLabel,
+  type LocalRunnerStatus,
   type PauseAction,
+  type RunnerExecutorId,
   type StrategyDispatchItem,
   type StrategyLedger,
   type StrategyLedgerItem,
@@ -353,6 +355,16 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [roadmapOpenSeq, setRoadmapOpenSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [runnerStatus, setRunnerStatus] = useState<LocalRunnerStatus | null>(null);
+  const [runnerDir, setRunnerDir] = useState(detail.session.runnerTargetDir ?? "");
+  const [runnerExecutor, setRunnerExecutor] = useState<RunnerExecutorId>(
+    detail.session.runnerExecutor ?? "cursor",
+  );
+  const [runnerSaving, setRunnerSaving] = useState(false);
+  useEffect(() => {
+    setRunnerDir(detail.session.runnerTargetDir ?? "");
+    setRunnerExecutor(detail.session.runnerExecutor ?? "cursor");
+  }, [detail.session.id, detail.session.runnerTargetDir, detail.session.runnerExecutor]);
   /** generating：串流接收中；committing 保留相容（#9 後收尾改背景，不再擋輸入／送出） */
   const [generating, setGenerating] = useState(false);
   const [committing, setCommitting] = useState(false);
@@ -1746,6 +1758,55 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
       <div className={`strategy-room-body${drawerOpen ? " drawer-open" : ""}`}>
         <div className="strategy-room-main">
+          <LocalRunnerBar
+            sessionId={detail.session.id}
+            runnerStatus={runnerStatus}
+            selectedDir={runnerDir}
+            selectedExecutor={runnerExecutor}
+            saving={runnerSaving}
+            onStatusLoaded={setRunnerStatus}
+            onChangeDir={async (nextDir) => {
+              setRunnerDir(nextDir);
+              setRunnerSaving(true);
+              try {
+                const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
+                  method: "PATCH",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ runnerTargetDir: nextDir }),
+                });
+                if (res.ok) {
+                  setToast({
+                    key: Date.now(),
+                    text: nextDir ? `目標資料夾：${nextDir.split(/[\\/]/).pop()}` : "已重設為預設資料夾",
+                  });
+                }
+              } finally {
+                setRunnerSaving(false);
+              }
+            }}
+            onChangeExecutor={async (nextExec) => {
+              setRunnerExecutor(nextExec);
+              setRunnerSaving(true);
+              try {
+                const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
+                  method: "PATCH",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ runnerExecutor: nextExec }),
+                });
+                if (res.ok) {
+                  setToast({ key: Date.now(), text: `執行引擎已切為 ${nextExec}` });
+                }
+              } finally {
+                setRunnerSaving(false);
+              }
+            }}
+            onCopiedCmd={() =>
+              setToast({
+                key: Date.now(),
+                text: "已複製本機代理啟動指令（貼進 PowerShell 填入 API Key 即可常駐）",
+              })
+            }
+          />
           <RoadmapMiniBar
             ledger={detail.ledger ?? null}
             drawerOpen={drawerOpen}
@@ -2171,6 +2232,127 @@ function formatLedgerMarkdown(ledger: StrategyLedger, sessionName: string): stri
     for (const c of ledger.brief.constraints) lines.push(`- ${c}`);
   }
   return lines.join("\n");
+}
+
+function LocalRunnerBar(props: {
+  sessionId: string;
+  runnerStatus: LocalRunnerStatus | null;
+  selectedDir: string;
+  selectedExecutor: RunnerExecutorId;
+  saving: boolean;
+  onStatusLoaded: (s: LocalRunnerStatus) => void;
+  onChangeDir: (dir: string) => void;
+  onChangeExecutor: (exec: RunnerExecutorId) => void;
+  onCopiedCmd: () => void;
+}) {
+  const {
+    sessionId,
+    runnerStatus,
+    selectedDir,
+    selectedExecutor,
+    saving,
+    onStatusLoaded,
+    onChangeDir,
+    onChangeExecutor,
+    onCopiedCmd,
+  } = props;
+
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        const res = await fetch("/api/strategy/runner/status", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as LocalRunnerStatus;
+        if (alive) onStatusLoaded(data);
+      } catch {
+        /* ignore */
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 15_000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [sessionId, onStatusLoaded]);
+
+  const folders = runnerStatus?.folders ?? [];
+  const hasSelectedInList = !selectedDir || folders.some((f) => f.path === selectedDir);
+  const executors = runnerStatus?.executors?.length
+    ? runnerStatus.executors
+    : ([
+        { id: "cursor", label: "Cursor", mode: "mailbox", available: false },
+        { id: "antigravity", label: "Antigravity", mode: "mailbox", available: false },
+        { id: "codex", label: "Codex", mode: "mailbox", available: false },
+        { id: "claude", label: "Claude", mode: "mailbox", available: false },
+      ] as LocalRunnerStatus["executors"]);
+
+  async function copyStartCommand() {
+    const origin = typeof window !== "undefined" ? window.location.origin : "https://www.alloyflux.com";
+    const cmd = [
+      `curl.exe -fsSL ${origin}/alloyflux-runner.mjs -o alloyflux-runner.mjs`,
+      `$env:ALLOYFLUX_API_KEY="sk_live_貼上你的金鑰"`,
+      `$env:ALLOYFLUX_ROOTS="C:\\Users\\Admin\\MyProjects"`,
+      `node alloyflux-runner.mjs`,
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(cmd);
+      onCopiedCmd();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return (
+    <div className="strategy-runner-bar" role="region" aria-label="本機代理與目標資料夾">
+      <span className={`strategy-runner-dot${runnerStatus?.online ? " is-online" : ""}`}>
+        {runnerStatus?.online
+          ? `🟢 本機已連線${runnerStatus.hostname ? `（${runnerStatus.hostname}）` : ""}`
+          : "⚪ 本機未連線"}
+      </span>
+      <label className="strategy-runner-field">
+        <span>📁</span>
+        <select
+          value={selectedDir}
+          disabled={saving}
+          title={selectedDir || "選擇本機專案資料夾"}
+          onChange={(e) => onChangeDir(e.target.value)}
+        >
+          <option value="">{folders.length ? "自動（代理根目錄）" : "尚未偵測到資料夾"}</option>
+          {!hasSelectedInList && selectedDir ? (
+            <option value={selectedDir}>{selectedDir.split(/[\\/]/).pop() || selectedDir}（已儲存）</option>
+          ) : null}
+          {folders.map((f) => (
+            <option key={f.path} value={f.path} title={f.path}>
+              {f.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="strategy-runner-field">
+        <span>⚙️</span>
+        <select
+          value={selectedExecutor}
+          disabled={saving}
+          aria-label="執行引擎"
+          title="選擇收到派工指令的本機執行工具"
+          onChange={(e) => onChangeExecutor(e.target.value as RunnerExecutorId)}
+        >
+          {executors.map((ex) => (
+            <option key={ex.id} value={ex.id}>
+              {ex.label}（{ex.mode === "cli" ? "⚡ 全自動" : "📥 信箱"}）
+            </option>
+          ))}
+        </select>
+      </label>
+      {!runnerStatus?.online ? (
+        <button type="button" className="ghost strategy-runner-cmd-btn" onClick={() => void copyStartCommand()}>
+          複製本機啟動指令
+        </button>
+      ) : null}
+    </div>
+  );
 }
 
 function RoadmapMiniBar({

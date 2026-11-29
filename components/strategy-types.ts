@@ -83,6 +83,17 @@ export type StreamingMemberBubble = {
   done: boolean;
 };
 
+export type RunnerExecutorId = "cursor" | "antigravity" | "codex" | "claude";
+
+export interface LocalRunnerStatus {
+  online: boolean;
+  lastSeenAt: number | null;
+  hostname: string;
+  rootDirs: string[];
+  folders: { name: string; path: string }[];
+  executors: { id: RunnerExecutorId; label: string; mode: "cli" | "mailbox"; available: boolean }[];
+}
+
 export interface StrategySessionBrief {
   id: string;
   name: string;
@@ -96,6 +107,8 @@ export interface StrategySessionBrief {
   suggestedAsks?: string[];
   autoDispatch?: boolean;
   pauseState?: PauseState;
+  runnerTargetDir?: string;
+  runnerExecutor?: RunnerExecutorId;
   updatedAt: number;
 }
 

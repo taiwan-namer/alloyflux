@@ -1,4 +1,5 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
+import { isValidRunnerExecutor } from "@/lib/local-runner";
 import { authenticateStrategyActor, authenticateStrategyReader } from "@/lib/platform-api-auth";
 import {
   applySessionPauseAction,
@@ -103,8 +104,18 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     : projectVisibleDelivery(readLedger(session.meta), page.messages);
   const { meta: _meta, pendingInstructions: _pending, ...threadSession } = session;
   const suggestedAsks = normalizeSuggestedAsks(session.meta?.suggestedAsks);
+  const runnerTargetDir =
+    typeof session.meta?.runnerTargetDir === "string" ? session.meta.runnerTargetDir : "";
+  const runnerExecutor = isValidRunnerExecutor(session.meta?.runnerExecutor)
+    ? session.meta.runnerExecutor
+    : "cursor";
   return Response.json({
-    session: { ...(threadOnly ? threadSession : session), suggestedAsks },
+    session: {
+      ...(threadOnly ? threadSession : session),
+      suggestedAsks,
+      runnerTargetDir,
+      runnerExecutor,
+    },
     dossier: threadOnly
       ? { strategies: {}, findings: [], decisions: [], fPlan: null }
       : readDossier(session.meta),
@@ -143,7 +154,39 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     templateId?: string;
     ledger?: unknown;
     mode?: string;
+    runnerTargetDir?: string;
+    runnerExecutor?: string;
   };
+
+  if (body.runnerTargetDir !== undefined || body.runnerExecutor !== undefined) {
+    if (body.runnerExecutor !== undefined && !isValidRunnerExecutor(body.runnerExecutor)) {
+      return Response.json({ error: "runnerExecutor 只能是 cursor / antigravity / codex / claude" }, { status: 400 });
+    }
+    const cur = await getStrategySession(auth.user.id, id);
+    if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
+    const nextMeta: Record<string, unknown> = { ...cur.meta };
+    if (body.runnerTargetDir !== undefined) {
+      nextMeta.runnerTargetDir = String(body.runnerTargetDir).trim().slice(0, 300);
+    }
+    if (body.runnerExecutor !== undefined) {
+      nextMeta.runnerExecutor = body.runnerExecutor;
+    }
+    const ok = await updateStrategySession(auth.user.id, id, { meta: nextMeta });
+    if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
+    const updated = await getStrategySession(auth.user.id, id);
+    return Response.json({
+      session: updated
+        ? {
+            ...updated,
+            runnerTargetDir:
+              typeof updated.meta?.runnerTargetDir === "string" ? updated.meta.runnerTargetDir : "",
+            runnerExecutor: isValidRunnerExecutor(updated.meta?.runnerExecutor)
+              ? updated.meta.runnerExecutor
+              : "cursor",
+          }
+        : null,
+    });
+  }
 
   if (body.mode !== undefined) {
     if (body.mode !== "lean" && body.mode !== "classic") {

@@ -4751,3 +4751,48 @@ th {
   gap: 6px;
   flex-shrink: 0;
 }
+
+/* Strategy Room Unified Local Runner Bar */
+.strategy-runner-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 12px;
+}
+
+.strategy-runner-dot {
+  font-weight: 600;
+  opacity: 0.78;
+  white-space: nowrap;
+}
+
+.strategy-runner-dot.is-online {
+  color: #86efac;
+  opacity: 1;
+}
+
+.strategy-runner-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.strategy-runner-field select {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  background: rgba(15, 23, 42, 0.65);
+  color: inherit;
+  font-size: 12px;
+  max-width: 210px;
+}
+
+.strategy-runner-cmd-btn {
+  margin-left: auto;
+  padding: 2px 9px;
+  font-size: 11.5px;
+}
