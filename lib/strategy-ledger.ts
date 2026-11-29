@@ -507,6 +507,25 @@ function applyOps(ledger: StrategyLedger, opsRaw: unknown, now: number, events: 
       events.push(`專案簡介更新：${clip(brief.topic, 60)}`);
       continue;
     }
+    if (kind === "reorder") {
+      const rawIds = Array.isArray(op.ids) ? op.ids.map((x) => str(x)).filter(Boolean) : [];
+      if (!rawIds.length) continue;
+      const byId = new Map(ledger.items.map((i) => [i.id, i]));
+      const next: LedgerItem[] = [];
+      const seen = new Set<string>();
+      for (const rid of rawIds) {
+        const hit = byId.get(rid);
+        if (!hit || seen.has(rid)) continue;
+        seen.add(rid);
+        next.push(hit);
+      }
+      for (const existing of ledger.items) {
+        if (!seen.has(existing.id)) next.push(existing);
+      }
+      ledger.items = next;
+      events.push(`調整路線圖順序（前 ${Math.min(rawIds.length, 5)} 項：${rawIds.slice(0, 5).join(" → ")}）`);
+      continue;
+    }
     const id = str(op.id);
     const item = ledger.items.find((i) => i.id === id);
     if (kind === "add") {
@@ -518,6 +537,31 @@ function applyOps(ledger: StrategyLedger, opsRaw: unknown, now: number, events: 
       continue;
     }
     if (!item) continue;
+    if (kind === "remove" || kind === "delete") {
+      ledger.items = ledger.items.filter((i) => i.id !== item.id);
+      for (const child of ledger.items) {
+        if (child.parentId === item.id) delete child.parentId;
+      }
+      if (ledger.currentItemId === item.id) ledger.currentItemId = null;
+      if (ledger.currentPackage?.itemId === item.id) ledger.currentPackage = null;
+      const reason = str(op.reason);
+      events.push(`刪除項目 ${item.id}「${item.title}」${reason ? `（${clip(reason, 60)}）` : ""}`);
+      continue;
+    }
+    if (kind === "update") {
+      const nextTitle = str(op.title);
+      const nextNote = str(op.note);
+      const nextParent = op.parentId !== undefined ? str(op.parentId) : undefined;
+      if (nextTitle) item.title = clip(nextTitle, LEDGER_LIMITS.titleMaxChars);
+      if (nextNote) item.note = clip(nextNote, LEDGER_LIMITS.noteMaxChars);
+      if (nextParent !== undefined) {
+        if (nextParent && nextParent !== item.id) item.parentId = clip(nextParent, 32);
+        else delete item.parentId;
+      }
+      item.updatedAt = now;
+      events.push(`更新項目 ${item.id}「${item.title}」`);
+      continue;
+    }
     if (kind === "complete") {
       if (item.status === "done") continue;
       completeItem(ledger, item, str(op.conclusion), now, events);
@@ -941,27 +985,32 @@ export function renderLedgerForHost(ledger: StrategyLedger): string {
 }
 
 /** 附在 system 尾端的協定（不寫進範本，DB 自訂範本也一律套用） */
-export function ledgerProtocolBlock(): string {
+export function ledgerProtocolBlock(executorLabel = "Cursor"): string {
+  const exec = executorLabel.trim() || "Cursor";
   return `## 主線帳本協定（程式強制）
-你是規劃與驗收者，不是逐行審碼者。Cursor 負責實作、自測與自行審碼。進度由你推動，使用者不必勾選。
-- 會議流程：①討論期：和使用者釐清主題、問題、需求。②排路線圖：討論夠了就在同一回合輸出 setBrief＋多個 add（依執行順序，一項＝一個可驗收的階段或問題）＋setCurrent 第一項＋workPackage＋instructions。③逐項執行：Cursor 做完交報告 → 你驗收 → 通過就結案並接下一項。④全部完成後總結。
-- 進度以「主線帳本」為準。改帳本只能用 ledgerOps（每回合最多 ${LEDGER_LIMITS.opsPerTurnMax} 個）：
+你是規劃與驗收者，不是逐行審碼者。${exec} 負責實作、自測與自行審碼。進度由你推動，使用者不必勾選。
+- 會議流程：①討論期：和使用者釐清主題、問題、需求。②排路線圖：討論夠了就在同一回合輸出 setBrief＋多個 add（依執行順序，一項＝一個可驗收的階段或問題）＋setCurrent 第一項＋workPackage＋instructions。③逐項執行：${exec} 做完交報告 → 你驗收 → 通過就結案並接下一項。④全部完成後總結。
+- 進度以「主線帳本」為準。你擁有完整路線圖管理權限，改帳本用 ledgerOps（每回合最多 ${LEDGER_LIMITS.opsPerTurnMax} 個）：
   [{"op":"setBrief","topic":"…","problems":["…"],"requirements":["…"],"constraints":["…"]},
-   {"op":"add","id":"P1","title":"…","parentId":"…"},{"op":"setCurrent","id":"…"},
+   {"op":"add","id":"P1","title":"…","parentId":"…"},
+   {"op":"update","id":"P1","title":"…","note":"…"},
+   {"op":"remove","id":"P2","reason":"…"},
+   {"op":"reorder","ids":["P1","P3","P2"]},
+   {"op":"setCurrent","id":"…"},
    {"op":"complete","id":"…","conclusion":"…"},
    {"op":"setStatus","id":"4A","status":"todo|in_progress|parked|blocked","note":"…"},
    {"op":"park","id":"…","reason":"…","resumeTrigger":"…"},{"op":"resume","id":"…"}]
-- 派工（要 Cursor 做事時必做）：可見回覆只准兩段——短「判定」（最多 5 行）＋「交付命令」。同一條交付命令必須原文寫進 instructions（至少一條）。Cursor 只執行 instructions。若 instructions 留空或過短，平台會用可見交付命令／工作包補派，路線圖才能繼續。禁止只給結語或方向，也禁止「請依下列／接續這項／先補證據」卻不寫出命令本身。
-- 交付命令／instructions 一次寫完整，讓 Cursor 不用再問就能做完交報告：具體路徑或模組、要跑的指令（或明確寫「僅用訊息／報告回覆，不跑 shell」）、這次不做的事、可用輸出判定的驗收。每條驗收要有固定輸入、比對欄位、程序邊界、數字或狀態。禁止用「完整／正確／足夠／釐清／接續」當條件。
-- 訊息交付是正常工作：要 Cursor「不執行命令、只用訊息或報告回覆」時，照樣寫成一條可驗收的交付命令；Cursor 應回訊息／上傳報告並標記該派工完成，會議繼續。這不是暫停，也不是結束會議。
+- 派工（要 ${exec} 做事時必做）：可見回覆只准兩段——短「判定」（最多 5 行）＋「交付命令」。同一條交付命令必須原文寫進 instructions（至少一條）。${exec} 只執行 instructions。若 instructions 留空或過短，平台會用可見交付命令／工作包補派，路線圖才能繼續。禁止只給結語或方向，也禁止「請依下列／接續這項／先補證據」卻不寫出命令本身。
+- 交付命令／instructions 一次寫完整，讓 ${exec} 不用再問就能做完交報告：具體路徑或模組、要跑的指令（或明確寫「僅用訊息／報告回覆，不跑 shell」）、這次不做的事、可用輸出判定的驗收。每條驗收要有固定輸入、比對欄位、程序邊界、數字或狀態。禁止用「完整／正確／足夠／釐清／接續」當條件。
+- 訊息交付是正常工作：要 ${exec}「不執行命令、只用訊息或報告回覆」時，照樣寫成一條可驗收的交付命令；${exec} 應回訊息／上傳報告並標記該派工完成，會議繼續。這不是暫停，也不是結束會議。
 - 禁止自行下停會指令：不得寫「停止派工／結束本輪／hold／中斷會議／結束會議／等使用者恢復後才另派」。真正暫停只能由發起人在網頁按暫停。本輪設計／查核結案且沒有下一項可做時：判定段寫結論即可，instructions 可空，不要派 hold 或「停止後續派工」包。
 - 暫扣只給真的 git push／vercel --prod／部署到正式／正式資料庫寫入。本機改碼、測試、持久化例外、副本掛接不要標成不可逆。
 - 驗收通過（verdict "accept"）時必填 "conclusion"（放在判定段，3–5 行：做了什麼、驗收結果、數字、這次不代表什麼）。程式會結案並切到下一項；同一回合若有下一項，給 workPackage 與對應交付命令；若沒有下一項或下一項仍 parked／需使用者決定，不要發明 hold 包。workPackage：{"id":"wp-…","itemId":"目前項目 id","goal":"…","scope":["允許改的檔案／模組"],"acceptance":["可用測試輸出判定的條件，不要形容詞"],"stopConditions":["遇到就停下回報的情況"]}。一個工作包要能一次做完再回報。
 - 還差一項：帳本用 verdict "reject"（附 verdictReason）＋一條修正命令，把要改的點和要重測的證據寫完。可見回覆禁止寫「不通過」「待改碼」「await_code」，改寫「還差：一句話」然後接交付命令；phase 必須填 reviewing。有 instructions 時禁止把 phase 設成 await_code。同一工作包退回 ${LEDGER_LIMITS.rejectEscalateAt} 次會進入僵局：本回合必須 escalationDecision（narrow|alternate|park）＋新 workPackage＋完整 instructions；平台同回合放行，不要變成等網頁批准。若同回合已給不同 id 的新工作包與非空 instructions，即使漏寫 escalationDecision 也視為 narrow 放行。
-- 本回合訊息來自 Cursor 時應驗收並決定下一步（accept 接下一項、reject 一條修正、或 reportRequests 指名缺的證據）。不要只回覆使用者；但結案且無下一項時可不派工。同一缺口不要連發多次「再回一次訊息」。
+- 本回合訊息來自 ${exec} 時應驗收並決定下一步（accept 接下一項、reject 一條修正、或 reportRequests 指名缺的證據）。不要只回覆使用者；但結案且無下一項時可不派工。同一缺口不要連發多次「再回一次訊息」。
 - instructions 可寫字串或 {"itemId":"…","text":"…"}；itemId 與目前項目不同會被保留不派送。只有 git push／vercel --prod／部署到正式／正式資料庫寫入保留給發起人。
 - 要看程式碼時，指名函式或行號範圍（每段 ≤150 行）；不要要求整份檔案。
-- 「做到哪裡」直接引用帳本；帳本沒寫的就說不知道，請 Cursor 用 git／報告查證。`;
+- 「做到哪裡」直接引用帳本；帳本沒寫的就說不知道，請 ${exec} 用 git／報告查證。`;
 }
 
 /** 給人看的進度表（API 回應用） */

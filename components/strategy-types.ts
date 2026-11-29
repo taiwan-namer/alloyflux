@@ -83,7 +83,7 @@ export type StreamingMemberBubble = {
   done: boolean;
 };
 
-export type RunnerExecutorId = "cursor" | "antigravity" | "codex" | "claude";
+export type RunnerExecutorId = "alloyflux" | "cursor" | "antigravity" | "codex" | "claude";
 
 export type RunnerSetupStatus = {
   id: string;
@@ -119,6 +119,7 @@ export interface StrategySessionBrief {
   pauseState?: PauseState;
   runnerTargetDir?: string;
   runnerExecutor?: RunnerExecutorId;
+  autopilot?: boolean;
   updatedAt: number;
 }
 

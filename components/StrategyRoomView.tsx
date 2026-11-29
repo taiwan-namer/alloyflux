@@ -155,6 +155,19 @@ type MessageItemProps = {
   m: StrategySessionMessage;
 };
 
+const EXECUTOR_DISPLAY: Record<RunnerExecutorId, string> = {
+  alloyflux: "AlloyFlux 內建",
+  cursor: "Cursor",
+  antigravity: "Antigravity",
+  codex: "Codex",
+  claude: "Claude",
+};
+
+function executorDisplayName(id: RunnerExecutorId | string | undefined): string {
+  if (!id) return "Cursor";
+  return (EXECUTOR_DISPLAY as Record<string, string>)[id] ?? "Cursor";
+}
+
 function StrategyCopyButton({ text }: { text: string }) {
   const [done, setDone] = useState(false);
   if (!text.trim()) return null;
@@ -362,11 +375,41 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const [runnerExecutor, setRunnerExecutor] = useState<RunnerExecutorId>(
     detail.session.runnerExecutor ?? "cursor",
   );
+  const [autopilot, setAutopilot] = useState(Boolean(detail.session.autopilot));
   const [runnerSaving, setRunnerSaving] = useState(false);
   useEffect(() => {
     setRunnerDir(detail.session.runnerTargetDir ?? "");
     setRunnerExecutor(detail.session.runnerExecutor ?? "cursor");
-  }, [detail.session.id, detail.session.runnerTargetDir, detail.session.runnerExecutor]);
+    setAutopilot(Boolean(detail.session.autopilot));
+  }, [detail.session.id, detail.session.runnerTargetDir, detail.session.runnerExecutor, detail.session.autopilot]);
+  const executorLabel = executorDisplayName(runnerExecutor);
+
+  async function toggleAutopilot(next: boolean) {
+    setAutopilot(next);
+    setRunnerSaving(true);
+    try {
+      const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ autopilot: next }),
+      });
+      if (res.ok) {
+        if (next && detail.session.autoDispatch === false) {
+          onToggleAutoDispatch(true);
+        }
+        setToast({
+          key: Date.now(),
+          text: next
+            ? "🚀 已開啟 Autopilot：本機回報後主導將自動驗收並推進下一項（上限 8 輪）"
+            : "已關閉 Autopilot 自動連續推進",
+        });
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      setRunnerSaving(false);
+    }
+  }
   /** generating：串流接收中；committing 保留相容（#9 後收尾改背景，不再擋輸入／送出） */
   const [generating, setGenerating] = useState(false);
   const [committing, setCommitting] = useState(false);
@@ -1540,7 +1583,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             <button
               type="button"
               className="ghost"
-              title="若 Cursor 閒置未接上，一鍵複製目前執行中指令直接貼給 Cursor"
+              title={`若 ${executorLabel} 閒置未接上，一鍵複製目前執行中指令直接貼給 ${executorLabel}`}
               onClick={async () => {
                 const active = detail.dispatch.filter((d) => d.status === "dispatched");
                 const text = active
@@ -1548,7 +1591,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   .join("\n\n");
                 try {
                   await navigator.clipboard.writeText(text);
-                  setToast({ key: Date.now(), text: `已複製 ${active.length} 條執行中指令，可直接貼給 Cursor` });
+                  setToast({ key: Date.now(), text: `已複製 ${active.length} 條執行中指令，可直接貼給 ${executorLabel}` });
                 } catch {
                   /* ignore */
                 }
@@ -1938,7 +1981,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   disabled={paused || busy}
                   onClick={() => onDecideDispatch("dispatch", pending.map((p) => p.id))}
                 >
-                  全部批准並派給 Cursor
+                  全部批准並派給 {executorLabel}
                 </button>
                 <button type="button" className="ghost" onClick={() => setDrawerOpen(true)}>
                   查看明細
@@ -2032,11 +2075,21 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   checked={detail.session.autoDispatch !== false}
                   onChange={(e) => onToggleAutoDispatch(e.target.checked)}
                 />
-                <span>自動派送給 Cursor</span>
+                <span>自動派送給 {executorLabel}</span>
+              </label>
+              <label className="strategy-auto-toggle" style={{ marginTop: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={autopilot}
+                  disabled={runnerSaving}
+                  onChange={(e) => void toggleAutopilot(e.target.checked)}
+                />
+                <span>🚀 Autopilot 自動連續推進（驗收後自動接下一項，上限 8 輪）</span>
               </label>
             </div>
 
             <DispatchDrawer
+              executorLabel={executorLabel}
               pending={pending}
               recent={detail.dispatch.filter((d) => d.status !== "pending").slice(0, 12)}
               selected={dispatchSelected}
@@ -2295,6 +2348,7 @@ function LocalRunnerBar(props: {
   const executors = runnerStatus?.executors?.length
     ? runnerStatus.executors
     : ([
+        { id: "alloyflux", label: "AlloyFlux 內建", mode: "cli", available: true },
         { id: "cursor", label: "Cursor", mode: "mailbox", available: false },
         { id: "antigravity", label: "Antigravity", mode: "mailbox", available: false },
         { id: "codex", label: "Codex", mode: "mailbox", available: false },
@@ -2387,12 +2441,21 @@ function LocalRunnerBar(props: {
           >
             {executors.map((ex) => (
               <option key={ex.id} value={ex.id}>
-                {ex.label}（{ex.mode === "cli" ? "⚡ 全自動" : "📥 信箱"}）
+                {ex.id === "alloyflux"
+                  ? `${ex.label}（⚡ 免登入全自動）`
+                  : `${ex.label}（${ex.mode === "cli" ? "⚡ 全自動" : "📥 信箱"}）`}
               </option>
             ))}
           </select>
         </label>
-        {runnerStatus?.online && selectedExecInfo && selectedExecInfo.mode !== "cli" ? (
+        {runnerStatus?.online && selectedExecInfo?.id === "alloyflux" ? (
+          <span
+            className="strategy-runner-builtin-pill"
+            title="直接使用你連線的 AlloyFlux 金鑰與平台點數，在本機自動讀寫檔案與執行指令，免安裝、免登入任何外部工具"
+          >
+            ✨ 免登入・扣平台點數
+          </span>
+        ) : runnerStatus?.online && selectedExecInfo && selectedExecInfo.mode !== "cli" ? (
           <button
             type="button"
             className="strategy-runner-install-btn"
@@ -2845,6 +2908,7 @@ function LedgerRoadmapPanel({
 }
 
 function DispatchDrawer(props: {
+  executorLabel: string;
   pending: StrategyDispatchItem[];
   recent: StrategyDispatchItem[];
   selected: Set<string>;
@@ -2854,10 +2918,10 @@ function DispatchDrawer(props: {
   onDecide: (action: "dispatch" | "reject") => void;
   onMarkDone: (id: string) => void;
 }) {
-  const { pending, recent, selected, paused, onToggle, onSelectAll, onDecide, onMarkDone } = props;
+  const { executorLabel, pending, recent, selected, paused, onToggle, onSelectAll, onDecide, onMarkDone } = props;
   if (!pending.length && !recent.length) return null;
   return (
-    <DrawerFold title={`待派送給 Cursor${pending.length ? `（${pending.length}）` : ""}`}>
+    <DrawerFold title={`待派送給 ${executorLabel}${pending.length ? `（${pending.length}）` : ""}`}>
       {paused ? (
         <p className="muted" style={{ fontSize: 12 }}>
           會議室暫停中，無法新派送；仍可駁回或標記完成。
@@ -2884,7 +2948,7 @@ function DispatchDrawer(props: {
               {selected.size === pending.length ? "取消全選" : "全選"}
             </button>
             <button type="button" disabled={!selected.size || paused} onClick={() => onDecide("dispatch")}>
-              派給 Cursor
+              派給 {executorLabel}
             </button>
             <button type="button" className="ghost" disabled={!selected.size} onClick={() => onDecide("reject")}>
               駁回

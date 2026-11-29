@@ -109,12 +109,14 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const runnerExecutor = isValidRunnerExecutor(session.meta?.runnerExecutor)
     ? session.meta.runnerExecutor
     : "cursor";
+  const autopilot = Boolean(session.meta?.autopilot);
   return Response.json({
     session: {
       ...(threadOnly ? threadSession : session),
       suggestedAsks,
       runnerTargetDir,
       runnerExecutor,
+      autopilot,
     },
     dossier: threadOnly
       ? { strategies: {}, findings: [], decisions: [], fPlan: null }
@@ -156,11 +158,19 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     mode?: string;
     runnerTargetDir?: string;
     runnerExecutor?: string;
+    autopilot?: boolean;
   };
 
-  if (body.runnerTargetDir !== undefined || body.runnerExecutor !== undefined) {
+  if (
+    body.runnerTargetDir !== undefined ||
+    body.runnerExecutor !== undefined ||
+    typeof body.autopilot === "boolean"
+  ) {
     if (body.runnerExecutor !== undefined && !isValidRunnerExecutor(body.runnerExecutor)) {
-      return Response.json({ error: "runnerExecutor 只能是 cursor / antigravity / codex / claude" }, { status: 400 });
+      return Response.json(
+        { error: "runnerExecutor 只能是 alloyflux / cursor / antigravity / codex / claude" },
+        { status: 400 },
+      );
     }
     const cur = await getStrategySession(auth.user.id, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
@@ -171,7 +181,13 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     if (body.runnerExecutor !== undefined) {
       nextMeta.runnerExecutor = body.runnerExecutor;
     }
-    const ok = await updateStrategySession(auth.user.id, id, { meta: nextMeta });
+    const patchPatch: { meta: Record<string, unknown>; autoDispatch?: boolean } = { meta: nextMeta };
+    if (typeof body.autopilot === "boolean") {
+      nextMeta.autopilot = body.autopilot;
+      nextMeta.autopilotStreak = 0;
+      if (body.autopilot) patchPatch.autoDispatch = true;
+    }
+    const ok = await updateStrategySession(auth.user.id, id, patchPatch);
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
     const updated = await getStrategySession(auth.user.id, id);
     return Response.json({
@@ -183,6 +199,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
             runnerExecutor: isValidRunnerExecutor(updated.meta?.runnerExecutor)
               ? updated.meta.runnerExecutor
               : "cursor",
+            autopilot: Boolean(updated.meta?.autopilot),
           }
         : null,
     });

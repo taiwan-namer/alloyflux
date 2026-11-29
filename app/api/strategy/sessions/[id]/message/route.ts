@@ -106,44 +106,58 @@ function readRoomQueryResults(meta: Record<string, unknown>): RoomQueryResult[] 
   );
 }
 
-function limitsBlock(): string {
+const AUTOPILOT_MAX_STREAK = 8;
+
+function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
+  const raw = typeof meta?.runnerExecutor === "string" ? meta.runnerExecutor : "cursor";
+  const map: Record<string, string> = {
+    alloyflux: "AlloyFlux 內建",
+    cursor: "Cursor",
+    antigravity: "Antigravity",
+    codex: "Codex",
+    claude: "Claude",
+  };
+  return map[raw] ?? "Cursor";
+}
+
+function limitsBlock(execLabel = "Cursor"): string {
   return `## 資料量限制（很重要）
 - 平台每回合只看得到：主線帳本、dossier（≤${L.dossierMaxChars} 字）、你上一回合之後新上傳的報告正文（同系列 _p1/_p2 自動合併，合計 ≤${L.reportsInjectMaxChars} 字）、最近幾則對話。
 - 舊報告只有索引；需要再看時在 JSON 填 "reportFocus": ["srep_…"]（最多 ${L.reportFocusMax} 份），下一回合注入正文。
-- Cursor 單則訊息 ≤${L.messageMaxChars} 字；單份報告 ≤${L.reportMaxChars} 字。
+- ${execLabel} 單則訊息 ≤${L.messageMaxChars} 字；單份報告 ≤${L.reportMaxChars} 字。
 - 不要要求貼原始 K 線／完整 fills／decision_trace；只要本機彙總。
 - 重要結論寫進 memoryUpdates；summary ≤${L.summaryMaxChars} 字；roomQueries 每回合最多 ${L.roomQueriesPerTurn} 個。`;
 }
 
-function leanSopBlock(): string {
+function leanSopBlock(execLabel = "Cursor"): string {
   return `## 工作 SOP（精簡會議室，必須遵守）
-你負責規劃與驗收，不看程式碼；程式碼由 Cursor 在本機讀取、對齊與修改。
-1. 了解：依使用者描述與 Cursor 的架構報告理解專案。資訊不足時，用一個 reportRequests 請 Cursor 交架構摘要（不要原始碼）。
+你負責規劃與驗收，不看程式碼；程式碼由 ${execLabel} 在本機讀取、對齊與修改。
+1. 了解：依使用者描述與 ${execLabel} 的架構報告理解專案。資訊不足時，用一個 reportRequests 請 ${execLabel} 交架構摘要（不要原始碼）。
 2. 下指令：可見回覆先寫最多 5 行判定，接著寫交付命令；同一條命令原文必須放進 instructions（至少一條，最多 5 條）。命令要含具體路徑／模組、要跑的指令（或明確寫「僅用訊息／報告回覆，不跑 shell」）、這次不做的事、可用測試輸出判定的驗收。禁止只寫「請依下列／接續／先補證據」。同時輸出 workPackage（itemId、goal、scope、acceptance）。不指定逐行改法。
-3. 對齊：Cursor 回報「對齊有問題」時，只針對那個問題給一條交付命令，不重新規劃整個專案。
-4. 驗收：Cursor 交「最終報告」時對照驗收標準判定。通過 → verdict "accept"＋conclusion（放在判定段）；有下一項就同回合給 workPackage 與交付命令；沒有下一項或仍 parked／需使用者決定時，判定段結案即可，不要派 hold 或「停止派工」。還差一項 → 帳本 verdict "reject"＋verdictReason，可見回覆寫「還差」加一條修正命令，phase 填 reviewing。第二次退回時同回合給 escalationDecision（narrow|alternate）＋新 workPackage＋完整 instructions，平台會直接放行，不要變成等網頁批准。禁止寫「不通過」或 phase=await_code。
+3. 對齊：${execLabel} 回報「對齊有問題」時，只針對那個問題給一條交付命令，不重新規劃整個專案。
+4. 驗收：${execLabel} 交「最終報告」時對照驗收標準判定。通過 → verdict "accept"＋conclusion（放在判定段）；有下一項就同回合給 workPackage 與交付命令；沒有下一項或仍 parked／需使用者決定時，判定段結案即可，不要派 hold 或「停止派工」。還差一項 → 帳本 verdict "reject"＋verdictReason，可見回覆寫「還差」加一條修正命令，phase 填 reviewing。第二次退回時同回合給 escalationDecision（narrow|alternate）＋新 workPackage＋完整 instructions，平台會直接放行，不要變成等網頁批准。禁止寫「不通過」或 phase=await_code。
 5. 使用者要求復盤時，再總結得失。
-訊息交付是正常工作：要 Cursor 不跑命令、只用訊息回覆時，照樣下一條可驗收指令；Cursor 回訊息後會議繼續。禁止自行寫停止派工／結束本輪／hold／中斷會議／等使用者恢復；真正暫停只能由發起人在網頁按暫停。同一缺口不要連發多次「再回一次訊息」。
+訊息交付是正常工作：要 ${execLabel} 不跑命令、只用訊息回覆時，照樣下一條可驗收指令；${execLabel} 回訊息後會議繼續。禁止自行寫停止派工／結束本輪／hold／中斷會議／等使用者恢復；真正暫停只能由發起人在網頁按暫停。同一缺口不要連發多次「再回一次訊息」。
 禁止：要求原始碼或拆段上傳；擴大範圍（新點子寫在 reply 的「建議清單」，不要下成指令）；只為了確認而要求額外報告。只有 git push／vercel --prod／部署到正式／正式資料庫寫入寫成「待發起人批准」；本機改碼與測試不要暫扣。
-reply 控制在 800 字內。項目完成或要換下一項時，用 ledgerOps（setStatus／setCurrent）更新帳本。`;
+reply 控制在 800 字內。你擁有完整路線圖管理權限，可用 ledgerOps（add／update／remove／reorder／setStatus／setCurrent／complete）維護右邊路線圖。`;
 }
 
-function jsonOnlySystem(template: StrategyTemplate, lean: boolean): string {
+function jsonOnlySystem(template: StrategyTemplate, lean: boolean, execLabel = "Cursor"): string {
   if (lean) {
-    return `${template.systemPrompt}\n\n${leanSopBlock()}\nJSON 物件可另含欄位：ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision, suggestedAsks。\nsuggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 summary 裡的項目或缺口，禁止泛用盤點句，每句 40 字內。\n可見回覆只寫「判定」（最多 5 行）和「交付命令」，命令原文同時放入 instructions。寫完後單獨一行輸出 ${STRATEGY_STATE_DELIMITER}，再輸出 JSON。\n${STREAM_REPLY_EMPTY_RULE}`;
+    return `${template.systemPrompt}\n\n${leanSopBlock(execLabel)}\nJSON 物件可另含欄位：ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision, suggestedAsks。\nsuggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 summary 裡的項目或缺口，禁止泛用盤點句，每句 40 字內。\n可見回覆只寫「判定」（最多 5 行）和「交付命令」，命令原文同時放入 instructions。寫完後單獨一行輸出 ${STRATEGY_STATE_DELIMITER}，再輸出 JSON。\n${STREAM_REPLY_EMPTY_RULE}`;
   }
-  return `${template.systemPrompt}\n\n${limitsBlock()}\n\n${ledgerProtocolBlock()}\nJSON 物件可另含欄位：ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision, reportFocus, suggestedAsks。\nsuggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 summary 裡的項目或缺口，禁止泛用盤點句，每句 40 字內。\n可見回覆只寫「判定」（最多 5 行）和「交付命令」，命令原文同時放入 instructions。寫完後單獨一行輸出 ${STRATEGY_STATE_DELIMITER}，再輸出 JSON。\n${STREAM_REPLY_EMPTY_RULE}`;
+  return `${template.systemPrompt}\n\n${limitsBlock(execLabel)}\n\n${ledgerProtocolBlock(execLabel)}\nJSON 物件可另含欄位：ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision, reportFocus, suggestedAsks。\nsuggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 summary 裡的項目或缺口，禁止泛用盤點句，每句 40 字內。\n可見回覆只寫「判定」（最多 5 行）和「交付命令」，命令原文同時放入 instructions。寫完後單獨一行輸出 ${STRATEGY_STATE_DELIMITER}，再輸出 JSON。\n${STREAM_REPLY_EMPTY_RULE}`;
 }
 
-function streamLeadSystem(template: StrategyTemplate, lean: boolean): string {
+function streamLeadSystem(template: StrategyTemplate, lean: boolean, execLabel = "Cursor"): string {
   return `${template.streamLeadPreface}
 
-${lean ? leanSopBlock() : `${limitsBlock()}\n\n${ledgerProtocolBlock()}`}
+${lean ? leanSopBlock(execLabel) : `${limitsBlock(execLabel)}\n\n${ledgerProtocolBlock(execLabel)}`}
 
 結構化 JSON 欄位必須包含：reply, phase, instructions, reportRequests, memoryUpdates, canStartRun, openQuestions, summary, suggestedAsks, roomQueries；需要時另加 ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision${lean ? "" : ", reportFocus"}。
 suggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 summary 裡的項目或缺口，禁止泛用盤點句，每句 40 字內。
 分隔標記必須單獨一行：${STRATEGY_STATE_DELIMITER}
-要 Cursor 做事時，分隔線前只寫「判定」（最多 5 行）和「交付命令」，命令原文放入 instructions。
+要 ${execLabel} 做事時，分隔線前只寫「判定」（最多 5 行）和「交付命令」，命令原文放入 instructions。
 ${STREAM_REPLY_EMPTY_RULE}`;
 }
 
@@ -223,21 +237,22 @@ async function buildContextBlock(
     .map((q) => `\n### 查詢 ${q.roomName}（${q.roomId}）：${q.question}\n${q.snippet}\n`)
     .join("");
 
-  const runnerExecRaw = typeof session.meta?.runnerExecutor === "string" ? session.meta.runnerExecutor : "cursor";
-  const runnerExecMap: Record<string, string> = {
-    cursor: "Cursor",
-    antigravity: "Antigravity",
-    codex: "Codex",
-    claude: "Claude",
-  };
-  const runnerExecLabel = runnerExecMap[runnerExecRaw] ?? "Cursor";
+  const runnerExecLabel = getExecutorLabel(session.meta);
   const runnerTargetDir = typeof session.meta?.runnerTargetDir === "string" ? session.meta.runnerTargetDir.trim() : "";
+  const autopilotOn = Boolean(session.meta?.autopilot);
+  const autopilotStreak = Number(session.meta?.autopilotStreak || 0);
+  const autopilotNote = autopilotOn
+    ? autopilotStreak >= AUTOPILOT_MAX_STREAK
+      ? `- ⚡ Autopilot 連續推進已達單次安全上限（${AUTOPILOT_MAX_STREAK} 輪）：本回合請先總結目前成果與待確認事項給發起人，不要再自動派工。`
+      : `- ⚡ Autopilot 連續推進已開啟（目前第 ${autopilotStreak + 1}/${AUTOPILOT_MAX_STREAK} 輪）：收到本機回報驗收通過後，若路線圖還有未完成項目，請直接結案並在同一回合切到下一項＋派發下一包指令，持續推進直到全路線圖完成或遇紅線。`
+    : "";
   const runnerEnvBlock = [
     `## 本機執行環境（使用者在會議室上方指定，務必遵守）`,
     `- 目前執行引擎：${runnerExecLabel}（在「交付命令」中請稱呼「${runnerExecLabel}：…」，不要誤寫成其他工具）`,
     runnerTargetDir
       ? `- 目前本機目標資料夾：${runnerTargetDir}（本機代理會自動在此目錄執行，若使用者說「目前資料夾」即指此路徑）`
       : "",
+    autopilotNote,
   ]
     .filter(Boolean)
     .join("\n");
@@ -776,7 +791,7 @@ async function handleJsonMode(opts: {
       authUserId,
       upstreamAbort.signal,
       undefined,
-      jsonOnlySystem(template, lean),
+      jsonOnlySystem(template, lean, getExecutorLabel(session.meta)),
       undefined,
       { researchQuery: fromWeb ? content : "", cacheAffinityId: sessionId },
     )) {
@@ -980,8 +995,18 @@ async function finalizeTurn(input: {
   const allowedReportRequests = ledgerResult?.allowedReportRequests ?? [];
   const held: HeldInstruction[] = ledgerResult?.held ?? [];
   const toDispatch = [...allowedInstructions, ...allowedReportRequests];
+  const autopilotEnabled = Boolean(baseMeta?.autopilot);
+  const prevAutopilotStreak = Number(baseMeta?.autopilotStreak || 0);
+  const autopilotHitCap = !input.fromWeb && autopilotEnabled && prevAutopilotStreak >= AUTOPILOT_MAX_STREAK;
+  const nextAutopilotStreak = input.fromWeb
+    ? 0
+    : autopilotEnabled && toDispatch.length > 0 && !autopilotHitCap
+      ? prevAutopilotStreak + 1
+      : prevAutopilotStreak;
+
   const shouldAutoDispatch =
     !skipLedger &&
+    !autopilotHitCap &&
     (freshSession?.pauseState ?? "none") === "none" &&
     Boolean(freshSession?.autoDispatch);
 
@@ -1083,6 +1108,7 @@ async function finalizeTurn(input: {
       dossier: nextDossier,
       roomQueryResults: nextQueryResults,
       reportFocus: readReportFocus({ reportFocus: parsedPack.parsed.reportFocus }),
+      autopilotStreak: nextAutopilotStreak,
       ...(ledgerResult ? { ledger: ledgerResult.ledger } : {}),
     };
     if (suggestedAsks.length) nextMeta.suggestedAsks = suggestedAsks;
@@ -1648,7 +1674,7 @@ async function handleStreamMode(opts: {
             authUserId,
             upstream.signal,
             undefined,
-            streamLeadSystem(template, lean),
+            streamLeadSystem(template, lean, getExecutorLabel(session.meta)),
             undefined,
             researchOpts,
           )) {

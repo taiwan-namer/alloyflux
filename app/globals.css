@@ -4794,6 +4794,17 @@ th {
   max-width: 210px;
 }
 
+.strategy-runner-builtin-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .strategy-runner-install-btn {
   padding: 3px 10px;
   border-radius: 6px;

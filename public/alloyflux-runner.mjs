@@ -14,7 +14,7 @@
  *   ALLOYFLUX_OPEN_IDE  設為 1 時，Cursor 信箱模式會順便呼叫 `cursor <資料夾>` 開啟專案
  *   DISPATCH_WAIT_MS    長輪詢秒數（預設 25000）
  */
-import { appendFile, readdir } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -197,6 +197,12 @@ function detectExecutors(readRegistry = false) {
   const hasCodex = hasCli("codex");
   const hasClaude = hasCli("claude");
   return [
+    {
+      id: "alloyflux",
+      label: "AlloyFlux 內建",
+      mode: "cli",
+      available: true,
+    },
     {
       id: "cursor",
       label: "Cursor",
@@ -399,7 +405,7 @@ async function markDoneAndReport(item, executor, cwd, result) {
     await fetch(`${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/message`, {
       method: "POST",
       headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ content: summary, turnType: "report" }),
+      body: JSON.stringify({ content: summary, turnType: "report", executor }),
     });
   } catch {
     /* ignore */
@@ -571,6 +577,251 @@ async function runSetupJob(job) {
   }
 }
 
+const BUILTIN_MODEL_PREF = [
+  readArg("model") || process.env.ALLOYFLUX_AGENT_MODEL || "",
+  "gemini-3.8-flash-medium",
+  "gemini-3.8-flash-low",
+  "gemini-3.1-pro",
+  "gemini-3.5-flash-lite",
+].filter(Boolean);
+let resolvedBuiltinModel = "";
+
+function isInsideDir(baseDir, targetPath) {
+  const base = path.resolve(baseDir);
+  const target = path.resolve(targetPath);
+  const normBase = process.platform === "win32" ? base.toLowerCase() : base;
+  const normTarget = process.platform === "win32" ? target.toLowerCase() : target;
+  return normTarget === normBase || normTarget.startsWith(normBase + path.sep);
+}
+
+function resolveScopedPath(cwd, relPath) {
+  const raw = String(relPath || ".").trim() || ".";
+  const resolved = path.resolve(cwd, raw);
+  if (!isInsideDir(cwd, resolved)) {
+    throw new Error(`路徑超出工作目錄範圍：${raw}`);
+  }
+  return resolved;
+}
+
+function runShellInCwd(command, cwd, timeoutMs = 30_000) {
+  return new Promise((resolve) => {
+    const isWin = process.platform === "win32";
+    const file = isWin ? "powershell.exe" : "sh";
+    const args = isWin ? ["-NoProfile", "-Command", command] : ["-c", command];
+    const child = spawn(file, args, {
+      cwd,
+      env: process.env,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+    }, timeoutMs);
+    const push = (chunk) => {
+      out += chunk.toString("utf8");
+      if (out.length > 8_000) out = out.slice(-8_000);
+    };
+    child.stdout?.on("data", push);
+    child.stderr?.on("data", push);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({
+        code: timedOut ? 124 : code ?? 1,
+        out: (timedOut ? "[TIMEOUT 30s]\n" : "") + out.trim(),
+      });
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ code: 1, out: err.message });
+    });
+  });
+}
+
+async function execBuiltinTool(tool, args, cwd) {
+  const a = args && typeof args === "object" ? args : {};
+  if (tool === "list_dir") {
+    const dir = resolveScopedPath(cwd, a.path || ".");
+    const entries = await readdir(dir, { withFileTypes: true });
+    const list = entries
+      .filter((e) => !IGNORE_DIRS.has(e.name))
+      .slice(0, 120)
+      .map((e) => `${e.isDirectory() ? "[DIR]" : "[FILE]"} ${e.name}`);
+    return list.length ? list.join("\n") : "(空目錄)";
+  }
+  if (tool === "read_file") {
+    const filePath = resolveScopedPath(cwd, a.path);
+    const raw = await readFile(filePath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    const start = Math.max(1, Number(a.startLine) || 1);
+    const end = Math.min(lines.length, Number(a.endLine) || start + 249);
+    const slice = lines
+      .slice(start - 1, end)
+      .map((ln, idx) => `${start + idx}: ${ln}`)
+      .join("\n");
+    return slice.slice(0, 10_000);
+  }
+  if (tool === "write_file") {
+    const filePath = resolveScopedPath(cwd, a.path);
+    if (existsSync(filePath)) {
+      const st = await lstat(filePath);
+      if (st.isSymbolicLink()) throw new Error("拒絕寫入符號連結");
+    }
+    await mkdir(path.dirname(filePath), { recursive: true });
+    const content = String(a.content ?? "");
+    await writeFile(filePath, content, "utf8");
+    return `已寫入 ${filePath}（${Buffer.byteLength(content, "utf8")} bytes）`;
+  }
+  if (tool === "edit_file") {
+    const filePath = resolveScopedPath(cwd, a.path);
+    const st = await lstat(filePath);
+    if (st.isSymbolicLink()) throw new Error("拒絕修改符號連結");
+    const target = String(a.target ?? "");
+    const replacement = String(a.replacement ?? "");
+    if (!target) throw new Error("target 不可為空");
+    const raw = await readFile(filePath, "utf8");
+    if (!raw.includes(target)) throw new Error("找不到完全符合的 target 片段");
+    const updated = raw.replace(target, replacement);
+    await writeFile(filePath, updated, "utf8");
+    return `已更新 ${filePath}`;
+  }
+  if (tool === "run_command") {
+    const command = String(a.command ?? "").trim();
+    if (!command) throw new Error("command 不可為空");
+    const res = await runShellInCwd(command, cwd);
+    return `exit=${res.code}\n${res.out || "(無輸出)"}`;
+  }
+  throw new Error(`未知工具：${tool}`);
+}
+
+function extractJsonAction(raw) {
+  const text = String(raw || "").trim();
+  const tryParse = (s) => {
+    try {
+      const obj = JSON.parse(s);
+      return obj && typeof obj === "object" && typeof obj.tool === "string" ? obj : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryParse(text);
+  if (direct) return direct;
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  if (fenced) {
+    const parsed = tryParse(fenced[1].trim());
+    if (parsed) return parsed;
+  }
+  const firstBrace = text.indexOf("{");
+  const lastBrace = text.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const parsed = tryParse(text.slice(firstBrace, lastBrace + 1));
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+async function callPlatformCompletion(messages) {
+  const candidates = resolvedBuiltinModel
+    ? [resolvedBuiltinModel, ...BUILTIN_MODEL_PREF.filter((m) => m !== resolvedBuiltinModel)]
+    : BUILTIN_MODEL_PREF;
+  let lastErr = "無可用模型";
+  for (const model of candidates) {
+    const res = await fetch(`${BASE}/api/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ model, messages, stream: false }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      const content = data?.choices?.[0]?.message?.content;
+      if (typeof content === "string" && content.trim()) {
+        resolvedBuiltinModel = model;
+        return content;
+      }
+      lastErr = `模型 ${model} 回傳空白`;
+      continue;
+    }
+    const msg = data?.error?.message || `HTTP ${res.status}`;
+    if (res.status === 401 || res.status === 402) {
+      throw new Error(msg);
+    }
+    lastErr = `${model}: ${msg}`;
+  }
+  throw new Error(lastErr);
+}
+
+async function runBuiltinAgent(instruction, cwd) {
+  const startedAt = Date.now();
+  const sysPrompt = [
+    `你是 AlloyFlux 本機全自動執行代理，正在使用者的電腦上執行專案任務。`,
+    `目前工作目錄：${cwd}（OS: ${process.platform}）`,
+    `你每一回合「只能」輸出單一 JSON 物件，不要加任何多餘說明文字。`,
+    `可用工具：`,
+    `1. {"tool":"list_dir","args":{"path":"."}}`,
+    `2. {"tool":"read_file","args":{"path":"相對路徑","startLine":1,"endLine":200}}`,
+    `3. {"tool":"write_file","args":{"path":"相對路徑","content":"完整檔案內容"}}`,
+    `4. {"tool":"edit_file","args":{"path":"相對路徑","target":"原文字","replacement":"新文字"}}`,
+    `5. {"tool":"run_command","args":{"command":"要在工作目錄執行的指令"}}`,
+    `6. {"tool":"done","summary":"清楚回報做了什麼、檔案絕對路徑、驗證輸出與結果","exitCode":0}`,
+    `安全規則：不可存取工作目錄外的路徑；不擅自 git push 或部署除非指令明確要求；完成任務並驗證後務必呼叫 tool="done"。`,
+  ].join("\n");
+
+  const messages = [
+    { role: "system", content: sysPrompt },
+    { role: "user", content: `請在工作目錄 ${cwd} 執行以下交付命令並驗證結果：\n\n${instruction}` },
+  ];
+
+  const trace = [];
+  for (let step = 1; step <= 12; step++) {
+    if (Date.now() - startedAt > 180_000) {
+      return { code: 124, out: `執行超過 180 秒上限。\n${trace.join("\n")}` };
+    }
+    let reply;
+    try {
+      reply = await callPlatformCompletion(messages);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return { code: 1, out: `呼叫 AlloyFlux 平台模型失敗：${msg}` };
+    }
+    const action = extractJsonAction(reply);
+    if (!action) {
+      return { code: 0, out: reply.slice(0, 3200) };
+    }
+    if (action.tool === "done") {
+      const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+      const code = Number.isFinite(Number(action.exitCode)) ? Number(action.exitCode) : 0;
+      const summary = String(action.summary || "已完成執行").trim();
+      log(`[alloyflux] done exit=${code} (${elapsed}s, model=${resolvedBuiltinModel})`);
+      return { code, out: `${summary}\n（使用模型：${resolvedBuiltinModel}｜耗時：${elapsed}s）` };
+    }
+
+    const argPreview = action.args?.path || action.args?.command || "";
+    log(`[alloyflux] step ${step}: ${action.tool}${argPreview ? ` ${String(argPreview).slice(0, 80)}` : ""}`);
+    let toolResult;
+    try {
+      toolResult = await execBuiltinTool(action.tool, action.args, cwd);
+    } catch (e) {
+      toolResult = `ERROR: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    trace.push(`[step ${step} ${action.tool}] ${toolResult.slice(0, 300)}`);
+    messages.push({ role: "assistant", content: reply });
+    messages.push({
+      role: "user",
+      content: `工具 ${action.tool} 執行結果：\n${toolResult.slice(0, 6000)}\n\n請繼續下一步，若已完成並驗證請輸出 {"tool":"done","summary":"...","exitCode":0}。`,
+    });
+  }
+  return { code: 1, out: `已達最大步驟數（12 步）尚未收尾。\n${trace.slice(-5).join("\n")}` };
+}
+
 async function handleInstruction(item, executors) {
   const cwd = item.targetDir && isAllowedDir(item.targetDir) && existsSync(item.targetDir) ? path.resolve(item.targetDir) : ROOTS[0];
   const executor = item.executor || "cursor";
@@ -601,6 +852,13 @@ async function handleInstruction(item, executors) {
   };
 
   const execInfo = executors.find((e) => e.id === executor);
+  if (executor === "alloyflux") {
+    log(`[alloyflux] executing in ${cwd}...`);
+    const res = await runBuiltinAgent(text, cwd);
+    logCliResult("alloyflux", res);
+    await markDoneAndReport(item, "alloyflux", cwd, res);
+    return;
+  }
   if (executor === "codex" && execInfo?.mode === "cli") {
     log(`[codex] executing in ${cwd}...`);
     const res = await runCliCapture("codex", ["exec", "-"], cwd, text);

@@ -5,9 +5,15 @@
  */
 import { db } from "./db";
 
-export type RunnerExecutorId = "cursor" | "antigravity" | "codex" | "claude";
+export type RunnerExecutorId = "alloyflux" | "cursor" | "antigravity" | "codex" | "claude";
 
-export const RUNNER_EXECUTOR_IDS: RunnerExecutorId[] = ["cursor", "antigravity", "codex", "claude"];
+export const RUNNER_EXECUTOR_IDS: RunnerExecutorId[] = [
+  "alloyflux",
+  "cursor",
+  "antigravity",
+  "codex",
+  "claude",
+];
 
 export type RunnerFolder = {
   name: string;
@@ -54,6 +60,7 @@ export type LocalRunnerState = {
 const ONLINE_TTL_MS = 45_000;
 const SETUP_STATUS_TTL_MS = 30 * 60_000;
 const EXECUTOR_LABELS: Record<RunnerExecutorId, string> = {
+  alloyflux: "AlloyFlux 內建",
   cursor: "Cursor",
   antigravity: "Antigravity",
   codex: "Codex",
@@ -110,6 +117,7 @@ function sanitizeFolders(raw: unknown): RunnerFolder[] {
 
 function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
   const defaults: Record<RunnerExecutorId, string> = {
+    alloyflux: "AlloyFlux 內建",
     cursor: "Cursor",
     antigravity: "Antigravity",
     codex: "Codex",
@@ -124,8 +132,8 @@ function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
       byId.set(rec.id, {
         id: rec.id,
         label: String(rec.label ?? defaults[rec.id]).trim().slice(0, 40) || defaults[rec.id],
-        mode: rec.mode === "cli" ? "cli" : "mailbox",
-        available: Boolean(rec.available),
+        mode: rec.id === "alloyflux" ? "cli" : rec.mode === "cli" ? "cli" : "mailbox",
+        available: rec.id === "alloyflux" ? true : Boolean(rec.available),
       });
     }
   }
@@ -134,8 +142,8 @@ function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
       byId.get(id) ?? {
         id,
         label: defaults[id],
-        mode: "mailbox",
-        available: false,
+        mode: id === "alloyflux" ? "cli" : "mailbox",
+        available: id === "alloyflux",
       },
   );
 }
@@ -248,6 +256,9 @@ export async function requestLocalRunnerSetup(input: {
   executor: RunnerExecutorId;
   action?: RunnerSetupAction;
 }): Promise<{ ok: true; setupStatus: RunnerSetupStatus } | { ok: false; error: string }> {
+  if (input.executor === "alloyflux") {
+    return { ok: false, error: "AlloyFlux 內建引擎免安裝、免登入，連線後即可直接全自動執行。" };
+  }
   await ensureLocalRunnerTable();
   const state = await getLocalRunnerState(input.userId);
   if (!state.online) {
