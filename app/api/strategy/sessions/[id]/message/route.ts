@@ -1709,7 +1709,10 @@ async function handleStreamMode(opts: {
                 queueCheckpoint(false);
               }
               if (tail.getMode() === "after_delim") {
-                queueCheckpoint(true);
+                if (!inputReleased) {
+                  queueCheckpoint(true);
+                  checkpointsClosed = true;
+                }
                 if (extractJsonObject(tail.getJsonRaw())) {
                   inputReleased = true;
                   send({
