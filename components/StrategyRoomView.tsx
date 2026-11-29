@@ -1699,7 +1699,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           {pauseState !== "none" ? (
             <span className={`strategy-pause-chip is-${pauseState}`}>{PAUSE_STATE_LABEL[pauseState]}</span>
           ) : null}
-          <span className="strategy-exec-chip" title="依平台派送狀態統計">
+          <span
+            className={`strategy-exec-chip${dispatchedCount > 0 ? " is-running" : ""}`}
+            title="依平台派送狀態統計"
+          >
+            {dispatchedCount > 0 ? <span className="strategy-live-dot" aria-hidden /> : null}
             執行中 {dispatchedCount}
           </span>
           {dispatchedCount > 0 ? (
@@ -2197,6 +2201,18 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   查看明細
                 </button>
               </div>
+            </div>
+          ) : null}
+
+          {dispatchedCount > 0 && runnerStatus?.online && !streaming ? (
+            <div className="strategy-local-running-banner" role="status" aria-live="polite">
+              <span className="strategy-live-dot" aria-hidden />
+              <span className="strategy-local-running-text">
+                ⚡ <strong>{executorLabel}</strong>
+                {runnerModel ? `（${runnerModel}）` : ""} 正在本機
+                {runnerDir ? `「${runnerDir.split(/[\\/]/).pop()}」` : ""}
+                執行中（{dispatchedCount} 項）… 完成後將自動回報進會議室
+              </span>
             </div>
           ) : null}
 
