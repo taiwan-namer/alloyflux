@@ -100,7 +100,13 @@ export interface LocalRunnerStatus {
   hostname: string;
   rootDirs: string[];
   folders: { name: string; path: string }[];
-  executors: { id: RunnerExecutorId; label: string; mode: "cli" | "mailbox"; available: boolean }[];
+  executors: {
+    id: RunnerExecutorId;
+    label: string;
+    mode: "cli" | "mailbox";
+    available: boolean;
+    authenticated?: boolean;
+  }[];
   setupStatus?: RunnerSetupStatus | null;
 }
 

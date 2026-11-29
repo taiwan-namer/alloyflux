@@ -2845,14 +2845,20 @@ export default function ChatPage() {
   async function toggleAutoDispatch(next: boolean) {
     const sessionId = strategyDetail?.session.id;
     if (!sessionId) return;
-    const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ autoDispatch: next }),
-    });
-    if (res.ok) {
-      setStrategyDetail((d) => (d ? { ...d, session: { ...d.session, autoDispatch: next } } : d));
-      void refreshStrategySessions();
+    const prev = strategyDetail?.session.autoDispatch;
+    // 樂觀更新：點擊瞬間立刻打勾，背景存檔，失敗才回滾
+    setStrategyDetail((d) => (d ? { ...d, session: { ...d.session, autoDispatch: next } } : d));
+    try {
+      const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(sessionId)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ autoDispatch: next }),
+      });
+      if (!res.ok) {
+        setStrategyDetail((d) => (d ? { ...d, session: { ...d.session, autoDispatch: prev } } : d));
+      }
+    } catch {
+      setStrategyDetail((d) => (d ? { ...d, session: { ...d.session, autoDispatch: prev } } : d));
     }
   }
 

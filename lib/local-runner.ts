@@ -25,6 +25,7 @@ export type RunnerExecutorInfo = {
   label: string;
   mode: "cli" | "mailbox";
   available: boolean;
+  authenticated?: boolean;
 };
 
 export type RunnerSetupAction = "install" | "login";
@@ -127,13 +128,20 @@ function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
   if (Array.isArray(raw)) {
     for (const item of raw) {
       if (!item || typeof item !== "object") continue;
-      const rec = item as { id?: unknown; label?: unknown; mode?: unknown; available?: unknown };
+      const rec = item as {
+        id?: unknown;
+        label?: unknown;
+        mode?: unknown;
+        available?: unknown;
+        authenticated?: unknown;
+      };
       if (!isValidRunnerExecutor(rec.id)) continue;
       byId.set(rec.id, {
         id: rec.id,
         label: String(rec.label ?? defaults[rec.id]).trim().slice(0, 40) || defaults[rec.id],
         mode: rec.id === "alloyflux" ? "cli" : rec.mode === "cli" ? "cli" : "mailbox",
         available: rec.id === "alloyflux" ? true : Boolean(rec.available),
+        authenticated: rec.id === "alloyflux" ? true : Boolean(rec.authenticated),
       });
     }
   }
@@ -144,6 +152,7 @@ function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
         label: defaults[id],
         mode: id === "alloyflux" ? "cli" : "mailbox",
         available: id === "alloyflux",
+        authenticated: id === "alloyflux",
       },
   );
 }

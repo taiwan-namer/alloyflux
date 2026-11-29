@@ -189,7 +189,53 @@ function hasCli(cmd) {
   }
 }
 
-function detectExecutors(readRegistry = false) {
+let cursorAuthCache = { checkedAt: 0, ok: false };
+
+function checkCursorAuth(force = false) {
+  const now = Date.now();
+  if (!force && now - cursorAuthCache.checkedAt < 30_000) {
+    return cursorAuthCache.ok;
+  }
+  try {
+    const spec = resolveCliExecution("cursor-agent", ["status"]);
+    const out = execFileSync(spec.file, spec.args, {
+      encoding: "utf8",
+      env: process.env,
+      timeout: 6_000,
+    });
+    const ok = /logged\s+in/i.test(out);
+    cursorAuthCache = { checkedAt: now, ok };
+    return ok;
+  } catch {
+    cursorAuthCache = { checkedAt: now, ok: false };
+    return false;
+  }
+}
+
+function checkExecutorAuth(id, hasBinary, force = false) {
+  if (id === "alloyflux") return true;
+  if (!hasBinary) return false;
+  const home = os.homedir();
+  if (id === "cursor") return checkCursorAuth(force);
+  if (id === "antigravity") {
+    return (
+      existsSync(path.join(home, ".gemini", "antigravity-cli", "jetski_state.pbtxt")) ||
+      existsSync(path.join(home, ".gemini", "antigravity", "oauth_creds.json"))
+    );
+  }
+  if (id === "codex") {
+    return existsSync(path.join(home, ".codex", "auth.json"));
+  }
+  if (id === "claude") {
+    return (
+      existsSync(path.join(home, ".claude", ".credentials.json")) ||
+      existsSync(path.join(home, ".claude.json"))
+    );
+  }
+  return false;
+}
+
+function detectExecutors(readRegistry = false, forceAuthCheck = false) {
   ensureCommonBinPaths(readRegistry);
   const hasCursorAgent = hasCli("cursor-agent");
   const hasCursorIde = hasCli("cursor");
@@ -202,30 +248,35 @@ function detectExecutors(readRegistry = false) {
       label: "AlloyFlux 內建",
       mode: "cli",
       available: true,
+      authenticated: true,
     },
     {
       id: "cursor",
       label: "Cursor",
       mode: hasCursorAgent ? "cli" : "mailbox",
       available: hasCursorAgent || hasCursorIde,
+      authenticated: checkExecutorAuth("cursor", hasCursorAgent, forceAuthCheck),
     },
     {
       id: "antigravity",
       label: "Antigravity",
       mode: hasAgy ? "cli" : "mailbox",
       available: hasAgy,
+      authenticated: checkExecutorAuth("antigravity", hasAgy, forceAuthCheck),
     },
     {
       id: "codex",
       label: "Codex",
       mode: hasCodex ? "cli" : "mailbox",
       available: hasCodex,
+      authenticated: checkExecutorAuth("codex", hasCodex, forceAuthCheck),
     },
     {
       id: "claude",
       label: "Claude",
       mode: hasClaude ? "cli" : "mailbox",
       available: hasClaude,
+      authenticated: checkExecutorAuth("claude", hasClaude, forceAuthCheck),
     },
   ];
 }
@@ -491,6 +542,7 @@ function runCommandCapture(cmd, args, cwd) {
 
 let currentExecutors = detectExecutors(false);
 let runningSetupId = "";
+let awaitingLoginFor = null; // { id, executor, startedAt }
 
 async function runSetupJob(job) {
   if (!job || !job.id || runningSetupId === job.id) return;
@@ -518,8 +570,16 @@ async function runSetupJob(job) {
 
   try {
     if (job.action === "login") {
+      currentExecutors = detectExecutors(true, true);
+      const cur = currentExecutors.find((e) => e.id === job.executor);
+      if (cur?.authenticated) {
+        log(`[setup] ${cfg.label} already authenticated`);
+        await report("ready", `✅ ${cfg.label} 已完成登入授權！`, true);
+        return;
+      }
       log(`[setup] opening login terminal for ${cfg.label}...`);
       const opened = openLoginTerminal(job.executor, cwd);
+      awaitingLoginFor = { id: job.id, executor: job.executor, startedAt: Date.now() };
       await report(
         "installed_needs_login",
         opened
@@ -530,16 +590,22 @@ async function runSetupJob(job) {
       return;
     }
 
-    currentExecutors = detectExecutors(true);
+    currentExecutors = detectExecutors(true, true);
     const already = currentExecutors.find((e) => e.id === job.executor);
     if (already?.mode === "cli") {
-      log(`[setup] ${cfg.label} already installed (cli); skipping reinstall`);
+      if (already.authenticated) {
+        log(`[setup] ${cfg.label} already installed & authenticated`);
+        await report("ready", `✅ ${cfg.label} 已安裝並完成登入授權！`, true);
+        return;
+      }
+      log(`[setup] ${cfg.label} already installed (cli); opening login`);
       const opened = openLoginTerminal(job.executor, cwd);
+      awaitingLoginFor = { id: job.id, executor: job.executor, startedAt: Date.now() };
       await report(
         "installed_needs_login",
         opened
-          ? `✅ ${cfg.label} 已安裝並啟用全自動！已為你開啟本機登入視窗（若已登入過可直接關閉視窗）。`
-          : `✅ ${cfg.label} 已安裝並啟用全自動！`,
+          ? `✅ ${cfg.label} 已安裝！已為你開啟本機登入視窗，完成一次帳號登入即可直接派工。`
+          : `✅ ${cfg.label} 已安裝！首次使用請在本機終端機執行 \`${cfg.loginCmd}\` 登入一次。`,
         true,
       );
       return;
@@ -549,14 +615,19 @@ async function runSetupJob(job) {
     await report("installing", `正在本機背景安裝 ${cfg.label}，約需 15～60 秒…`, true);
     const spec = cfg.install();
     const res = await runCommandCapture(spec.cmd, spec.args, cwd);
-    currentExecutors = detectExecutors(true);
+    currentExecutors = detectExecutors(true, true);
     const updated = currentExecutors.find((e) => e.id === job.executor);
     log(
-      `[setup] ${cfg.label} install exit=${res.code} detected=${updated?.mode || "mailbox"}`,
+      `[setup] ${cfg.label} install exit=${res.code} detected=${updated?.mode || "mailbox"} auth=${Boolean(updated?.authenticated)}`,
     );
 
     if (updated?.mode === "cli") {
+      if (updated.authenticated) {
+        await report("ready", `✅ ${cfg.label} 安裝完成並已登入，可直接全自動派工！`);
+        return;
+      }
       const opened = openLoginTerminal(job.executor, cwd);
+      awaitingLoginFor = { id: job.id, executor: job.executor, startedAt: Date.now() };
       await report(
         "installed_needs_login",
         opened
@@ -916,7 +987,30 @@ async function main() {
   );
 
   const pulse = async (initial = false) => {
-    const { folders, pendingSetup } = await sendHeartbeat(currentExecutors);
+    let extra = {};
+    if (awaitingLoginFor) {
+      if (Date.now() - awaitingLoginFor.startedAt > 10 * 60_000) {
+        awaitingLoginFor = null;
+      } else {
+        currentExecutors = detectExecutors(false, true);
+        const target = currentExecutors.find((e) => e.id === awaitingLoginFor.executor);
+        if (target?.authenticated) {
+          const cfg = EXECUTOR_SETUP[awaitingLoginFor.executor];
+          log(`[setup] ${cfg?.label || awaitingLoginFor.executor} login confirmed!`);
+          extra = {
+            setupStatus: {
+              id: awaitingLoginFor.id,
+              executor: awaitingLoginFor.executor,
+              action: "login",
+              state: "ready",
+              message: `✅ ${cfg?.label || target.label} 已完成登入授權！`,
+            },
+          };
+          awaitingLoginFor = null;
+        }
+      }
+    }
+    const { folders, pendingSetup } = await sendHeartbeat(currentExecutors, extra);
     if (initial) log(`connected to ${BASE} (${folders.length} folders reported)`);
     if (pendingSetup && !runningSetupId) {
       void runSetupJob(pendingSetup);

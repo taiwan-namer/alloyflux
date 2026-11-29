@@ -2203,7 +2203,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           {applyingTail ? (
             <div className="strategy-runner-setup-banner" role="status" aria-live="polite">
               <span className="strategy-runner-setup-msg">
-                ⏳ 正在套用路線圖與派工變更…（完成後自動更新右側面板）
+                ⏳ 正在保存本回合狀態…
               </span>
             </div>
           ) : null}
@@ -2544,8 +2544,26 @@ function LocalRunnerBar(props: {
   const [localSetupError, setLocalSetupError] = useState("");
 
   const setupStatus = runnerStatus?.setupStatus ?? null;
+  const setupExecInfo = setupStatus
+    ? (runnerStatus?.executors ?? []).find((e) => e.id === setupStatus.executor)
+    : undefined;
+  const setupLoginConfirmed =
+    Boolean(setupStatus) &&
+    (setupStatus?.state === "ready" ||
+      (setupStatus?.state === "installed_needs_login" && Boolean(setupExecInfo?.authenticated)));
   const setupInProgress =
-    requestingSetup || setupStatus?.state === "queued" || setupStatus?.state === "installing";
+    requestingSetup ||
+    setupStatus?.state === "queued" ||
+    setupStatus?.state === "installing" ||
+    (setupStatus?.state === "installed_needs_login" && !setupExecInfo?.authenticated);
+
+  useEffect(() => {
+    if (!setupStatus?.id || !setupLoginConfirmed || setupStatus.id === dismissedSetupId) return;
+    const t = window.setTimeout(() => {
+      setDismissedSetupId(setupStatus.id);
+    }, 5_000);
+    return () => window.clearTimeout(t);
+  }, [setupStatus?.id, setupLoginConfirmed, dismissedSetupId]);
 
   useEffect(() => {
     let alive = true;
@@ -2630,128 +2648,147 @@ function LocalRunnerBar(props: {
   return (
     <div className="strategy-runner-wrap" role="region" aria-label="本機代理與目標資料夾">
       <div className="strategy-runner-bar">
-        <span className={`strategy-runner-dot${runnerStatus?.online ? " is-online" : ""}`}>
-          {runnerStatus?.online
-            ? `🟢 本機已連線${runnerStatus.hostname ? `（${runnerStatus.hostname}）` : ""}`
-            : "⚪ 本機未連線"}
-        </span>
-        <label className="strategy-runner-field">
-          <span>📁</span>
-          <select
-            value={selectedDir}
-            title={selectedDir || "選擇本機專案資料夾"}
-            onChange={(e) => onChangeDir(e.target.value)}
-          >
-            <option value="">{folders.length ? "自動（代理根目錄）" : "尚未偵測到資料夾"}</option>
-            {!hasSelectedInList && selectedDir ? (
-              <option value={selectedDir}>{selectedDir.split(/[\\/]/).pop() || selectedDir}（已儲存）</option>
+        {!runnerStatus?.online ? (
+          <>
+            <span className="strategy-runner-dot">⚪ 本機尚未連線</span>
+            {onOpenApiConnect ? (
+              <button
+                type="button"
+                className="strategy-runner-install-btn"
+                title="開啟 API 金鑰與本機代理連線設定"
+                onClick={onOpenApiConnect}
+              >
+                🔌 立即設定 API 連線
+              </button>
+            ) : (
+              <button type="button" className="strategy-runner-install-btn" onClick={() => void copyStartCommand()}>
+                📋 複製本機啟動指令
+              </button>
+            )}
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              連線本機代理後，將自動顯示專案資料夾、執行引擎與模型選項
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="strategy-runner-dot is-online">
+              {`🟢 本機已連線${runnerStatus.hostname ? `（${runnerStatus.hostname}）` : ""}`}
+            </span>
+            <label className="strategy-runner-field">
+              <span>📁</span>
+              <select
+                value={selectedDir}
+                title={selectedDir || "選擇本機專案資料夾"}
+                onChange={(e) => onChangeDir(e.target.value)}
+              >
+                <option value="">{folders.length ? "自動（代理根目錄）" : "尚未偵測到資料夾"}</option>
+                {!hasSelectedInList && selectedDir ? (
+                  <option value={selectedDir}>{selectedDir.split(/[\\/]/).pop() || selectedDir}（已儲存）</option>
+                ) : null}
+                {folders.map((f) => (
+                  <option key={f.path} value={f.path} title={f.path}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="strategy-runner-field">
+              <span>⚙️</span>
+              <select
+                value={selectedExecutor}
+                aria-label="執行引擎"
+                title="選擇收到派工指令的本機執行工具"
+                onChange={(e) => onChangeExecutor(e.target.value as RunnerExecutorId)}
+              >
+                {executors.map((ex) => (
+                  <option key={ex.id} value={ex.id}>
+                    {ex.id === "alloyflux"
+                      ? `${ex.label}（⚡ 免登入全自動）`
+                      : `${ex.label}（${ex.mode === "cli" ? "⚡ 全自動" : "📥 信箱"}）`}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="strategy-runner-field">
+              <span>🧠</span>
+              <select
+                value={selectedModel}
+                aria-label="本機執行模型"
+                title="指定本機執行引擎使用的模型（派工時自動帶入 --model，可選低階省點模型）"
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "__custom__") {
+                    const entered = window.prompt(
+                      `請輸入 ${executorDisplayName(selectedExecutor)} 要使用的模型代號（留空恢復預設）：`,
+                      selectedModel,
+                    );
+                    if (entered !== null) onChangeModel(entered.trim());
+                    return;
+                  }
+                  onChangeModel(v);
+                }}
+              >
+                {(EXECUTOR_MODEL_PRESETS[selectedExecutor] ?? []).map((opt) => (
+                  <option key={opt.value || "__default__"} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+                {selectedModel &&
+                !(EXECUTOR_MODEL_PRESETS[selectedExecutor] ?? []).some((o) => o.value === selectedModel) ? (
+                  <option value={selectedModel}>{selectedModel}（自訂）</option>
+                ) : null}
+                <option value="__custom__">✏️ 自訂模型代號…</option>
+              </select>
+            </label>
+            {selectedExecInfo?.id === "alloyflux" ? (
+              <span
+                className="strategy-runner-builtin-pill"
+                title="直接使用你連線的 AlloyFlux 金鑰與平台點數，在本機自動讀寫檔案與執行指令，免安裝、免登入任何外部工具"
+              >
+                ✨ 免登入・扣平台點數
+              </span>
+            ) : selectedExecInfo && selectedExecInfo.mode !== "cli" ? (
+              <button
+                type="button"
+                className="strategy-runner-install-btn"
+                disabled={setupInProgress}
+                title={`透過已連線的本機代理一鍵安裝 ${selectedExecInfo.label} CLI，升級為全自動執行`}
+                onClick={() => void triggerRunnerSetup(selectedExecInfo.id, "install")}
+              >
+                {setupInProgress && setupStatus?.executor === selectedExecInfo.id
+                  ? `⏳ 安裝 ${selectedExecInfo.label} 中…`
+                  : `⚡ 一鍵安裝並登入 ${selectedExecInfo.label}`}
+              </button>
+            ) : selectedExecInfo?.mode === "cli" && !selectedExecInfo.authenticated ? (
+              <button
+                type="button"
+                className="ghost strategy-runner-login-btn"
+                disabled={requestingSetup}
+                title={`在本機開啟 ${selectedExecInfo.label} 登入視窗（首次使用或授權過期時點擊）`}
+                onClick={() => void triggerRunnerSetup(selectedExecInfo.id, "login")}
+              >
+                🔑 登入
+              </button>
             ) : null}
-            {folders.map((f) => (
-              <option key={f.path} value={f.path} title={f.path}>
-                {f.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="strategy-runner-field">
-          <span>⚙️</span>
-          <select
-            value={selectedExecutor}
-            aria-label="執行引擎"
-            title="選擇收到派工指令的本機執行工具"
-            onChange={(e) => onChangeExecutor(e.target.value as RunnerExecutorId)}
-          >
-            {executors.map((ex) => (
-              <option key={ex.id} value={ex.id}>
-                {ex.id === "alloyflux"
-                  ? `${ex.label}（⚡ 免登入全自動）`
-                  : `${ex.label}（${ex.mode === "cli" ? "⚡ 全自動" : "📥 信箱"}）`}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="strategy-runner-field">
-          <span>🧠</span>
-          <select
-            value={selectedModel}
-            aria-label="本機執行模型"
-            title="指定本機執行引擎使用的模型（派工時自動帶入 --model，可選低階省點模型）"
-            onChange={(e) => {
-              const v = e.target.value;
-              if (v === "__custom__") {
-                const entered = window.prompt(
-                  `請輸入 ${executorDisplayName(selectedExecutor)} 要使用的模型代號（留空恢復預設）：`,
-                  selectedModel,
-                );
-                if (entered !== null) onChangeModel(entered.trim());
-                return;
-              }
-              onChangeModel(v);
-            }}
-          >
-            {(EXECUTOR_MODEL_PRESETS[selectedExecutor] ?? []).map((opt) => (
-              <option key={opt.value || "__default__"} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-            {selectedModel &&
-            !(EXECUTOR_MODEL_PRESETS[selectedExecutor] ?? []).some((o) => o.value === selectedModel) ? (
-              <option value={selectedModel}>{selectedModel}（自訂）</option>
+            {onOpenApiConnect ? (
+              <button
+                type="button"
+                className="ghost strategy-runner-cmd-btn"
+                title="開啟 API 金鑰與本機代理連線設定"
+                onClick={onOpenApiConnect}
+              >
+                🔌 API 連線設定
+              </button>
             ) : null}
-            <option value="__custom__">✏️ 自訂模型代號…</option>
-          </select>
-        </label>
-        {runnerStatus?.online && selectedExecInfo?.id === "alloyflux" ? (
-          <span
-            className="strategy-runner-builtin-pill"
-            title="直接使用你連線的 AlloyFlux 金鑰與平台點數，在本機自動讀寫檔案與執行指令，免安裝、免登入任何外部工具"
-          >
-            ✨ 免登入・扣平台點數
-          </span>
-        ) : runnerStatus?.online && selectedExecInfo && selectedExecInfo.mode !== "cli" ? (
-          <button
-            type="button"
-            className="strategy-runner-install-btn"
-            disabled={setupInProgress}
-            title={`透過已連線的本機代理一鍵安裝 ${selectedExecInfo.label} CLI，升級為全自動執行`}
-            onClick={() => void triggerRunnerSetup(selectedExecInfo.id, "install")}
-          >
-            {setupInProgress && setupStatus?.executor === selectedExecInfo.id
-              ? `⏳ 安裝 ${selectedExecInfo.label} 中…`
-              : `⚡ 一鍵安裝並登入 ${selectedExecInfo.label}`}
-          </button>
-        ) : runnerStatus?.online && selectedExecInfo?.mode === "cli" ? (
-          <button
-            type="button"
-            className="ghost strategy-runner-login-btn"
-            disabled={setupInProgress}
-            title={`在本機開啟 ${selectedExecInfo.label} 登入視窗（首次使用或授權過期時點擊）`}
-            onClick={() => void triggerRunnerSetup(selectedExecInfo.id, "login")}
-          >
-            🔑 登入
-          </button>
-        ) : null}
-        {onOpenApiConnect ? (
-          <button
-            type="button"
-            className="ghost strategy-runner-cmd-btn"
-            title="開啟 API 金鑰與本機代理連線設定"
-            onClick={onOpenApiConnect}
-          >
-            {runnerStatus?.online ? "🔌 API 連線設定" : "🔌 API 連線"}
-          </button>
-        ) : !runnerStatus?.online ? (
-          <button type="button" className="ghost strategy-runner-cmd-btn" onClick={() => void copyStartCommand()}>
-            複製本機啟動指令
-          </button>
-        ) : null}
+          </>
+        )}
       </div>
       {showSetupBanner ? (
         <div
           className={`strategy-runner-setup-banner${
             localSetupError || setupStatus?.state === "error"
               ? " is-error"
-              : setupStatus?.state === "installed_needs_login" || setupStatus?.state === "ready"
+              : setupLoginConfirmed || setupStatus?.state === "installed_needs_login"
                 ? " is-success"
                 : ""
           }`}
@@ -2759,19 +2796,21 @@ function LocalRunnerBar(props: {
           <span className="strategy-runner-setup-msg">
             {localSetupError
               ? `⚠️ ${localSetupError}`
-              : setupStatus?.state === "queued" || setupStatus?.state === "installing"
-                ? `⏳ ${setupStatus.message}`
-                : setupStatus?.state === "error"
-                  ? `⚠️ ${setupStatus.message}`
-                  : setupStatus?.message}
+              : setupLoginConfirmed
+                ? `✅ ${executorDisplayName(setupStatus?.executor)} 已登入！（5 秒後自動關閉）`
+                : setupStatus?.state === "queued" || setupStatus?.state === "installing"
+                  ? `⏳ ${setupStatus.message}`
+                  : setupStatus?.state === "error"
+                    ? `⚠️ ${setupStatus.message}`
+                    : setupStatus?.message}
           </span>
-          {!localSetupError && setupStatus?.state === "installed_needs_login" ? (
+          {!localSetupError && !setupLoginConfirmed && setupStatus?.state === "installed_needs_login" ? (
             <button
               type="button"
               className="ghost strategy-runner-setup-action"
               onClick={() => void triggerRunnerSetup(setupStatus.executor, "login")}
             >
-              🔑 開啟登入視窗
+              🔑 再開登入視窗
             </button>
           ) : null}
           {!localSetupError && setupStatus?.state === "error" ? (
