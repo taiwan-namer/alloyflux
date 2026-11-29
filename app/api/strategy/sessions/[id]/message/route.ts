@@ -223,7 +223,27 @@ async function buildContextBlock(
     .map((q) => `\n### 查詢 ${q.roomName}（${q.roomId}）：${q.question}\n${q.snippet}\n`)
     .join("");
 
+  const runnerExecRaw = typeof session.meta?.runnerExecutor === "string" ? session.meta.runnerExecutor : "cursor";
+  const runnerExecMap: Record<string, string> = {
+    cursor: "Cursor",
+    antigravity: "Antigravity",
+    codex: "Codex",
+    claude: "Claude",
+  };
+  const runnerExecLabel = runnerExecMap[runnerExecRaw] ?? "Cursor";
+  const runnerTargetDir = typeof session.meta?.runnerTargetDir === "string" ? session.meta.runnerTargetDir.trim() : "";
+  const runnerEnvBlock = [
+    `## 本機執行環境（使用者在會議室上方指定，務必遵守）`,
+    `- 目前執行引擎：${runnerExecLabel}（在「交付命令」中請稱呼「${runnerExecLabel}：…」，不要誤寫成其他工具）`,
+    runnerTargetDir
+      ? `- 目前本機目標資料夾：${runnerTargetDir}（本機代理會自動在此目錄執行，若使用者說「目前資料夾」即指此路徑）`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   const contextBlock = [
+    runnerEnvBlock,
     renderLedgerForHost(ledger),
     workspaceBrief,
     `# 會議室 ${session.name}（${session.id}）｜phase=${session.status}${session.topic ? `｜主題：${session.topic}` : ""}`,

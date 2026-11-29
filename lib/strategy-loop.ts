@@ -1703,7 +1703,7 @@ export async function listSessionDispatch(userId: string, sessionId: string, lim
 export async function listDispatchByStatus(
   userId: string,
   status: DispatchStatus,
-  opts: { sessionId?: string; workspaceId?: string; limit?: number } = {},
+  opts: { sessionId?: string; workspaceId?: string; limit?: number; since?: number; latest?: boolean } = {},
 ) {
   await ensureTables();
   const where = ["d.user_id = ?", "d.status = ?"];
@@ -1716,16 +1716,22 @@ export async function listDispatchByStatus(
     where.push("s.workspace_id = ?");
     params.push(opts.workspaceId);
   }
+  if (typeof opts.since === "number" && Number.isFinite(opts.since) && opts.since > 0) {
+    where.push("COALESCE(d.dispatched_at, d.created_at) >= ?");
+    params.push(Math.floor(opts.since));
+  }
+  const orderDir = opts.latest ? "DESC" : "ASC";
   params.push(Math.min(Math.max(opts.limit ?? 50, 1), 200));
   const rows = (await db()
     .prepare(
       `SELECT d.*, s.name AS session_name, s.workspace_id AS session_workspace_id, s.meta_json AS session_meta_json
        FROM strategy_dispatch_items d JOIN strategy_sessions s ON s.id = d.session_id
        WHERE ${where.join(" AND ")}
-       ORDER BY d.created_at ASC LIMIT ?`,
+       ORDER BY COALESCE(d.dispatched_at, d.created_at) ${orderDir} LIMIT ?`,
     )
     .all(...params)) as Record<string, unknown>[];
-  return rows.map((row) => {
+  const ordered = opts.latest ? [...rows].reverse() : rows;
+  return ordered.map((row) => {
     let targetDir = "";
     let executor = "cursor";
     try {

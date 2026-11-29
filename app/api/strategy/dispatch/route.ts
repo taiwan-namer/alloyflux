@@ -34,6 +34,9 @@ export async function GET(req: Request) {
   const sessionId = url.searchParams.get("sessionId") || undefined;
   const workspaceId = url.searchParams.get("workspaceId") || undefined;
   const limit = Number(url.searchParams.get("limit") || "50");
+  const sinceRaw = Number(url.searchParams.get("since") || "0");
+  const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : undefined;
+  const latest = url.searchParams.get("latest") === "1";
   const waitMs = clampDispatchWaitMs(url.searchParams.get("waitMs"));
 
   const items =
@@ -42,10 +45,18 @@ export async function GET(req: Request) {
           sessionId,
           workspaceId,
           limit,
+          since,
+          latest,
           waitMs,
           signal: req.signal,
         })
-      : await listDispatchByStatus(auth.user.id, status, { sessionId, workspaceId, limit });
+      : await listDispatchByStatus(auth.user.id, status, {
+          sessionId,
+          workspaceId,
+          limit,
+          since,
+          latest,
+        });
 
   return Response.json({
     items,

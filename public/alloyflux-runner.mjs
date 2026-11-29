@@ -288,8 +288,10 @@ async function sendHeartbeat(executors, extra = {}) {
   return { folders, pendingSetup: data.pendingSetup || null };
 }
 
+const RUNNER_SINCE = Date.now() - 120_000;
+
 async function waitOnce() {
-  const url = `${BASE}/api/strategy/dispatch?status=dispatched&waitMs=${WAIT_MS}&limit=50`;
+  const url = `${BASE}/api/strategy/dispatch?status=dispatched&waitMs=${WAIT_MS}&limit=50&latest=1&since=${RUNNER_SINCE}`;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), WAIT_MS + 15_000);
   try {

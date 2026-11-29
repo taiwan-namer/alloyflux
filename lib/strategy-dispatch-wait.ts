@@ -47,6 +47,8 @@ export type DispatchWaitOpts = {
   sessionId?: string;
   workspaceId?: string;
   limit?: number;
+  since?: number;
+  latest?: boolean;
   /** 0＝立即查一次；>0 則等到有指令或逾時 */
   waitMs?: number;
   signal?: AbortSignal;
@@ -62,6 +64,8 @@ export async function waitForDispatchedItems(
     sessionId: opts.sessionId,
     workspaceId: opts.workspaceId,
     limit: opts.limit,
+    since: opts.since,
+    latest: opts.latest,
   };
 
   let items = await listDispatchByStatus(userId, status, listOpts);
