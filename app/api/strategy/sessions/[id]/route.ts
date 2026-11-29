@@ -127,7 +127,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     ...(threadOnly
       ? {}
       : { ledger, ledgerText: ledger ? renderLedgerForHuman(ledger) : "" }),
-    mode: readRoomMode(session.meta),
+    mode: "classic",
     messages,
     hasMore: page.hasMore,
     nextCursor: page.nextCursor,
@@ -216,14 +216,11 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
   }
 
   if (body.mode !== undefined) {
-    if (body.mode !== "lean" && body.mode !== "classic") {
-      return Response.json({ error: "mode 只能是 lean 或 classic" }, { status: 400 });
-    }
     const cur = await getStrategySession(auth.user.id, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
-    const ok = await updateStrategySession(auth.user.id, id, { meta: { ...cur.meta, mode: body.mode } });
+    const ok = await updateStrategySession(auth.user.id, id, { meta: { ...cur.meta, mode: "classic" } });
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
-    return Response.json({ session: await getStrategySession(auth.user.id, id), mode: body.mode });
+    return Response.json({ session: await getStrategySession(auth.user.id, id), mode: "classic" });
   }
 
   if (body.ledger !== undefined) {

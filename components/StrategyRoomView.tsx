@@ -500,7 +500,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
         setToast({
           key: Date.now(),
           text: next
-            ? "🚀 已開啟 Autopilot：本機回報後主導將自動驗收並推進下一項（上限 8 輪）"
+            ? "🚀 已開啟 Autopilot：本機回報後主導將自動驗收並推進下一項（上限 20 輪）"
             : "已關閉 Autopilot 自動連續推進",
         });
       }
@@ -2234,7 +2234,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   disabled={runnerSaving}
                   onChange={(e) => void toggleAutopilot(e.target.checked)}
                 />
-                <span>🚀 Autopilot 自動連續推進（驗收後自動接下一項，上限 8 輪）</span>
+                <span>🚀 Autopilot 自動連續推進（驗收後自動接下一項，上限 20 輪）</span>
               </label>
             </div>
 

@@ -106,7 +106,7 @@ function readRoomQueryResults(meta: Record<string, unknown>): RoomQueryResult[] 
   );
 }
 
-const AUTOPILOT_MAX_STREAK = 8;
+const AUTOPILOT_MAX_STREAK = 20;
 
 function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
   const raw = typeof meta?.runnerExecutor === "string" ? meta.runnerExecutor : "cursor";
@@ -183,22 +183,46 @@ async function buildContextBlock(
   // 工作包驗收前，期間上傳的交付一直注入；否則中間多一回合（重送、網頁發言）報告就只剩索引
   const pkg = ledger.currentPackage;
   const packageSince = pkg && pkg.status !== "accepted" ? pkg.createdAt : 0;
+  const runnerExecLabel = getExecutorLabel(session.meta);
+  const runnerTargetDir = typeof session.meta?.runnerTargetDir === "string" ? session.meta.runnerTargetDir.trim() : "";
+  const autopilotOn = Boolean(session.meta?.autopilot);
+  const autopilotStreak = Number(session.meta?.autopilotStreak || 0);
+  const autopilotNote = autopilotOn
+    ? autopilotStreak >= AUTOPILOT_MAX_STREAK
+      ? `- ⚡ Autopilot 連續推進已達單次安全上限（${AUTOPILOT_MAX_STREAK} 輪）：本回合請先總結目前成果與待確認事項給發起人，不要再自動派工。`
+      : `- ⚡ Autopilot 連續推進已開啟（目前第 ${autopilotStreak + 1}/${AUTOPILOT_MAX_STREAK} 輪）：收到本機回報驗收通過後，若路線圖還有未完成項目，請直接結案並在同一回合切到下一項＋派發下一包指令，持續推進直到全路線圖完成或遇紅線。`
+    : "";
+  const runnerEnvBlock = [
+    `## 本機執行環境（使用者在會議室上方指定，務必遵守）`,
+    `- 目前執行引擎：${runnerExecLabel}（在「交付命令」中請稱呼「${runnerExecLabel}：…」，不要誤寫成其他工具）`,
+    runnerTargetDir
+      ? `- 目前本機目標資料夾：${runnerTargetDir}（本機代理會自動在此目錄執行，若使用者說「目前資料夾」即指此路徑）`
+      : "",
+    autopilotNote,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   const sourceBlock = fromWeb
-    ? "## 發言來源\n本回合訊息來自：使用者（網頁）。請直接回答使用者問題（結論、取捨、風險或選項，排版清楚）；只有確實需要 Cursor 動手時才附交付命令與 instructions，單純討論或問答時 instructions 可留空。"
-    : "## 發言來源\n本回合訊息來自：Cursor。可見回覆只能是短「判定」（最多 5 行）加「交付命令」。交付命令必須完整（路徑／要跑的指令或「僅用訊息回覆」／不做的事／驗收），並全文寫進 instructions。若 instructions 留空或過短，平台會用交付命令補派。禁止只給結語、方向，或「請依下列／接續／先補證據」。通過且有下一項就接 workPackage 與完整命令；結案且無下一項則判定段寫結論即可，不要派 hold／停止派工。還差就寫「還差」加一條修正命令，phase 填 reviewing；禁止寫「不通過」或 phase=await_code。訊息交付≠停會；禁止停止派工／中斷會議／等使用者恢復。";
+    ? `## 發言來源\n本回合訊息來自：使用者（網頁）。請直接回答使用者問題（結論、取捨、風險或選項，排版清楚）；若使用者已明確給定專案目標／需求且尚未排路線圖，請在同一回合透過 ledgerOps 產出 setBrief ＋ 完整路線圖（多個 add）＋ setCurrent 第一項，並視需要附交付命令與 instructions 給 ${runnerExecLabel} 開始施工；若資訊不足就先問清楚，不要急著派工。`
+    : `## 發言來源\n本回合訊息來自：${runnerExecLabel}。可見回覆只能是短「判定」（最多 5 行）加「交付命令」。交付命令必須完整（路徑／要跑的指令或「僅用訊息回覆」／不做的事／驗收），並全文寫進 instructions。若 instructions 留空或過短，平台會用交付命令補派。禁止只給結語、方向，或「請依下列／接續／先補證據」。通過且有下一項就接 workPackage 與完整命令；結案且無下一項則判定段寫結論即可，不要派 hold／停止派工。還差就寫「還差」加一條修正命令，phase 填 reviewing；禁止寫「不通過」或 phase=await_code。訊息交付≠停會；禁止停止派工／中斷會議／等使用者恢復。`;
 
   if (lean) {
-    // 像一般聊天：只有專案錨點＋上一回合之後／本工作包期間上傳的報告，其餘全靠對話紀錄
+    // 精簡會議室：注入本機執行環境＋路線圖進度（無路線圖時提示產出路線圖）＋本工作包報告
     const fresh = await listSessionReports(authUserId, session.id, 10);
     const { bodies } = buildReportInjection(fresh, {
       lastHostTurnAt: ledger.lastHostTurn?.at ?? 0,
       focusIds: [],
       packageSince,
     });
+    const anchorOrEmpty =
+      renderLedgerAnchor(ledger) ||
+      "## 尚未排路線圖\n當使用者與你討論定案、或已明確交代任務目標時，請在同一回合用 ledgerOps 輸出 setBrief ＋ 路線圖（多個 add，依執行順序）＋ setCurrent 第一項＋ workPackage ＋ instructions，讓右側路線圖與本機執行同步啟動。";
     const contextBlock = [
-      renderLedgerAnchor(ledger),
+      runnerEnvBlock,
+      anchorOrEmpty,
       memoryBlock,
-      bodies ? `## 上一回合之後／本工作包期間 Cursor 上傳的報告${bodies}` : "",
+      bodies ? `## 上一回合之後／本工作包期間 ${runnerExecLabel} 上傳的報告${bodies}` : "",
       sourceBlock,
     ]
       .filter(Boolean)
@@ -235,26 +259,6 @@ async function buildContextBlock(
   const queryBodies = queryResults
     .map((q) => `\n### 查詢 ${q.roomName}（${q.roomId}）：${q.question}\n${q.snippet}\n`)
     .join("");
-
-  const runnerExecLabel = getExecutorLabel(session.meta);
-  const runnerTargetDir = typeof session.meta?.runnerTargetDir === "string" ? session.meta.runnerTargetDir.trim() : "";
-  const autopilotOn = Boolean(session.meta?.autopilot);
-  const autopilotStreak = Number(session.meta?.autopilotStreak || 0);
-  const autopilotNote = autopilotOn
-    ? autopilotStreak >= AUTOPILOT_MAX_STREAK
-      ? `- ⚡ Autopilot 連續推進已達單次安全上限（${AUTOPILOT_MAX_STREAK} 輪）：本回合請先總結目前成果與待確認事項給發起人，不要再自動派工。`
-      : `- ⚡ Autopilot 連續推進已開啟（目前第 ${autopilotStreak + 1}/${AUTOPILOT_MAX_STREAK} 輪）：收到本機回報驗收通過後，若路線圖還有未完成項目，請直接結案並在同一回合切到下一項＋派發下一包指令，持續推進直到全路線圖完成或遇紅線。`
-    : "";
-  const runnerEnvBlock = [
-    `## 本機執行環境（使用者在會議室上方指定，務必遵守）`,
-    `- 目前執行引擎：${runnerExecLabel}（在「交付命令」中請稱呼「${runnerExecLabel}：…」，不要誤寫成其他工具）`,
-    runnerTargetDir
-      ? `- 目前本機目標資料夾：${runnerTargetDir}（本機代理會自動在此目錄執行，若使用者說「目前資料夾」即指此路徑）`
-      : "",
-    autopilotNote,
-  ]
-    .filter(Boolean)
-    .join("\n");
 
   const contextBlock = [
     runnerEnvBlock,
@@ -491,7 +495,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   };
   const content = (body.content || "").trim();
   if (!content) return Response.json({ error: "content required" }, { status: 400 });
-  const lean = readRoomMode(session.meta) === "lean";
+  // 已停用精簡模式：所有會議室統一走完整高品質模式（完整帳本、專案脈絡、顧問討論與系統協定）
+  const lean = false;
   const maxChars = lean ? L.leanMessageMaxChars : L.messageMaxChars;
   if (content.length > maxChars) {
     return Response.json(
@@ -1122,7 +1127,7 @@ async function finalizeTurn(input: {
     // 記憶吸收移到背景執行（重讀最新 meta 再寫入），不阻塞本回合 done 與鎖釋放
     const absorbUserId = input.authUserId;
     const absorbSessionId = input.sessionId;
-    const absorbLean = readRoomMode(baseMeta) === "lean";
+    const absorbLean = false;
     after(async () => {
       try {
         const latest = await getStrategySession(absorbUserId, absorbSessionId);
