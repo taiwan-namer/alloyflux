@@ -1493,6 +1493,7 @@ export default function ChatPage() {
   const [apiKeys, setApiKeys] = useState<ApiKeyRow[]>([]);
   const [apiKeyLabel, setApiKeyLabel] = useState("");
   const [freshApiKey, setFreshApiKey] = useState<string | null>(null);
+  const [runnerShell, setRunnerShell] = useState<"cmd" | "ps" | "sh">("cmd");
   const [apiKeysBusy, setApiKeysBusy] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -5151,46 +5152,92 @@ export default function ChatPage() {
                 </ul>
               )}
 
-              <div
-                style={{
-                  marginTop: 12,
-                  padding: 10,
-                  borderRadius: 8,
-                  border: "1px solid var(--border)",
-                  background: "var(--panel-2)",
-                }}
-              >
-                <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>會議室 → Cursor 連線器</div>
-                <p className="muted" style={{ fontSize: 12, lineHeight: 1.55, margin: "0 0 8px" }}>
-                  不必下載 AlloyFlux 原始碼。在任意資料夾開終端機，下載連線器後用你的金鑰啟動；
-                  真正改檔請另外用 Cursor 開啟「你的專案」（例如 automax）。
-                </p>
-                <pre
-                  style={{
-                    margin: 0,
-                    padding: 10,
-                    borderRadius: 6,
-                    fontSize: 11,
-                    lineHeight: 1.45,
-                    overflow: "auto",
-                    background: "var(--bg)",
-                    border: "1px solid var(--border)",
-                  }}
-                >{`curl -fsSL ${apiBase}/cursor-connector.mjs -o alloyflux-connect.mjs
-ALLOYFLUX_API_KEY='sk_live_你的金鑰' node alloyflux-connect.mjs`}</pre>
-                <button
-                  type="button"
-                  className="ghost"
-                  style={{ marginTop: 8 }}
-                  onClick={() =>
-                    void copyText(
-                      `curl -fsSL ${apiBase}/cursor-connector.mjs -o alloyflux-connect.mjs\nALLOYFLUX_API_KEY='sk_live_你的金鑰' node alloyflux-connect.mjs`,
-                    )
-                  }
-                >
-                  複製連線指令
-                </button>
-              </div>
+              {(() => {
+                const runnerOrigin = apiBase.replace(/\/api\/v1\/?$/, "");
+                const keyVal = freshApiKey || "sk_live_你的金鑰";
+                const cmdText =
+                  runnerShell === "cmd"
+                    ? `curl.exe -fsSL ${runnerOrigin}/alloyflux-runner.mjs -o alloyflux-runner.mjs\nset ALLOYFLUX_API_KEY=${keyVal}\nset ALLOYFLUX_ROOTS=C:\\Users\\Admin\\MyProjects\nnode alloyflux-runner.mjs`
+                    : runnerShell === "ps"
+                      ? `curl.exe -fsSL ${runnerOrigin}/alloyflux-runner.mjs -o alloyflux-runner.mjs\n$env:ALLOYFLUX_API_KEY="${keyVal}"\n$env:ALLOYFLUX_ROOTS="C:\\Users\\Admin\\MyProjects"\nnode alloyflux-runner.mjs`
+                      : `curl -fsSL ${runnerOrigin}/alloyflux-runner.mjs -o alloyflux-runner.mjs\nALLOYFLUX_API_KEY='${keyVal}' ALLOYFLUX_ROOTS="$HOME/MyProjects" node alloyflux-runner.mjs`;
+                return (
+                  <div
+                    style={{
+                      marginTop: 12,
+                      padding: 10,
+                      borderRadius: 8,
+                      border: "1px solid var(--border)",
+                      background: "var(--panel-2)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        marginBottom: 6,
+                      }}
+                    >
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>
+                        會議室 → 本機統一代理（Cursor / Antigravity / Codex / Claude）
+                      </div>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        {(
+                          [
+                            ["cmd", "Windows CMD"],
+                            ["ps", "PowerShell"],
+                            ["sh", "macOS / Linux"],
+                          ] as const
+                        ).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            className={`ghost${runnerShell === id ? " is-active" : ""}`}
+                            style={{ padding: "2px 8px", fontSize: 11 }}
+                            onClick={() => setRunnerShell(id)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <p className="muted" style={{ fontSize: 12, lineHeight: 1.55, margin: "0 0 8px" }}>
+                      {freshApiKey ? (
+                        <span style={{ color: "#86efac", fontWeight: 600 }}>
+                          ✅ 已自動填入剛新增的金鑰，直接點下方「複製連線指令」貼到終端機即可！
+                        </span>
+                      ) : (
+                        "點上方「新增金鑰」後會自動填入完整密鑰，直接複製貼上即可一次常駐並在網頁選資料夾。"
+                      )}
+                    </p>
+                    <pre
+                      style={{
+                        margin: 0,
+                        padding: 10,
+                        borderRadius: 6,
+                        fontSize: 11,
+                        lineHeight: 1.45,
+                        overflow: "auto",
+                        background: "var(--bg)",
+                        border: "1px solid var(--border)",
+                      }}
+                    >
+                      {cmdText}
+                    </pre>
+                    <button
+                      type="button"
+                      className="ghost"
+                      style={{ marginTop: 8 }}
+                      onClick={() => void copyText(cmdText)}
+                    >
+                      📋 複製連線指令
+                    </button>
+                  </div>
+                );
+              })()}
 
               <p className="muted" style={{ fontSize: 12, marginTop: 10, lineHeight: 1.55 }}>
                 💡 同一把金鑰也可給支援 OpenAI 相容接口的工具。外部寫程式工具若夾帶大量專案上下文，額度消耗會高於網頁聊天。
