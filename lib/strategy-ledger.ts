@@ -87,8 +87,9 @@ const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.\-/]{0,47}$/;
 const IRREVERSIBLE_RE =
   /git\s+push|vercel\s+(--prod|deploy\s+--prod)|部署到正式|上線正式|正式環境\s*(部署|上線)|DROP\s+TABLE|TRUNCATE|DELETE\s+FROM|正式(資料庫|DB)\s*(寫入|刪除|修改|migrat)/i;
 
-/** 禁令子句（「不包含部署」「禁止 push」）不是要執行的動作 */
-const PROHIBITION_RE = /不包含|不包括|不含|不得|禁止|嚴禁|不要|不可|不准|不能|勿|未經.{0,12}(批准|驗收|同意)/;
+/** 禁令子句（「不包含部署」「禁止 push」「不 git push、不部署」）不是要執行的動作 */
+const PROHIBITION_RE =
+  /不包含|不包括|不含|不得|禁止|嚴禁|不要|不可|不准|不能|勿|免|無須|無需|未經.{0,12}(批准|驗收|同意)|不\s*(?=git\s+push|vercel|部署|上線|發布|發佈|執行|進行|推送|操作|寫入|刪除|修改)/i;
 
 /** 以逗號／句號／分號切子句，去掉禁令子句後仍提到不可逆動作才算 */
 export function isIrreversibleInstruction(text: string): boolean {
