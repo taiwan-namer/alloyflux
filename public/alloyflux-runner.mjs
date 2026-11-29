@@ -20,11 +20,21 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 
-const BASE = (process.env.ALLOYFLUX_URL || "https://www.alloyflux.com").replace(/\/$/, "");
-const KEY = process.env.ALLOYFLUX_API_KEY?.trim() || "";
+function readArg(name) {
+  const prefix = `--${name}=`;
+  for (let i = 2; i < process.argv.length; i++) {
+    const a = process.argv[i];
+    if (a.startsWith(prefix)) return a.slice(prefix.length).trim();
+    if (a === `--${name}` && process.argv[i + 1]) return process.argv[i + 1].trim();
+  }
+  return "";
+}
+
+const BASE = (readArg("url") || process.env.ALLOYFLUX_URL || "https://www.alloyflux.com").replace(/\/$/, "");
+const KEY = (readArg("key") || process.env.ALLOYFLUX_API_KEY || "").trim();
 const WAIT_MS = Math.min(Math.max(Number(process.env.DISPATCH_WAIT_MS || 25_000) || 25_000, 1_000), 55_000);
-const OPEN_IDE = process.env.ALLOYFLUX_OPEN_IDE === "1";
-const ROOTS = (process.env.ALLOYFLUX_ROOTS || process.cwd())
+const OPEN_IDE = process.argv.includes("--open-ide") || process.env.ALLOYFLUX_OPEN_IDE === "1";
+const ROOTS = (readArg("roots") || process.env.ALLOYFLUX_ROOTS || process.cwd())
   .split(/[;,]/)
   .map((s) => s.trim())
   .filter(Boolean)

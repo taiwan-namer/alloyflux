@@ -1493,7 +1493,6 @@ export default function ChatPage() {
   const [apiKeys, setApiKeys] = useState<ApiKeyRow[]>([]);
   const [apiKeyLabel, setApiKeyLabel] = useState("");
   const [freshApiKey, setFreshApiKey] = useState<string | null>(null);
-  const [runnerShell, setRunnerShell] = useState<"cmd" | "ps" | "sh">("cmd");
   const [apiKeysBusy, setApiKeysBusy] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -5155,12 +5154,7 @@ export default function ChatPage() {
               {(() => {
                 const runnerOrigin = apiBase.replace(/\/api\/v1\/?$/, "");
                 const keyVal = freshApiKey || "sk_live_你的金鑰";
-                const cmdText =
-                  runnerShell === "cmd"
-                    ? `curl.exe -fsSL ${runnerOrigin}/alloyflux-runner.mjs -o alloyflux-runner.mjs\nset ALLOYFLUX_API_KEY=${keyVal}\nset ALLOYFLUX_ROOTS=C:\\Users\\Admin\\MyProjects\nnode alloyflux-runner.mjs`
-                    : runnerShell === "ps"
-                      ? `curl.exe -fsSL ${runnerOrigin}/alloyflux-runner.mjs -o alloyflux-runner.mjs\n$env:ALLOYFLUX_API_KEY="${keyVal}"\n$env:ALLOYFLUX_ROOTS="C:\\Users\\Admin\\MyProjects"\nnode alloyflux-runner.mjs`
-                      : `curl -fsSL ${runnerOrigin}/alloyflux-runner.mjs -o alloyflux-runner.mjs\nALLOYFLUX_API_KEY='${keyVal}' ALLOYFLUX_ROOTS="$HOME/MyProjects" node alloyflux-runner.mjs`;
+                const cmdText = `node -e "fetch('${runnerOrigin}/alloyflux-runner.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('alloyflux-runner.mjs',t))"\nnode alloyflux-runner.mjs --key=${keyVal} --roots=C:\\Users\\Admin\\MyProjects`;
                 return (
                   <div
                     style={{
@@ -5171,46 +5165,16 @@ export default function ChatPage() {
                       background: "var(--panel-2)",
                     }}
                   >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        flexWrap: "wrap",
-                        marginBottom: 6,
-                      }}
-                    >
-                      <div style={{ fontSize: 13, fontWeight: 600 }}>
-                        會議室 → 本機統一代理（Cursor / Antigravity / Codex / Claude）
-                      </div>
-                      <div style={{ display: "flex", gap: 4 }}>
-                        {(
-                          [
-                            ["cmd", "Windows CMD"],
-                            ["ps", "PowerShell"],
-                            ["sh", "macOS / Linux"],
-                          ] as const
-                        ).map(([id, label]) => (
-                          <button
-                            key={id}
-                            type="button"
-                            className={`ghost${runnerShell === id ? " is-active" : ""}`}
-                            style={{ padding: "2px 8px", fontSize: 11 }}
-                            onClick={() => setRunnerShell(id)}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
+                    <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>
+                      會議室 → 本機統一代理（Cursor / Antigravity / Codex / Claude 通用）
                     </div>
                     <p className="muted" style={{ fontSize: 12, lineHeight: 1.55, margin: "0 0 8px" }}>
                       {freshApiKey ? (
                         <span style={{ color: "#86efac", fontWeight: 600 }}>
-                          ✅ 已自動填入剛新增的金鑰，直接點下方「複製連線指令」貼到終端機即可！
+                          ✅ 已自動填入剛新增的金鑰！此指令在 CMD、PowerShell、Cursor、Antigravity 終端機完全通用，直接複製貼上即可：
                         </span>
                       ) : (
-                        "點上方「新增金鑰」後會自動填入完整密鑰，直接複製貼上即可一次常駐並在網頁選資料夾。"
+                        "點上方「新增金鑰」後會自動填入真實密鑰；同一組指令在 CMD、PowerShell、Cursor、Antigravity 終端機皆可直接貼上。"
                       )}
                     </p>
                     <pre
@@ -5233,7 +5197,7 @@ export default function ChatPage() {
                       style={{ marginTop: 8 }}
                       onClick={() => void copyText(cmdText)}
                     >
-                      📋 複製連線指令
+                      📋 複製通用連線指令
                     </button>
                   </div>
                 );
