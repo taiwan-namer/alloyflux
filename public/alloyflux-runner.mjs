@@ -34,11 +34,37 @@ const BASE = (readArg("url") || process.env.ALLOYFLUX_URL || "https://www.alloyf
 const KEY = (readArg("key") || process.env.ALLOYFLUX_API_KEY || "").trim();
 const WAIT_MS = Math.min(Math.max(Number(process.env.DISPATCH_WAIT_MS || 25_000) || 25_000, 1_000), 55_000);
 const OPEN_IDE = process.argv.includes("--open-ide") || process.env.ALLOYFLUX_OPEN_IDE === "1";
-const ROOTS = (readArg("roots") || process.env.ALLOYFLUX_ROOTS || process.cwd())
-  .split(/[;,]/)
-  .map((s) => s.trim())
-  .filter(Boolean)
-  .map((s) => path.resolve(s));
+function defaultRoots() {
+  const cwd = path.resolve(process.cwd());
+  const home = os.homedir();
+  const candidates = [
+    cwd,
+    path.join(home, "MyProjects"),
+    path.join(home, "Projects"),
+    path.join(home, "projects"),
+    path.join(home, "workspace"),
+    path.join(home, "code"),
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const dir of candidates) {
+    const resolved = path.resolve(dir);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key) || !existsSync(resolved)) continue;
+    seen.add(key);
+    out.push(resolved);
+  }
+  return out.length ? out : [cwd];
+}
+
+const rawRoots = readArg("roots") || process.env.ALLOYFLUX_ROOTS || "";
+const ROOTS = rawRoots
+  ? rawRoots
+      .split(/[;,]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => path.resolve(s))
+  : defaultRoots();
 
 const IGNORE_DIRS = new Set([
   "node_modules",

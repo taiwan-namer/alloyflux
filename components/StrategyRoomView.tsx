@@ -2292,7 +2292,7 @@ function LocalRunnerBar(props: {
     const origin = typeof window !== "undefined" ? window.location.origin : "https://www.alloyflux.com";
     const cmd = [
       `node -e "fetch('${origin}/alloyflux-runner.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('alloyflux-runner.mjs',t))"`,
-      `node alloyflux-runner.mjs --key=sk_live_貼上你的金鑰 --roots=C:\\Users\\Admin\\MyProjects`,
+      `node alloyflux-runner.mjs --key=sk_live_貼上你的金鑰`,
     ].join("\n");
     try {
       await navigator.clipboard.writeText(cmd);

@@ -5154,7 +5154,7 @@ export default function ChatPage() {
               {(() => {
                 const runnerOrigin = apiBase.replace(/\/api\/v1\/?$/, "");
                 const keyVal = freshApiKey || "sk_live_你的金鑰";
-                const cmdText = `node -e "fetch('${runnerOrigin}/alloyflux-runner.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('alloyflux-runner.mjs',t))"\nnode alloyflux-runner.mjs --key=${keyVal} --roots=C:\\Users\\Admin\\MyProjects`;
+                const cmdText = `node -e "fetch('${runnerOrigin}/alloyflux-runner.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('alloyflux-runner.mjs',t))"\nnode alloyflux-runner.mjs --key=${keyVal}`;
                 return (
                   <div
                     style={{
