@@ -428,7 +428,7 @@ function runCliCapture(cmd, args, cwd, stdinText = null) {
     let out = "";
     const push = (chunk) => {
       out += chunk.toString("utf8");
-      if (out.length > 12_000) out = out.slice(-12_000);
+      if (out.length > 24_000) out = out.slice(-24_000);
     };
     child.stdout?.on("data", push);
     child.stderr?.on("data", push);
@@ -448,9 +448,48 @@ async function markDoneAndReport(item, executor, cwd, result) {
     /* ignore */
   }
   if (!item.sessionId) return;
+  const rawOut = (result.out || "").trim();
+  const INLINE_MAX = 5_500;
+  let bodyText = rawOut || "（無終端輸出）";
+
+  if (rawOut.length > INLINE_MAX) {
+    const reportContent =
+      rawOut.length > 14_000
+        ? `${rawOut.slice(0, 7_000)}\n\n…（中間省略 ${rawOut.length - 14_000} 字）…\n\n${rawOut.slice(-7_000)}`
+        : rawOut;
+    let uploadedId = "";
+    try {
+      const repRes = await fetch(
+        `${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/report`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            title: `${executor} 執行報告（${path.basename(cwd)}｜${item.id}）`,
+            content: reportContent,
+            kind: "execution_output",
+            requestId: item.id,
+          }),
+        },
+      );
+      const repData = await repRes.json().catch(() => ({}));
+      if (repRes.ok && repData?.report?.id) {
+        uploadedId = String(repData.report.id);
+        log(`[${executor}] full report uploaded → ${uploadedId} (${reportContent.length} chars)`);
+      }
+    } catch {
+      /* fallback to head+tail inline */
+    }
+    const head = rawOut.slice(0, 2_200);
+    const tail = rawOut.slice(-2_200);
+    bodyText = uploadedId
+      ? `（完整輸出共 ${rawOut.length} 字，已自動上傳報告 ${uploadedId} 並注入本回合全文；以下為頭尾摘要）\n${head}\n\n…（詳見報告 ${uploadedId}）…\n\n${tail}`
+      : `${head}\n\n…（中間省略 ${rawOut.length - 4_400} 字）…\n\n${tail}`;
+  }
+
   const summary = [
     `【${executor} 本機自動執行回報｜${path.basename(cwd)}｜exit=${result.code}】`,
-    result.out ? result.out.slice(-3200) : "（無終端輸出）",
+    bodyText,
   ].join("\n");
   try {
     await fetch(`${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/message`, {
