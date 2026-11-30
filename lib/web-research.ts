@@ -625,7 +625,7 @@ export function allocatePageBudgets(
 
 const RESEARCH_CATALOG_TTL_MS = 10 * 60_000;
 const researchModelCache = new Map<string, { model: string; at: number }>();
-const FLASH_SEARCH_TIMEOUT_MS = 8_000;
+const FLASH_SEARCH_TIMEOUT_MS = 12_000;
 
 async function searchViaAntigravity(
   creds: OAuthCredentials,
@@ -655,13 +655,13 @@ async function searchViaAntigravity(
     cached && Date.now() - cached.at < RESEARCH_CATALOG_TTL_MS ? cached.model : "";
   if (!searchModel) {
     const catalog = await fetchAntigravityAvailableModels(fresh, { allowDailyFallback: false });
-    // 優先使用標準 Flash（具備上下游業態聯想與多組英文精準詞拆解能力），避免 flash-lite 只會字面直譯
+    // 優先使用非思考型 flash-lite（3~4 秒直出搜尋摘要，不會像 3.8-flash-low 卡在內部思考而逾時）
     const prefer = [
-      "gemini-3.8-flash-low",
-      "gemini-3.8-flash-medium",
-      "gemini-flash-latest",
       "gemini-3.5-flash-lite",
       "gemini-2.5-flash-lite",
+      "gemini-flash-latest",
+      "gemini-3.8-flash-low",
+      "gemini-3.8-flash-medium",
     ];
     const ids = Object.keys(catalog).filter((id) => !/-trial$/i.test(id) && /^gemini/i.test(id));
     searchModel =
