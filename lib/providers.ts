@@ -245,15 +245,12 @@ export function throwIfAborted(signal?: AbortSignal): void {
 
 function searchCapabilityLine(model: ModelInfo): string {
   if (model.category === "chatgpt" || (model.provider === "openai" && model.category !== "antigravity-gpt")) {
-    return `- 你已內建即時聯網搜尋工具（web_search）。凡涉及真實數據、調查統計、新聞時事、產業／業者規模、公司或產品資訊，或使用者要求查詢／查證／推估時，請主動呼叫 web_search（涉及美國或國際議題時請搭配精準英文關鍵字多輪交叉查詢一手來源），並於回覆中附上可查證的 Markdown 來源連結。`;
+    return `- 你已啟用即時網頁查證：談新聞、時事、股價時，請依系統背景檢索資料作答並標明來源；不要虛構搜尋過程。`;
   }
   if (model.category === "grok" || model.provider === "xai") {
     return `- 你已啟用即時網頁查證：談新聞、時事、社群輿論時，請依系統背景檢索資料作答並標明來源；不要虛構搜尋過程。`;
   }
-  if (model.provider === "anthropic" && model.category === "claude-api") {
-    return `- 你已內建即時聯網搜尋工具（web_search）。凡涉及真實數據、調查統計、新聞時事、產業／業者規模、公司或產品資訊，或使用者要求查詢／查證／推估時，請主動呼叫 web_search（涉及美國或國際議題時請搭配精準英文關鍵字多輪交叉查詢一手來源），並於回覆中附上可查證的 Markdown 來源連結。`;
-  }
-  if (model.provider === "anthropic" || model.category === "antigravity-claude") {
+  if (model.provider === "anthropic" || model.category === "claude-api" || model.category === "antigravity-claude") {
     return `- 你已啟用即時網頁查證：談新聞、時事、股價、人物八卦時，請依系統背景檢索資料作答並標明來源；不要用過期訓練資料假裝「今天」。`;
   }
   if (model.category === "antigravity-gpt") {
@@ -1009,7 +1006,6 @@ async function* chatgptSubscriptionStream(
   customSystemPrompt?: string,
   styleOverrideContext?: string,
   cacheAffinityId?: string,
-  nativeWebSearchMode: "auto" | "force" | "off" = "off",
 ): AsyncGenerator<StreamEvent> {
   const creds = await ensureFreshOAuth(c.source.id, c.oauthCreds!);
   const upstreamModel = model.codexId ?? model.id;
@@ -1024,16 +1020,15 @@ async function* chatgptSubscriptionStream(
   };
   if (creds.accountId) headers["ChatGPT-Account-Id"] = creds.accountId;
 
-  const useNativeTools = nativeWebSearchMode === "auto" || nativeWebSearchMode === "force";
-  // 原生 web_search 啟用時不跑前置 Flash 查證（避免雙重上網）；改由主模型自主多輪 tool calling
-  const research = useNativeTools ? null : await researchForMessages(messages, signal);
+  // 自研查證注入 System 層級（instructions／developer）；絕不掛載上游原生 web_search（避免雙重上網爆 tokens）
+  const research = await researchForMessages(messages, signal);
   const input: { role: string; content: string | Array<Record<string, unknown>> }[] = messages.map(
     (m) => ({
       role: m.role,
       content: responsesContentForMessage(m, model),
     }),
   );
-  const { stable, volatile: baseVolatile } = splitSystemPromptForCache(
+  const { stable, volatile } = splitSystemPromptForCache(
     model,
     upstreamModel,
     extraSystemContext,
@@ -1041,15 +1036,6 @@ async function* chatgptSubscriptionStream(
     styleOverrideContext,
     research,
   );
-  const volatile =
-    nativeWebSearchMode === "force"
-      ? [
-          baseVolatile,
-          "【強制聯網指令】本輪使用者已強制開啟聯網查證，請務必使用 web_search 工具查詢最新一手資料（必要時搭配英文精準詞多輪檢索）後再作答，並附上來源連結。",
-        ]
-          .filter(Boolean)
-          .join("\n\n")
-      : baseVolatile;
 
   // ChatGPT Codex：快取親和看 HTTP `session-id`（連字號），不是 body 的 prompt_cache_key
   const cacheKey = resolvePromptCacheKey(
@@ -1070,7 +1056,6 @@ async function* chatgptSubscriptionStream(
     store: false, // 強制無痕：絕不寫入供給者的 ChatGPT 歷史對話列表
     reasoning: { effort: reasoningEffortFor(model.effort), summary: "auto" },
     prompt_cache_key: cacheKey,
-    ...(useNativeTools ? { tools: [{ type: "web_search" }] } : {}),
   };
 
   const diagHash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex").slice(0, 10);
@@ -1101,20 +1086,8 @@ async function* chatgptSubscriptionStream(
       body.input = input;
       res = await post(`${CHATGPT_OAUTH.codexBaseUrl}/codex/responses`, headers, body, signal);
     } else if (err.status === 400 && body.tools) {
-      console.warn("[chatgpt] web_search rejected; trying web_search_preview", err.message.slice(0, 200));
-      body.tools = [{ type: "web_search_preview" }];
-      try {
-        res = await post(`${CHATGPT_OAUTH.codexBaseUrl}/codex/responses`, headers, body, signal);
-      } catch (e2) {
-        const err2 = e2 instanceof UpstreamError ? e2 : new UpstreamError(0, String(e2));
-        if (err2.status === 400 && body.tools) {
-          console.warn("[chatgpt] web_search_preview rejected; stripping tools", err2.message.slice(0, 200));
-          delete body.tools;
-          res = await post(`${CHATGPT_OAUTH.codexBaseUrl}/codex/responses`, headers, body, signal);
-        } else {
-          throw err2;
-        }
-      }
+      delete body.tools;
+      res = await post(`${CHATGPT_OAUTH.codexBaseUrl}/codex/responses`, headers, body, signal);
     } else {
       throw err;
     }
@@ -1578,21 +1551,15 @@ async function* anthropic(
   customSystemPrompt?: string,
   styleOverrideContext?: string,
   _cacheAffinityId?: string,
-  nativeWebSearchMode: "auto" | "force" | "off" = "off",
 ): AsyncGenerator<StreamEvent> {
   const effort = normalizeEffort(model.effort);
   const budget = thinkingBudgetFor(effort);
-  const useNativeTools = nativeWebSearchMode === "auto" || nativeWebSearchMode === "force";
-  // 原生 web_search 啟用時不跑前置 Flash 查證（避免雙重上網）；改由 Claude 自主多輪 tool calling
-  const research = useNativeTools ? null : await researchForMessages(messages, signal);
-  const baseSystemText = withResearchSystem(
+  // 自研查證注入 system；不掛載上游 web_search／web_fetch（平台統一控制查證）
+  const research = await researchForMessages(messages, signal);
+  const systemText = withResearchSystem(
     systemPromptFor(model, model.id, extraSystemContext, customSystemPrompt, styleOverrideContext),
     research,
   );
-  const systemText =
-    nativeWebSearchMode === "force"
-      ? `${baseSystemText}\n\n【強制聯網指令】本輪使用者已強制開啟聯網查證，請務必使用 web_search 工具查詢最新一手資料（必要時搭配英文精準詞多輪檢索）後再作答，並附上來源連結。`
-      : baseSystemText;
   const wireMessages = messages.map((m) => ({
     role: m.role,
     content: anthropicContentForMessage(m, model),
@@ -1625,9 +1592,6 @@ async function* anthropic(
     metadata: { user_id: safetyId },
     // 永遠正整數 budget（與 Antigravity 對齊；max_tokens > budget_tokens）
     thinking: { type: "enabled", budget_tokens: budget },
-    ...(useNativeTools
-      ? { tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }] }
-      : {}),
   };
   let res: Response;
   try {
@@ -1643,7 +1607,7 @@ async function* anthropic(
     );
   } catch (e) {
     const err = e instanceof UpstreamError ? e : new UpstreamError(0, String(e));
-    // 舊帳號／代理不吃 cache_control 或 web_search 工具時降級重試，避免整輪失敗
+    // 舊帳號／代理不吃 cache_control 時降級重試，避免整輪失敗
     if (err.status === 400 && /cache_control|prompt.cach/i.test(err.message)) {
       body.system = systemText;
       body.messages = messages.map((m) => ({
@@ -1656,19 +1620,6 @@ async function* anthropic(
           "x-api-key": c.apiKey!,
           "anthropic-version": "2023-06-01",
           "anthropic-beta": "interleaved-thinking-2025-05-14",
-        },
-        body,
-        signal,
-      );
-    } else if (err.status === 400 && body.tools) {
-      console.warn("[anthropic] web_search tool rejected; stripping tools", err.message.slice(0, 200));
-      delete body.tools;
-      res = await post(
-        `${BASE_URL.anthropic}/messages`,
-        {
-          "x-api-key": c.apiKey!,
-          "anthropic-version": "2023-06-01",
-          "anthropic-beta": "interleaved-thinking-2025-05-14,prompt-caching-2024-07-31",
         },
         body,
         signal,
@@ -1736,7 +1687,6 @@ export function streamFrom(
   customSystemPrompt?: string,
   styleOverrideContext?: string,
   cacheAffinityId?: string,
-  nativeWebSearchMode: "auto" | "force" | "off" = "off",
 ): AsyncGenerator<StreamEvent> {
   assertE2EOrPass("providers.streamFrom");
   if (c.source.authType === "oauth_sub") {
@@ -1763,7 +1713,6 @@ export function streamFrom(
         customSystemPrompt,
         styleOverrideContext,
         cacheAffinityId,
-        nativeWebSearchMode,
       );
     }
     if (c.source.provider === "xai") {
@@ -1802,7 +1751,6 @@ export function streamFrom(
       customSystemPrompt,
       styleOverrideContext,
       cacheAffinityId,
-      nativeWebSearchMode,
     );
   }
   return openaiCompatible(
