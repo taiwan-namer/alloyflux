@@ -276,12 +276,22 @@ export async function* routeChat(
       : null;
     prepared ??= skippedResearchVerdict();
   } else if (webSearchMode === "force" || modelNeedsPlatformResearch(model)) {
+    yield { type: "thinking", text: "🔍 正在評估並檢索即時資料…\n" };
     prepared = await preparePlatformResearch({
       messages: upstreamMessages.map((m) => ({ role: m.role, content: m.content })),
       supplyPath,
       signal,
       webSearchMode,
     });
+    if (prepared?.status === "ok" || prepared?.status === "partial") {
+      const qPreview = prepared.webSearchQueries?.slice(0, 2).join(" · ");
+      yield {
+        type: "thinking",
+        text: qPreview
+          ? `✅ 已取得 ${prepared.sources.length} 筆來源（${qPreview}），交由主模型整理中…\n`
+          : `✅ 已取得 ${prepared.sources.length} 筆來源，交由主模型整理中…\n`,
+      };
+    }
   }
 
   // P0-1：Node 無 ALS → 注入進 extraSystemContext；Local 由 withResearchSystem＋ALS 重用，禁止雙重注入

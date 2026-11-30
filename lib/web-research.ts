@@ -568,6 +568,10 @@ export function allocatePageBudgets(
   return used;
 }
 
+const RESEARCH_CATALOG_TTL_MS = 10 * 60_000;
+const researchModelCache = new Map<string, { model: string; at: number }>();
+const FLASH_SEARCH_TIMEOUT_MS = 8_000;
+
 async function searchViaAntigravity(
   creds: OAuthCredentials,
   sourceId: string,
@@ -591,17 +595,23 @@ async function searchViaAntigravity(
       // continue
     }
   }
-  const catalog = await fetchAntigravityAvailableModels(fresh, { allowDailyFallback: false });
-  const prefer = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash-low",
-    "gemini-3.8-flash-medium",
-    "gemini-2.5-flash-lite",
-    "gemini-flash-latest",
-  ];
-  const ids = Object.keys(catalog).filter((id) => !/-trial$/i.test(id) && /^gemini/i.test(id));
-  const searchModel =
-    prefer.find((id) => ids.includes(id)) ?? ids.find((id) => /flash/i.test(id)) ?? ids[0];
+  const cached = researchModelCache.get(sourceId);
+  let searchModel =
+    cached && Date.now() - cached.at < RESEARCH_CATALOG_TTL_MS ? cached.model : "";
+  if (!searchModel) {
+    const catalog = await fetchAntigravityAvailableModels(fresh, { allowDailyFallback: false });
+    const prefer = [
+      "gemini-3.5-flash-lite",
+      "gemini-3.8-flash-low",
+      "gemini-3.8-flash-medium",
+      "gemini-2.5-flash-lite",
+      "gemini-flash-latest",
+    ];
+    const ids = Object.keys(catalog).filter((id) => !/-trial$/i.test(id) && /^gemini/i.test(id));
+    searchModel =
+      prefer.find((id) => ids.includes(id)) ?? ids.find((id) => /flash/i.test(id)) ?? ids[0] ?? "";
+    if (searchModel) researchModelCache.set(sourceId, { model: searchModel, at: Date.now() });
+  }
   if (!searchModel) return null;
 
   const projectId = fresh.projectId || `bright-spark-${sourceId.slice(0, 5)}`;
@@ -615,10 +625,16 @@ async function searchViaAntigravity(
       sessionId: `-${Math.floor(Math.random() * 9_000_000_000_000)}`,
       systemInstruction: { role: "user", parts: [{ text: SEARCH_SYSTEM }] },
       contents: [{ role: "user", parts: [{ text: query.slice(0, 4000) }] }],
-      generationConfig: { maxOutputTokens: 4096 },
+      generationConfig: { maxOutputTokens: 1200 },
       tools: [{ googleSearch: {} }],
     },
   };
+
+  const searchCtrl = new AbortController();
+  const onParentAbort = () => searchCtrl.abort();
+  if (signal?.aborted) searchCtrl.abort();
+  else signal?.addEventListener("abort", onParentAbort, { once: true });
+  const searchTimer = setTimeout(() => searchCtrl.abort(), FLASH_SEARCH_TIMEOUT_MS);
 
   let res: Response;
   try {
@@ -631,47 +647,64 @@ async function searchViaAntigravity(
         "content-type": "application/json",
       },
       body: JSON.stringify(envelope),
-      signal,
+      signal: searchCtrl.signal,
     });
   } catch {
+    clearTimeout(searchTimer);
+    signal?.removeEventListener("abort", onParentAbort);
     return null;
   }
-  if (!res.ok) return null;
+  if (!res.ok) {
+    clearTimeout(searchTimer);
+    signal?.removeEventListener("abort", onParentAbort);
+    return null;
+  }
 
   let brief = "";
   let sources: ResearchSource[] = [];
   let queries: string[] = [];
   const rawGroundingSupports: unknown[] = [];
   const reader = res.body?.getReader();
-  if (!reader) return null;
+  if (!reader) {
+    clearTimeout(searchTimer);
+    signal?.removeEventListener("abort", onParentAbort);
+    return null;
+  }
   const decoder = new TextDecoder();
   let buffer = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let nl: number;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (!line.startsWith("data:")) continue;
-      const data = line.slice(5).trim();
-      if (!data || data === "[DONE]") continue;
-      try {
-        const json = JSON.parse(data);
-        const payload = json.response ?? json;
-        const candidate = payload.candidates?.[0];
-        const g = parseGrounding(candidate?.groundingMetadata ?? payload.groundingMetadata);
-        sources = mergeSources(sources, g.sources);
-        for (const q of g.queries) if (!queries.includes(q)) queries.push(q);
-        for (const s of g.rawGroundingSupports) rawGroundingSupports.push(s);
-        for (const part of candidate?.content?.parts ?? []) {
-          if (typeof part.text === "string" && part.thought !== true) brief += part.text;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === "[DONE]") continue;
+        try {
+          const json = JSON.parse(data);
+          const payload = json.response ?? json;
+          const candidate = payload.candidates?.[0];
+          const g = parseGrounding(candidate?.groundingMetadata ?? payload.groundingMetadata);
+          sources = mergeSources(sources, g.sources);
+          for (const q of g.queries) if (!queries.includes(q)) queries.push(q);
+          for (const s of g.rawGroundingSupports) rawGroundingSupports.push(s);
+          for (const part of candidate?.content?.parts ?? []) {
+            if (typeof part.text === "string" && part.thought !== true) brief += part.text;
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
     }
+  } catch {
+    // 8 秒止損：保留已收到的摘要與來源繼續給主模型，不死等
+  } finally {
+    clearTimeout(searchTimer);
+    signal?.removeEventListener("abort", onParentAbort);
   }
 
   const trimmed = brief.trim();
@@ -1000,7 +1033,7 @@ export async function fetchLiveResearchSearchHit(
   const searchQuery = opts?.forceSearch || (!opts?.allowNoSearch && needsWebResearch(q))
     ? `【必須使用 Google Search，禁止回覆 NO_SEARCH】\n${q}\n【優先】官方文件／新聞室、法院公開卷宗、產品官方 Docs／Pricing／ToS、路透／美聯社／BBC／大型報紙；排除維基百科與 YouTube。`
     : opts?.allowNoSearch
-      ? `${q}\n【判斷指引】若問題涉及任何即時資訊、最新動態、真實統計／調查比例、產業或業者規模、特定國家現象查證、特定人物／事件／選舉／賽事／股價／產品現況，請立即使用 Google Search 查證並條列具體數字與來源（涉及美國或國外議題時請搭配英文關鍵字，優先官方文件與主流媒體，排除維基百科與 YouTube）；僅當純屬一般常識、閒聊、創作或與外部事實完全無關時，才回覆一行：NO_SEARCH`
+      ? `${q}\n【判斷指引】若問題涉及任何即時資訊、最新動態、特定人物／事件／選舉／賽事／股價／產品現況或需要外部查證的事實，請立即使用 Google Search 查證並條列事實（優先官方文件與主流媒體，排除維基百科與 YouTube）；若純屬一般常識、閒聊、創作或與外部即時事實無關，請只回覆一行：NO_SEARCH`
       : `${q}\n【查證時優先官方文件、法院卷宗、產品官方 Docs 與主流媒體，排除維基百科與 YouTube。】`;
 
   let hit: {
