@@ -48,6 +48,14 @@ export function ensureConversationsSchema(): Promise<void> {
 
 async function ensureConversationsSchemaInner(): Promise<void> {
   if (conversationsSchemaReady) return;
+  // 熱路徑：單一唯讀 probe 確認欄位存在，避免冷啟動 ALTER TABLE 搶鎖拖慢 /api/conversations
+  try {
+    await db().prepare(`SELECT deleted_at, hidden FROM conversations LIMIT 0`).all();
+    conversationsSchemaReady = true;
+    return;
+  } catch {
+    // 欄位尚未存在 → 執行一次建欄／建索引
+  }
   try {
     await db().exec(`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS deleted_at BIGINT`);
     await db().exec(`ALTER TABLE conversations ADD COLUMN IF NOT EXISTS hidden INT NOT NULL DEFAULT 0`);
@@ -529,9 +537,16 @@ function normalizeCategory(raw: string | null | undefined): MemoryCategory {
 
 let memoriesSchemaReady = false;
 
-/** 確保 user_memories.category 存在（舊庫升級；可重跑） */
+/** 確保 user_memories.category 存在（熱路徑單一唯讀 probe，不搶 ALTER 鎖） */
 export async function ensureUserMemoriesSchema(): Promise<void> {
   if (memoriesSchemaReady) return;
+  try {
+    await db().prepare(`SELECT category FROM user_memories LIMIT 0`).all();
+    memoriesSchemaReady = true;
+    return;
+  } catch {
+    // 缺欄才補 DDL
+  }
   try {
     await db().exec(
       `ALTER TABLE user_memories ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'fact'`,

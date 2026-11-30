@@ -94,9 +94,16 @@ interface SourceRow {
 
 const globalForOwnerCol = globalThis as unknown as { __sourcesOwnerColReady?: boolean };
 
-/** 補欄位＋依 OAuth email 認領尚無主人的舊貨源 */
+/** 補欄位＋依 OAuth email 認領尚無主人的舊貨源（熱路徑唯讀 probe，不搶 ALTER 鎖） */
 async function ensureSourcesOwnerColumn(): Promise<void> {
   if (globalForOwnerCol.__sourcesOwnerColReady) return;
+  try {
+    await db().prepare(`SELECT owner_user_id, removed_at FROM sources LIMIT 0`).all();
+    globalForOwnerCol.__sourcesOwnerColReady = true;
+    return;
+  } catch {
+    // 缺欄才補 DDL
+  }
   await db().exec("ALTER TABLE sources ADD COLUMN IF NOT EXISTS owner_user_id TEXT");
   await db().exec("ALTER TABLE sources ADD COLUMN IF NOT EXISTS removed_at BIGINT");
   await db().exec("CREATE INDEX IF NOT EXISTS idx_sources_owner ON sources(owner_user_id)");

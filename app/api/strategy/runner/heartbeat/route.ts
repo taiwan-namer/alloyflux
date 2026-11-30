@@ -1,5 +1,5 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
-import { recordLocalRunnerHeartbeat } from "@/lib/local-runner";
+import { markLocalRunnerOffline, recordLocalRunnerHeartbeat } from "@/lib/local-runner";
 import { authenticateStrategyActor } from "@/lib/platform-api-auth";
 
 export const dynamic = "force-dynamic";
@@ -11,6 +11,7 @@ export async function POST(req: Request) {
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
   const body = (await req.json().catch(() => ({}))) as {
+    offline?: unknown;
     hostname?: unknown;
     rootDirs?: unknown;
     folders?: unknown;
@@ -18,6 +19,10 @@ export async function POST(req: Request) {
     setupStatus?: unknown;
     clearSetupId?: unknown;
   };
+  if (body.offline === true) {
+    await markLocalRunnerOffline(auth.user.id);
+    return Response.json({ ok: true, offline: true });
+  }
   const { lastSeenAt, pendingSetup } = await recordLocalRunnerHeartbeat({
     userId: auth.user.id,
     hostname: body.hostname,

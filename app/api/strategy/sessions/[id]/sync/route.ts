@@ -1,5 +1,5 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
-import { authenticateStrategyReader } from "@/lib/platform-api-auth";
+import { authenticateStrategyActorId } from "@/lib/platform-api-auth";
 import {
   AUTOPILOT_MAX_STREAK,
   getSessionSyncMeta,
@@ -21,7 +21,7 @@ const SYNC_AFTER_MAX = 50;
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyReader(req);
+  const auth = await authenticateStrategyActorId(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await ctx.params;
@@ -38,7 +38,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     return Response.json({ error: "count must be a non-negative number" }, { status: 400 });
   }
 
-  const meta = await getSessionSyncMeta(auth.user.id, id);
+  const meta = await getSessionSyncMeta(auth.userId, id);
   if (!meta) return Response.json({ error: "Not found" }, { status: 404 });
 
   const watermarkAdvanced = !(since > 0 && meta.maxUpdatedAt <= since);
@@ -56,7 +56,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   }
 
   // 對話同步不讀 meta。路線圖另載，避免資訊查詢拖住新訊息
-  const session = await getStrategySession(auth.user.id, id, { omitMeta: true });
+  const session = await getStrategySession(auth.userId, id, { omitMeta: true });
   if (!session) return Response.json({ error: "Not found" }, { status: 404 });
 
   // 畫面只要最近幾則。客戶端 count 若已是總數、且這輪只多了幾則，多帶一則重疊以免中間被跳過；開房時 count 仍是視窗長度，不要因此把歷史撈回來。
@@ -69,15 +69,15 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   // 客戶端帶本機最新一則游標：補齊游標之後的全部新訊息，避免閒置回來新增太多時中間缺一段
   const after = url.searchParams.get("after");
   const [page, gapFill, runs, reportRows, dispatch, metaExtras] = await Promise.all([
-    listSessionMessagesPage(auth.user.id, id, {
+    listSessionMessagesPage(auth.userId, id, {
       limit: pageLimit,
       skipTotal: true,
     }),
-    after ? listSessionMessagesAfter(auth.user.id, id, after, SYNC_AFTER_MAX) : null,
-    listRunsForSessionBrief(auth.user.id, id, 10),
-    listSessionReports(auth.user.id, id, 30, { includeContent: false }),
-    listSessionDispatch(auth.user.id, id, 50),
-    readSessionSyncMetaExtras(auth.user.id, id),
+    after ? listSessionMessagesAfter(auth.userId, id, after, SYNC_AFTER_MAX) : null,
+    listRunsForSessionBrief(auth.userId, id, 10),
+    listSessionReports(auth.userId, id, 30, { includeContent: false }),
+    listSessionDispatch(auth.userId, id, 50),
+    readSessionSyncMetaExtras(auth.userId, id),
   ]);
   let messages = page.messages;
   if (gapFill?.messages.length) {

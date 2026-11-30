@@ -61,11 +61,13 @@ export async function GET(req: Request) {
     const bal = await withTimeout(balance(user.id), 4_000, 0);
     const hasPaidAccess = user.isAdmin || bal > 0;
     const [freeQuota, quotaCap, usage] = await Promise.all([
-      withTimeout(
-        getFreeDailyStatus({ userId: user.id, isGuest: false }),
-        4_000,
-        defaultFreeQuota(),
-      ),
+      hasPaidAccess
+        ? Promise.resolve(defaultFreeQuota())
+        : withTimeout(
+            getFreeDailyStatus({ userId: user.id, isGuest: false }),
+            4_000,
+            defaultFreeQuota(),
+          ),
       withTimeout(quotaCapFromLedger(user.id), 4_000, Math.max(1000, bal)),
       withTimeout(usageSummary(user.id), 4_000, { messages: 0, chargedPoints: 0, officialPoints: 0 }),
     ]);

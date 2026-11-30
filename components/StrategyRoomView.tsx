@@ -2646,6 +2646,7 @@ function LocalRunnerBar(props: {
   useEffect(() => {
     let alive = true;
     const poll = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       try {
         const res = await fetch("/api/strategy/runner/status", { cache: "no-store" });
         if (!res.ok) return;
@@ -2656,10 +2657,15 @@ function LocalRunnerBar(props: {
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), setupInProgress ? 3_000 : 15_000);
+    const timer = setInterval(() => void poll(), setupInProgress ? 3_000 : 5_000);
+    const onVis = () => {
+      if (!document.hidden) void poll();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       alive = false;
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
   }, [sessionId, onStatusLoaded, setupInProgress]);
 

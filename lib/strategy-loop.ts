@@ -388,23 +388,27 @@ function ensureTables(): Promise<void> {
 }
 
 async function prepareTables(): Promise<void> {
-  // 熱路徑：一查就知道表在，側欄不必等 40+ 句 DDL
+  // 熱路徑：單一唯讀 probe 確認所有必要表與最新欄位存在（0 個 ALTER TABLE / 0 個鎖表 / 不塞爆 max:1 連線）
   try {
-    await db().prepare(`SELECT 1 AS ok FROM strategy_workspaces LIMIT 1`).get();
-    // 側欄軟刪依賴此欄：probe 成功也同步補上，避免背景 migrate 尚未完成就 WHERE 爆掉
-    await db().exec(`ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS deleted_at BIGINT`);
-    if (!schemaMigrated) {
-      schemaMigrated = true;
-      void createTables().catch((e) => {
-        schemaMigrated = false;
-        console.warn("[strategy] background schema migrate failed", e);
-      });
-    }
+    await db()
+      .prepare(
+        `SELECT
+           (SELECT deleted_at FROM strategy_sessions LIMIT 1) AS _a,
+           (SELECT turn_lock FROM strategy_sessions LIMIT 1) AS _b,
+           (SELECT turn_id FROM strategy_session_messages LIMIT 1) AS _c,
+           (SELECT id FROM strategy_templates LIMIT 1) AS _d,
+           (SELECT id FROM strategy_dispatch_items LIMIT 1) AS _e,
+           (SELECT id FROM strategy_workspaces LIMIT 1) AS _f`,
+      )
+      .get();
+    schemaMigrated = true;
     return;
   } catch {
-    // 表不存在或連線失敗 → 同步建表
+    // 僅全新資料庫或缺欄時才同步執行完整建表與補欄
   }
   await createTables();
+  await db().exec(`ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS turn_lock TEXT`);
+  await db().exec(`ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS turn_lock_at BIGINT`);
   schemaMigrated = true;
 }
 
@@ -1962,14 +1966,10 @@ export function leadStreamWatchdog(opts: {
 
 let turnLockColumnsReady: Promise<void> | null = null;
 
-/** 既有正式庫走背景遷移，鎖欄位可能還沒建；第一次用到時同步補上 */
+/** prepareTables 已確認 turn_lock 存在（若缺欄則於建表時同步補齊），免再搶 ALTER 鎖 */
 function ensureTurnLockColumns(): Promise<void> {
   if (!turnLockColumnsReady) {
-    turnLockColumnsReady = (async () => {
-      await ensureTables();
-      await db().exec(`ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS turn_lock TEXT`);
-      await db().exec(`ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS turn_lock_at BIGINT`);
-    })().catch((e) => {
+    turnLockColumnsReady = ensureTables().catch((e) => {
       turnLockColumnsReady = null;
       throw e;
     });

@@ -1117,6 +1117,32 @@ async function main() {
     });
   }, 5_000);
 
+  let shuttingDown = false;
+  const gracefulOffline = async (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log(`received ${sig}, notifying offline...`);
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 1_200);
+      await fetch(`${BASE}/api/strategy/runner/heartbeat`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${API_KEY}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ offline: true }),
+        signal: ctrl.signal,
+      }).catch(() => {});
+      clearTimeout(t);
+    } catch {
+      /* ignore */
+    }
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void gracefulOffline("SIGINT"));
+  process.on("SIGTERM", () => void gracefulOffline("SIGTERM"));
+
   let backoff = 1_000;
   const seenIds = new Set();
 

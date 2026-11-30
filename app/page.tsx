@@ -3304,6 +3304,11 @@ export default function ChatPage() {
     }
   }
 
+  // 登入載入時先背景預載金鑰清單，點開「🔌 API 連線」時 0ms 立刻顯示金鑰 1/2/3 與啟動指令
+  useEffect(() => {
+    if (authUser?.id) void refreshApiKeys();
+  }, [authUser?.id]);
+
   useEffect(() => {
     if (accountOpen && authUser) void refreshApiKeys();
   }, [accountOpen, authUser?.id]);

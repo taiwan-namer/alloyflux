@@ -1,6 +1,6 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { isValidRunnerExecutor } from "@/lib/local-runner";
-import { authenticateStrategyActorId, authenticateStrategyReader } from "@/lib/platform-api-auth";
+import { authenticateStrategyActorId } from "@/lib/platform-api-auth";
 import {
   AUTOPILOT_MAX_STREAK,
   applySessionPauseAction,
@@ -30,14 +30,14 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyReader(req);
+  const auth = await authenticateStrategyActorId(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
   const url = new URL(req.url);
   const part = url.searchParams.get("part");
   const threadOnly = part === "thread";
   if (part === "ledger") {
-    const raw = await readSessionLedgerRaw(auth.user.id, id);
+    const raw = await readSessionLedgerRaw(auth.userId, id);
     if (!raw.found) return Response.json({ error: "Not found" }, { status: 404 });
     const ledger = readLedger(
       raw.ledger && typeof raw.ledger === "object" ? { ledger: raw.ledger } : null,
@@ -47,7 +47,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       ledgerText: renderLedgerForHuman(ledger),
     });
   }
-  const session = await getStrategySession(auth.user.id, id, threadOnly ? { omitMeta: true } : undefined);
+  const session = await getStrategySession(auth.userId, id, threadOnly ? { omitMeta: true } : undefined);
   if (!session) return Response.json({ error: "Not found" }, { status: 404 });
   const withMessages = url.searchParams.get("messages") !== "0";
   const before = url.searchParams.get("before");
@@ -64,7 +64,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   // 路線圖另走 part=ledger，不要跟訊息綁在同一次回應
   const [page, runs, reportRows, dispatch] = await Promise.all([
     withMessages
-      ? listSessionMessagesPage(auth.user.id, id, {
+      ? listSessionMessagesPage(auth.userId, id, {
           limit,
           before: pageMode ? before : null,
           skipTotal: lite,
@@ -76,9 +76,9 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
           nextCursor: null as string | null,
           total: 0,
         }),
-    threadOnly ? Promise.resolve([]) : listRunsForSessionBrief(auth.user.id, id, lite ? 5 : 10),
-    threadOnly ? Promise.resolve([]) : listSessionReports(auth.user.id, id, lite ? 20 : 30, { includeContent: false }),
-    threadOnly ? Promise.resolve([]) : listSessionDispatch(auth.user.id, id, lite ? 30 : 50),
+    threadOnly ? Promise.resolve([]) : listRunsForSessionBrief(auth.userId, id, lite ? 5 : 10),
+    threadOnly ? Promise.resolve([]) : listSessionReports(auth.userId, id, lite ? 20 : 30, { includeContent: false }),
+    threadOnly ? Promise.resolve([]) : listSessionDispatch(auth.userId, id, lite ? 30 : 50),
   ]);
 
   const reports = reportRows.map((r) => ({

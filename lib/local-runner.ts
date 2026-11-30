@@ -58,7 +58,7 @@ export type LocalRunnerState = {
   setupStatus: RunnerSetupStatus | null;
 };
 
-const ONLINE_TTL_MS = 45_000;
+const ONLINE_TTL_MS = 15_000;
 const SETUP_STATUS_TTL_MS = 30 * 60_000;
 const EXECUTOR_LABELS: Record<RunnerExecutorId, string> = {
   alloyflux: "AlloyFlux 內建",
@@ -79,6 +79,13 @@ export function isValidRunnerSetupAction(v: unknown): v is RunnerSetupAction {
 
 async function ensureLocalRunnerTable(): Promise<void> {
   if (runnerTableReady) return;
+  try {
+    await db().prepare(`SELECT pending_setup, setup_status FROM local_runners LIMIT 0`).all();
+    runnerTableReady = true;
+    return;
+  } catch {
+    // 表或缺欄才建立
+  }
   await db().exec(`
     CREATE TABLE IF NOT EXISTS local_runners (
       user_id TEXT PRIMARY KEY,
@@ -258,6 +265,14 @@ export async function recordLocalRunnerHeartbeat(input: {
   }
 
   return { lastSeenAt: now, pendingSetup };
+}
+
+/** 本機代理主動下線（Ctrl+C / SIGTERM）時立刻標記離線，免等 TTL 逾時 */
+export async function markLocalRunnerOffline(userId: string): Promise<void> {
+  await ensureLocalRunnerTable();
+  await db()
+    .prepare(`UPDATE local_runners SET last_seen_at = 0 WHERE user_id = ?`)
+    .run(userId);
 }
 
 export async function requestLocalRunnerSetup(input: {
