@@ -442,6 +442,7 @@ interface ApiKeyRow {
   label: string;
   keyHint: string;
   createdAt: number;
+  apiKey?: string;
 }
 
 const ATTACHED_WORKSPACE_KEY = "alloyflux.attachedWorkspace";
@@ -2823,34 +2824,64 @@ export default function ChatPage() {
     const ids = overrideIds?.length ? overrideIds : [...dispatchSelected];
     if (!sessionId || !ids.length) return;
     setStrategyError(null);
-    const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(sessionId)}/dispatch`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action, ids }),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      items?: StrategyDispatchItem[];
-      error?: string;
-      code?: string;
-    };
-    if (res.status === 409 || data.code === "SESSION_PAUSED") {
-      setStrategyError(data.error || "會議室目前處於暫停狀態，無法派送指令，請先恢復執行。");
-      return;
-    }
-    if (res.ok && Array.isArray(data.items)) {
-      setStrategyDetail((d) => (d ? { ...d, dispatch: data.items! } : d));
-      setDispatchSelected(new Set());
-    } else if (!res.ok) {
-      setStrategyError(data.error || "派送失敗");
+    const idSet = new Set(ids);
+    const prevDispatch = strategyDetail?.dispatch ?? [];
+    const prevSelected = new Set(dispatchSelected);
+    // 樂觀更新：點擊瞬間立刻更新狀態（0ms 回應，不卡畫面），背景送出請求，失敗才回滾
+    setStrategyDetail((d) =>
+      d && d.session.id === sessionId
+        ? {
+            ...d,
+            dispatch: d.dispatch.map((item) =>
+              item.status === "pending" && idSet.has(item.id)
+                ? {
+                    ...item,
+                    status: action === "dispatch" ? "dispatched" : "rejected",
+                  }
+                : item,
+            ),
+          }
+        : d,
+    );
+    setDispatchSelected(new Set());
+    try {
+      const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(sessionId)}/dispatch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action, ids }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        items?: StrategyDispatchItem[];
+        error?: string;
+        code?: string;
+      };
+      if (res.status === 409 || data.code === "SESSION_PAUSED") {
+        setStrategyDetail((d) => (d && d.session.id === sessionId ? { ...d, dispatch: prevDispatch } : d));
+        setDispatchSelected(prevSelected);
+        setStrategyError(data.error || "會議室目前處於暫停狀態，無法派送指令，請先恢復執行。");
+        return;
+      }
+      if (res.ok && Array.isArray(data.items)) {
+        setStrategyDetail((d) => (d && d.session.id === sessionId ? { ...d, dispatch: data.items! } : d));
+      } else if (!res.ok) {
+        setStrategyDetail((d) => (d && d.session.id === sessionId ? { ...d, dispatch: prevDispatch } : d));
+        setDispatchSelected(prevSelected);
+        setStrategyError(data.error || "派送失敗");
+      }
+    } catch {
+      setStrategyDetail((d) => (d && d.session.id === sessionId ? { ...d, dispatch: prevDispatch } : d));
+      setDispatchSelected(prevSelected);
+      setStrategyError("派送失敗，請檢查網路後重試");
     }
   }
 
-  async function toggleAutoDispatch(next: boolean) {
+  async function toggleAutoDispatch(next: boolean, opts?: { localOnly?: boolean }) {
     const sessionId = strategyDetail?.session.id;
     if (!sessionId) return;
     const prev = strategyDetail?.session.autoDispatch;
     // 樂觀更新：點擊瞬間立刻打勾，背景存檔，失敗才回滾
     setStrategyDetail((d) => (d ? { ...d, session: { ...d.session, autoDispatch: next } } : d));
+    if (opts?.localOnly) return;
     try {
       const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(sessionId)}`, {
         method: "PATCH",
@@ -3165,7 +3196,20 @@ export default function ChatPage() {
         setRedeemMsg(data.error ?? "無法載入 API Key 列表");
         return;
       }
-      setApiKeys(Array.isArray(data.keys) ? data.keys : []);
+      const list: ApiKeyRow[] = Array.isArray(data.keys) ? data.keys : [];
+      setApiKeys(list);
+      const map: Record<string, string> = {};
+      for (const item of list) {
+        if (item.apiKey) map[item.id] = item.apiKey;
+      }
+      if (Object.keys(map).length) {
+        setRevealedApiKeys((prev) => ({ ...prev, ...map }));
+        // 首次打開自動選第一把金鑰，免多點一下
+        if (!freshApiKey && list[0]?.apiKey) {
+          setSelectedApiKeyId(list[0].id);
+          setFreshApiKey(list[0].apiKey);
+        }
+      }
     } catch (e) {
       setRedeemMsg(e instanceof Error ? e.message : "無法載入 API Key 列表");
     }
@@ -3209,10 +3253,10 @@ export default function ChatPage() {
   }
 
   async function selectApiKeyForRunner(k: ApiKeyRow) {
-    const cached = revealedApiKeys[k.id];
-    if (cached) {
+    const instant = k.apiKey || revealedApiKeys[k.id];
+    if (instant) {
       setSelectedApiKeyId(k.id);
-      setFreshApiKey(cached);
+      setFreshApiKey(instant);
       setRedeemMsg(`已載入「${k.label || "未命名"}」至下方啟動指令`);
       return;
     }

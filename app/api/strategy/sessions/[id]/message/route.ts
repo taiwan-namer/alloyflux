@@ -24,6 +24,7 @@ import {
 } from "@/lib/strategy-templates";
 import { after } from "next/server";
 import {
+  AUTOPILOT_MAX_STREAK,
   acquireTurnLock,
   refreshTurnLock,
   releaseTurnLock,
@@ -106,7 +107,21 @@ function readRoomQueryResults(meta: Record<string, unknown>): RoomQueryResult[] 
   );
 }
 
-const AUTOPILOT_MAX_STREAK = 20;
+/** 過濾主導在「僅彙總／達上限不派工」時誤填入 instructions 的無效說明句，避免汙染待派送清單 */
+function isNoOpDispatchInstruction(item: unknown): boolean {
+  const raw =
+    typeof item === "string"
+      ? item.trim()
+      : item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string"
+        ? String((item as { text: string }).text).trim()
+        : "";
+  if (!raw) return true;
+  if (raw.length > 140) return false;
+  if (/(?:^|\s)(?:npm|pnpm|yarn|node|npx|vitest|git|mkdir|cd|powershell|python)\b/i.test(raw)) return false;
+  return /(?:無新增|不新增|沒有新增|無需新增|暫無新增|暫不新增|不再新增|不再自動)(?:任何)?(?:自動)?(?:派工|派送|工作包|執行命令|指令|任務)|僅(?:向發起人)?(?:彙總|總結)[^。]*[，,、]?(?:不|無)(?:再)?(?:自動)?(?:派工|新增)|^(?:無|無指令|無需派工|none|n\/a)[。.\s]*$/i.test(
+    raw,
+  );
+}
 
 function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
   const raw = typeof meta?.runnerExecutor === "string" ? meta.runnerExecutor : "cursor";
@@ -999,9 +1014,13 @@ async function finalizeTurn(input: {
         reportRequests,
         allowIrreversible,
       });
-  const allowedInstructions = ledgerResult?.allowedInstructions ?? [];
+  const allowedInstructions = (ledgerResult?.allowedInstructions ?? []).filter(
+    (item) => !isNoOpDispatchInstruction(item),
+  );
   const allowedReportRequests = ledgerResult?.allowedReportRequests ?? [];
-  const held: HeldInstruction[] = ledgerResult?.held ?? [];
+  const held: HeldInstruction[] = (ledgerResult?.held ?? []).filter(
+    (h) => !isNoOpDispatchInstruction(h.text),
+  );
   const toDispatch = [...allowedInstructions, ...allowedReportRequests];
   const autopilotEnabled = Boolean(baseMeta?.autopilot);
   const prevAutopilotStreak = Number(baseMeta?.autopilotStreak || 0);

@@ -1174,18 +1174,29 @@ export async function readSessionLedgerRaw(
   }
 }
 
-/** 同步不讀整包 meta，只取主持人寫好的摘要問句 */
-export async function readSessionSuggestedAsks(userId: string, sessionId: string): Promise<string[]> {
+/** Autopilot 單次連續自動推進安全上限（發起人在網頁發訊後歸零） */
+export const AUTOPILOT_MAX_STREAK = 50;
+
+/** 同步不讀整包 meta，只取主持人寫好的摘要問句與 Autopilot 狀態 */
+export async function readSessionSyncMetaExtras(
+  userId: string,
+  sessionId: string,
+): Promise<{ suggestedAsks: string[]; autopilot: boolean; autopilotStreak: number }> {
   await ensureTables();
   try {
     const row = (await db()
       .prepare(
-        `SELECT (meta_json::jsonb -> 'suggestedAsks') AS asks
+        `SELECT
+           (meta_json::jsonb -> 'suggestedAsks') AS asks,
+           (meta_json::jsonb ->> 'autopilot') AS autopilot,
+           (meta_json::jsonb ->> 'autopilotStreak') AS autopilot_streak
          FROM strategy_sessions
          WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
       )
-      .get(sessionId, userId)) as { asks?: unknown } | undefined;
-    if (!row) return [];
+      .get(sessionId, userId)) as
+      | { asks?: unknown; autopilot?: string | null; autopilot_streak?: string | null }
+      | undefined;
+    if (!row) return { suggestedAsks: [], autopilot: false, autopilotStreak: 0 };
     let asks: unknown = row.asks ?? null;
     if (typeof asks === "string") {
       try {
@@ -1194,10 +1205,21 @@ export async function readSessionSuggestedAsks(userId: string, sessionId: string
         asks = null;
       }
     }
-    return normalizeSuggestedAsks(asks);
+    const streakNum = Number(row.autopilot_streak ?? 0);
+    return {
+      suggestedAsks: normalizeSuggestedAsks(asks),
+      autopilot: row.autopilot === "true",
+      autopilotStreak: Number.isFinite(streakNum) && streakNum > 0 ? Math.floor(streakNum) : 0,
+    };
   } catch {
-    return [];
+    return { suggestedAsks: [], autopilot: false, autopilotStreak: 0 };
   }
+}
+
+/** 同步不讀整包 meta，只取主持人寫好的摘要問句 */
+export async function readSessionSuggestedAsks(userId: string, sessionId: string): Promise<string[]> {
+  const extras = await readSessionSyncMetaExtras(userId, sessionId);
+  return extras.suggestedAsks;
 }
 
 /** 側欄刪除會議室（軟刪；列表不再顯示） */
@@ -1760,25 +1782,40 @@ export async function decideDispatchItems(
   sessionId: string,
   ids: string[],
   action: "dispatch" | "reject",
+  existingSession?: StrategySession | null,
 ): Promise<number> {
   await ensureTables();
-  const pending = (await listSessionDispatch(userId, sessionId, 200)).filter(
-    (d) => d.status === "pending" && ids.includes(d.id),
-  );
-  if (!pending.length) return 0;
+  const uniqueIds = [...new Set(ids.filter((x) => typeof x === "string" && x.length > 0))];
+  if (!uniqueIds.length) return 0;
   const ts = nowMs();
-  for (const d of pending) {
-    await db()
-      .prepare(
-        `UPDATE strategy_dispatch_items SET status = ?, dispatched_at = ? WHERE id = ? AND user_id = ?`,
-      )
-      .run(action === "dispatch" ? "dispatched" : "rejected", action === "dispatch" ? ts : null, d.id, userId);
-  }
+  const nextStatus = action === "dispatch" ? "dispatched" : "rejected";
+  const nextDispatchedAt = action === "dispatch" ? ts : null;
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  // 單一批量 UPDATE RETURNING，避免 N 筆 pending 造成 N 次序列 DB round-trip
+  const updated = (await db()
+    .prepare(
+      `UPDATE strategy_dispatch_items
+       SET status = ?, dispatched_at = ?
+       WHERE user_id = ? AND session_id = ? AND status = 'pending' AND id IN (${placeholders})
+       RETURNING id, instruction_json`,
+    )
+    .all(nextStatus, nextDispatchedAt, userId, sessionId, ...uniqueIds)) as {
+    id: string;
+    instruction_json: string;
+  }[];
+  if (!updated.length) return 0;
   if (action === "dispatch") {
-    const sess = await getStrategySession(userId, sessionId);
+    const instructions = updated.map((r) => {
+      try {
+        return JSON.parse(r.instruction_json) as unknown;
+      } catch {
+        return null;
+      }
+    });
+    const sess = existingSession ?? (await getStrategySession(userId, sessionId));
     if (sess) {
       await updateStrategySession(userId, sessionId, {
-        pendingInstructions: [...sess.pendingInstructions, ...pending.map((d) => d.instruction)],
+        pendingInstructions: [...sess.pendingInstructions, ...instructions],
       });
     } else {
       await touchSessionUpdatedAt(userId, sessionId);
@@ -1788,7 +1825,7 @@ export async function decideDispatchItems(
   } else {
     await touchSessionUpdatedAt(userId, sessionId);
   }
-  return pending.length;
+  return updated.length;
 }
 
 export async function countDispatchedItems(userId: string, sessionId: string): Promise<number> {

@@ -1,9 +1,10 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { authenticateStrategyReader } from "@/lib/platform-api-auth";
 import {
+  AUTOPILOT_MAX_STREAK,
   getSessionSyncMeta,
   getStrategySession,
-  readSessionSuggestedAsks,
+  readSessionSyncMetaExtras,
   listRunsForSessionBrief,
   listSessionDispatch,
   listSessionMessagesAfter,
@@ -67,7 +68,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     grown > 0 && grown <= 8 ? Math.min(8, Math.max(requested, grown + 1)) : requested;
   // 客戶端帶本機最新一則游標：補齊游標之後的全部新訊息，避免閒置回來新增太多時中間缺一段
   const after = url.searchParams.get("after");
-  const [page, gapFill, runs, reportRows, dispatch, suggestedAsks] = await Promise.all([
+  const [page, gapFill, runs, reportRows, dispatch, metaExtras] = await Promise.all([
     listSessionMessagesPage(auth.user.id, id, {
       limit: pageLimit,
       skipTotal: true,
@@ -76,7 +77,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     listRunsForSessionBrief(auth.user.id, id, 10),
     listSessionReports(auth.user.id, id, 30, { includeContent: false }),
     listSessionDispatch(auth.user.id, id, 50),
-    readSessionSuggestedAsks(auth.user.id, id),
+    readSessionSyncMetaExtras(auth.user.id, id),
   ]);
   let messages = page.messages;
   if (gapFill?.messages.length) {
@@ -108,7 +109,13 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
     nextCursor: page.nextCursor,
     messageTotal: page.total,
     workspaceMemoryNotes: meta.workspaceMemoryNotes,
-    session: { ...lightSession, suggestedAsks },
+    session: {
+      ...lightSession,
+      suggestedAsks: metaExtras.suggestedAsks,
+      autopilot: metaExtras.autopilot,
+      autopilotStreak: metaExtras.autopilotStreak,
+      autopilotMaxStreak: AUTOPILOT_MAX_STREAK,
+    },
     messages,
     gap,
     runs,

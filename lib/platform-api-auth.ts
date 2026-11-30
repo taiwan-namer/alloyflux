@@ -1,4 +1,11 @@
-import { findUserByApiKey, findUserByEmail, getSessionUser, isAdminEmail, type User } from "./auth";
+import {
+  findUserByApiKey,
+  findUserByEmail,
+  getSessionUser,
+  isAdminEmail,
+  requireSessionUserId,
+  type User,
+} from "./auth";
 
 /**
  * v1 API Key 驗證：
@@ -45,4 +52,24 @@ export async function authenticateStrategyActor(
 
 export async function authenticateStrategyReader(req: Request): Promise<{ user: User } | null> {
   return authenticateStrategyActor(req);
+}
+
+/**
+ * 輕量版驗證（僅需 userId）：網頁 Cookie 走純本地 HMAC 驗證（0 DB 查詢），
+ * Bearer sk_ 金鑰才查 DB。適合高頻互動（派送／Autopilot／切換設定）。
+ */
+export async function authenticateStrategyActorId(
+  req: Request,
+): Promise<{ userId: string; via: "api_key" | "session" } | null> {
+  const h = req.headers.get("authorization") || "";
+  if (/^Bearer\s+sk_/i.test(h)) {
+    const byKey = await authenticatePlatformApiKey(req);
+    if (byKey) return { userId: byKey.user.id, via: "api_key" };
+  }
+  try {
+    const userId = requireSessionUserId(req);
+    return { userId, via: "session" };
+  } catch {
+    return null;
+  }
 }

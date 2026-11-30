@@ -1,7 +1,8 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { isValidRunnerExecutor } from "@/lib/local-runner";
-import { authenticateStrategyActor, authenticateStrategyReader } from "@/lib/platform-api-auth";
+import { authenticateStrategyActorId, authenticateStrategyReader } from "@/lib/platform-api-auth";
 import {
+  AUTOPILOT_MAX_STREAK,
   applySessionPauseAction,
   getStrategySession,
   listRunsForSessionBrief,
@@ -112,6 +113,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const runnerModel =
     typeof session.meta?.runnerModel === "string" ? session.meta.runnerModel : "";
   const autopilot = Boolean(session.meta?.autopilot);
+  const autopilotStreak = Number(session.meta?.autopilotStreak || 0);
   return Response.json({
     session: {
       ...(threadOnly ? threadSession : session),
@@ -120,6 +122,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       runnerExecutor,
       runnerModel,
       autopilot,
+      autopilotStreak: Number.isFinite(autopilotStreak) && autopilotStreak > 0 ? Math.floor(autopilotStreak) : 0,
+      autopilotMaxStreak: AUTOPILOT_MAX_STREAK,
     },
     dossier: threadOnly
       ? { strategies: {}, findings: [], decisions: [], fPlan: null }
@@ -142,7 +146,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
 export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActor(req);
+  const auth = await authenticateStrategyActorId(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
   const body = (await req.json().catch(() => ({}))) as {
@@ -177,7 +181,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
         { status: 400 },
       );
     }
-    const cur = await getStrategySession(auth.user.id, id);
+    const cur = await getStrategySession(auth.userId, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
     const nextMeta: Record<string, unknown> = { ...cur.meta };
     if (body.runnerTargetDir !== undefined) {
@@ -195,7 +199,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
       nextMeta.autopilotStreak = 0;
       if (body.autopilot) patchPatch.autoDispatch = true;
     }
-    const ok = await updateStrategySession(auth.user.id, id, patchPatch);
+    const ok = await updateStrategySession(auth.userId, id, patchPatch);
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
     return Response.json({
       session: {
@@ -209,28 +213,30 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
           : "cursor",
         runnerModel: typeof nextMeta.runnerModel === "string" ? nextMeta.runnerModel : "",
         autopilot: Boolean(nextMeta.autopilot),
+        autopilotStreak: Number(nextMeta.autopilotStreak || 0),
+        autopilotMaxStreak: AUTOPILOT_MAX_STREAK,
       },
     });
   }
 
   if (body.mode !== undefined) {
-    const cur = await getStrategySession(auth.user.id, id);
+    const cur = await getStrategySession(auth.userId, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
-    const ok = await updateStrategySession(auth.user.id, id, { meta: { ...cur.meta, mode: "classic" } });
+    const ok = await updateStrategySession(auth.userId, id, { meta: { ...cur.meta, mode: "classic" } });
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
-    return Response.json({ session: await getStrategySession(auth.user.id, id), mode: "classic" });
+    return Response.json({ session: await getStrategySession(auth.userId, id), mode: "classic" });
   }
 
   if (body.ledger !== undefined) {
     const checked = validateLedgerInput(body.ledger);
     if (!checked.ok) return Response.json({ error: checked.error }, { status: 400 });
-    const cur = await getStrategySession(auth.user.id, id);
+    const cur = await getStrategySession(auth.userId, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
-    const ok = await updateStrategySession(auth.user.id, id, {
+    const ok = await updateStrategySession(auth.userId, id, {
       meta: { ...cur.meta, ledger: checked.ledger },
     });
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
-    const session = await getStrategySession(auth.user.id, id);
+    const session = await getStrategySession(auth.userId, id);
     return Response.json({
       session,
       ledger: checked.ledger,
@@ -253,7 +259,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
       );
     }
     const pauseResult = await applySessionPauseAction(
-      auth.user.id,
+      auth.userId,
       id,
       body.pauseAction as PauseAction,
     );
@@ -295,9 +301,9 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
           models: modelsPatch?.ok ? modelsPatch.models : undefined,
           templateId: typeof body.templateId === "string" ? body.templateId : undefined,
         };
-  const ok = await updateStrategySession(auth.user.id, id, patch);
+  const ok = await updateStrategySession(auth.userId, id, patch);
   if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
-  const session = await getStrategySession(auth.user.id, id);
+  const session = await getStrategySession(auth.userId, id);
   return Response.json({ session });
 }
 
@@ -305,10 +311,10 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
 export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActor(req);
+  const auth = await authenticateStrategyActorId(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
-  const ok = await softDeleteStrategySession(auth.user.id, id);
+  const ok = await softDeleteStrategySession(auth.userId, id);
   if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
   return Response.json({ ok: true });
 }

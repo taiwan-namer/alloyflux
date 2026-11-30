@@ -127,6 +127,8 @@ export interface StrategySessionBrief {
   runnerExecutor?: RunnerExecutorId;
   runnerModel?: string;
   autopilot?: boolean;
+  autopilotStreak?: number;
+  autopilotMaxStreak?: number;
   updatedAt: number;
 }
 

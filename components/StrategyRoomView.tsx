@@ -86,7 +86,7 @@ export type StrategyRoomViewProps = {
   onRefreshWallet: () => void;
   onStreamingChange: (streaming: boolean) => void;
   onDecideDispatch: (action: "dispatch" | "reject", overrideIds?: string[]) => void;
-  onToggleAutoDispatch: (next: boolean) => void;
+  onToggleAutoDispatch: (next: boolean, opts?: { localOnly?: boolean }) => void;
   onSaveMemory: () => void;
   onPauseAction: (action: PauseAction) => void;
   onMarkDispatchDone: (dispatchId: string) => void;
@@ -485,29 +485,38 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   }
 
   async function toggleAutopilot(next: boolean) {
+    const prev = autopilot;
+    const prevAutoDispatch = detail.session.autoDispatch;
+    // 樂觀更新：點擊瞬間立刻切換＋提示，背景單次 PATCH 同時寫入 autopilot 與 autoDispatch
     setAutopilot(next);
-    setRunnerSaving(true);
+    if (next && prevAutoDispatch === false) {
+      onToggleAutoDispatch(true, { localOnly: true });
+    }
+    setToast({
+      key: Date.now(),
+      text: next
+        ? `🚀 已開啟 Autopilot：本機回報後主導將自動驗收並推進下一項（上限 ${detail.session.autopilotMaxStreak ?? 50} 輪）`
+        : "已關閉 Autopilot 自動連續推進",
+    });
     try {
       const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ autopilot: next }),
       });
-      if (res.ok) {
-        if (next && detail.session.autoDispatch === false) {
-          onToggleAutoDispatch(true);
+      if (!res.ok) {
+        setAutopilot(prev);
+        if (next && prevAutoDispatch === false) {
+          onToggleAutoDispatch(false, { localOnly: true });
         }
-        setToast({
-          key: Date.now(),
-          text: next
-            ? "🚀 已開啟 Autopilot：本機回報後主導將自動驗收並推進下一項（上限 20 輪）"
-            : "已關閉 Autopilot 自動連續推進",
-        });
+        setToast({ key: Date.now(), text: "切換 Autopilot 失敗，請重試" });
       }
     } catch {
-      /* ignore */
-    } finally {
-      setRunnerSaving(false);
+      setAutopilot(prev);
+      if (next && prevAutoDispatch === false) {
+        onToggleAutoDispatch(false, { localOnly: true });
+      }
+      setToast({ key: Date.now(), text: "切換 Autopilot 失敗，請檢查網路" });
     }
   }
   /** generating：串流接收中；committing 保留相容（#9 後收尾改背景，不再擋輸入／送出） */
@@ -585,6 +594,9 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const paused = pauseState !== "none";
   const pending = detail.dispatch.filter((d) => d.status === "pending");
   const dispatchedCount = detail.dispatch.filter((d) => d.status === "dispatched").length;
+  const autopilotStreak = detail.session.autopilotStreak ?? 0;
+  const autopilotMaxStreak = detail.session.autopilotMaxStreak ?? 50;
+  const autopilotHitCap = autopilot && autopilotStreak >= autopilotMaxStreak;
   const sessionId = detail.session.id;
 
   const fallbackTemplateId =
@@ -2196,6 +2208,26 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             </div>
           ) : null}
 
+          {autopilotHitCap && !streaming && dispatchedCount === 0 ? (
+            <div className="strategy-pending-banner" role="status" aria-live="polite">
+              <div className="strategy-pending-banner-text">
+                <strong>🛑 Autopilot 已連續推進滿 {autopilotMaxStreak} 輪安全上限，暫停自動派工</strong>
+                <span className="muted">
+                  主導已彙總目前進度等你確認；點右側按鈕將歸零計數並立刻繼續推進。
+                </span>
+              </div>
+              <div className="strategy-pending-banner-actions">
+                <button
+                  type="button"
+                  disabled={paused || busy || detail.session.status === "closed"}
+                  onClick={() => void sendStream("繼續")}
+                >
+                  ▶ 繼續再跑 {autopilotMaxStreak} 輪
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           {pending.length > 0 ? (
             <div className="strategy-pending-banner" role="region" aria-label="待批准指令">
               <div className="strategy-pending-banner-text">
@@ -2345,10 +2377,12 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                 <input
                   type="checkbox"
                   checked={autopilot}
-                  disabled={runnerSaving}
                   onChange={(e) => void toggleAutopilot(e.target.checked)}
                 />
-                <span>🚀 Autopilot 自動連續推進（驗收後自動接下一項，上限 20 輪）</span>
+                <span>
+                  🚀 Autopilot 自動連續推進（上限 {autopilotMaxStreak} 輪
+                  {autopilot && autopilotStreak > 0 ? `｜目前 ${autopilotStreak}/${autopilotMaxStreak}` : ""}）
+                </span>
               </label>
             </div>
 

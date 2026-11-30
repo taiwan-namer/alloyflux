@@ -832,12 +832,13 @@ export interface UserApiKeyPublic {
   label: string;
   keyHint: string;
   createdAt: number;
+  apiKey?: string;
 }
 
 export async function listUserApiKeys(userId: string): Promise<UserApiKeyPublic[]> {
   return (await db()
     .prepare(
-      `SELECT id, label, key_hint AS "keyHint", created_at AS "createdAt"
+      `SELECT id, label, key_hint AS "keyHint", created_at AS "createdAt", api_key AS "apiKey"
        FROM user_api_keys WHERE user_id = ? ORDER BY created_at DESC`,
     )
     .all(userId)) as unknown as UserApiKeyPublic[];
