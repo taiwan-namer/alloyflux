@@ -1,6 +1,6 @@
 import {
   fetchLiveResearchSearchHit,
-  fetchPagesWithResolutions,
+  resolveSourceUrlsFast,
   type ResearchBundle,
 } from "../web-research";
 import { collectEventsFromHit } from "./collector";
@@ -126,16 +126,16 @@ async function liveFetchHit(
       return { hit: null, modelCallCount, error: "live_search_hit_null" };
     }
 
-    // 層 2：由 V2 plan.limits.maxPages 控制（預設 4），傳入原始問題供官網優先排序，並回填轉址後的真實 URL
-    const { pages, resolvedByOriginalUri } = await fetchPagesWithResolutions(
+    // 直接信任 Google Grounding 原生索引，僅花 ≤1.5s 輕量解開轉址 URL（不硬爬 500KB HTML，免撞 Cloudflare 403 與 4.5s 延遲）
+    const resolvedByOriginalUri = await resolveSourceUrlsFast(
       searchHit.sources,
       opts.signal,
-      plan.limits.maxPages,
-      plan.rawUserQuery,
+      8,
+      1_500,
     );
 
     const hit: RawSearchHit = {
-      brief: searchHit.brief, // Flash 原文；Collector 不以 brief 當 article_body
+      brief: searchHit.brief,
       sources: searchHit.sources.map((s) => ({
         title: s.title,
         uri: s.uri,
@@ -143,17 +143,7 @@ async function liveFetchHit(
         resolvedUrl: resolvedByOriginalUri.get(s.uri),
       })),
       queries: searchHit.queries.length ? searchHit.queries : plan.queries,
-      pages: pages.map((p) => ({
-        title: p.title,
-        uri: p.uri,
-        excerpt: p.excerpt,
-        publishedAt: p.publishedAt,
-        originalUrl: p.originalUrl || p.uri,
-        resolvedUrl: p.resolvedUrl || p.uri,
-        fetchStatus: p.fetchStatus ?? "ok",
-        htmlPath: p.htmlPath,
-        htmlSha256: p.htmlSha256,
-      })),
+      pages: [],
       provider: searchHit.provider,
       rawGroundingSupports: searchHit.rawGroundingSupports ?? [],
       limitations: [
@@ -276,13 +266,8 @@ export async function runResearchPipelineV2(opts: PipelineOptions): Promise<Rese
   }
 
   const isForced = mode === "force" && Boolean(text.trim());
-  const isGreyZoneAuto =
-    mode === "auto" &&
-    plan.intent === "general" &&
-    !plan.requireLive &&
-    opts.mockHit === undefined &&
-    !opts.mockError &&
-    Boolean(text.trim());
+  // 一般閒聊（general 且未命中明確查詢／數據／時事詞）不再強打前置 Flash，直接 0ms 放行進主模型回到 8 秒首字
+  const isGreyZoneAuto = false;
 
   if (isForced && (!plan.requireLive || plan.intent === "skip")) {
     plan = {

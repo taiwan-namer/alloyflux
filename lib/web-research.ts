@@ -44,6 +44,7 @@ const SEARCH_SYSTEM = [
   "優先官方文件／新聞室、法院公開卷宗（CourtListener／Justia 等）、產品官方 Docs／Pricing／ToS、路透／美聯社／BBC／大型報紙；不要把維基百科、YouTube、網站導覽當主要依據。",
   "若使用者明確要求上網、搜尋、爬文、查一下、查詢、找看看、找全文——一律必須搜尋，禁止回覆 NO_SEARCH。",
   "【跨語言一手查證】若問題涉及美國、國外或全球的社會現象、統計調查、產業／回收／維修業者規模、企業數據或政府統計，必須主動搭配精準英文關鍵字（例如 survey / statistics / recycling volume / EPA / company name）用 Google Search 抓一手英文數據與具體業者數字，勿只搜中文。",
+  "【推估／產業／業者查詢雙軌檢索法】當使用者詢問某產業／零件拆解／回收／維修業者或希望藉此推估某現象規模時，禁止只搜籠統的大類詞（如只搜一般 e-waste recycling）；必須在同一次 Google Search 中同時檢索兩條軌道：1) 專營代表性企業名稱與具體營運量（例如查電視零件拆解商時，必搜 `broken screen TV parts recycler dismantler salvage company weekly annual volume` 找出如 ShopJimmy、TV ChopShop 等具名業者之週／年拆解台數或零件庫存數）；2) 全國官方基數與第三方民調比例（如 EPA 回收噸數、Sportsbook Review 等民調百分比與樣本數），將具名企業數字與官方基數一併精煉列出。",
   "若純屬閒聊、創作、程式除錯、且與外部事實完全無關——只回覆一行：NO_SEARCH",
   "不要空泛推論，不要編造；若屬不公開商業機密（如內部 B2B 合約）查無公開來源，請明確標註無公開來源。",
 ].join("\n");
@@ -460,7 +461,61 @@ export async function fetchPageExcerpt(
   };
 }
 
-/** 層 2 網頁抓取總時間預算（ms）：湊滿 limit 篇有效正文會更早立刻收工，超時僅止損卡住的慢站 */
+/**
+ * 輕量快速解開 Google grounding 轉址 URL（只讀 3xx Location 標頭，不下載 500KB HTML，不被 Cloudflare 403 卡住）。
+ * 1.5 秒總時間預算內能解多少算多少，直接省掉層 2 硬爬網頁的 4.5 秒延遲。
+ */
+export async function resolveSourceUrlsFast(
+  sources: ResearchSource[],
+  signal?: AbortSignal,
+  maxUrls = 8,
+  budgetMs = 1_500,
+): Promise<Map<string, string>> {
+  const resolvedByOriginalUri = new Map<string, string>();
+  const redirects = sources
+    .filter((s) => s.uri && GOOGLE_REDIRECT_HOST_RE.test(hostnameOf(s.uri)))
+    .slice(0, maxUrls);
+  if (!redirects.length) return resolvedByOriginalUri;
+
+  const { validatePublicHttpsUrl } = await import("./research-v2/ssrf");
+  const ctrl = new AbortController();
+  const onParentAbort = () => ctrl.abort();
+  if (signal?.aborted) ctrl.abort();
+  else signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(), budgetMs);
+
+  await Promise.allSettled(
+    redirects.map(async (s) => {
+      const check = await validatePublicHttpsUrl(s.uri);
+      if (!check.ok) return;
+      const res = await fetch(check.url.toString(), {
+        method: "GET",
+        redirect: "manual",
+        signal: ctrl.signal,
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; AlloyFluxBot/1.0)" },
+      });
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      const loc = res.headers.get("location")?.trim();
+      if (!loc) return;
+      const target = new URL(loc, check.url).toString();
+      if (/^https:\/\//i.test(target) && !GOOGLE_REDIRECT_HOST_RE.test(hostnameOf(target))) {
+        const targetCheck = await validatePublicHttpsUrl(target);
+        if (targetCheck.ok) {
+          resolvedByOriginalUri.set(s.uri, cleanSourceUrl(target));
+        }
+      }
+    }),
+  );
+
+  clearTimeout(timer);
+  signal?.removeEventListener("abort", onParentAbort);
+  return resolvedByOriginalUri;
+}
+
 const PAGE_FETCH_BATCH_BUDGET_MS = 4_500;
 
 export async function fetchPagesWithResolutions(
@@ -625,7 +680,7 @@ async function searchViaAntigravity(
       sessionId: `-${Math.floor(Math.random() * 9_000_000_000_000)}`,
       systemInstruction: { role: "user", parts: [{ text: SEARCH_SYSTEM }] },
       contents: [{ role: "user", parts: [{ text: query.slice(0, 4000) }] }],
-      generationConfig: { maxOutputTokens: 1200 },
+      generationConfig: { maxOutputTokens: 1600 },
       tools: [{ googleSearch: {} }],
     },
   };

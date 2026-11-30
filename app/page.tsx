@@ -388,6 +388,8 @@ interface Message {
   role: "user" | "assistant";
   content: string;
   createdAt?: number;
+  /** 即時處理階段提示（如 🔍 Google 檢索中／🧠 整理回覆中） */
+  stageLabel?: string;
   /** 模型內部思考過程（可摺疊顯示） */
   thinking?: string;
   model?: string | null;
@@ -784,10 +786,10 @@ function parseTableRow(line: string): string[] {
   return trimmed.split("|").map((c) => c.trim());
 }
 
-function ThinkingIndicator() {
+function ThinkingIndicator({ label }: { label?: string }) {
   return (
     <div className="thinking" aria-live="polite" aria-label="AI 回應中">
-      <span className="thinking-label">回應中</span>
+      <span className="thinking-label">{label || "回應中"}</span>
       <span className="thinking-dots" aria-hidden>
         <i />
         <i />
@@ -886,10 +888,12 @@ function splitStableText(body: string, streaming: boolean): { stable: string; ta
 function LightMarkdown({
   content,
   thinking,
+  thinkingLabel,
   streaming,
 }: {
   content: string;
   thinking?: boolean;
+  thinkingLabel?: string;
   streaming?: boolean;
 }) {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
@@ -1045,7 +1049,7 @@ function LightMarkdown({
   }
 
   if (!content) {
-    return thinking ? <ThinkingIndicator /> : null;
+    return thinking ? <ThinkingIndicator label={thinkingLabel} /> : null;
   }
 
   return (
@@ -1805,15 +1809,41 @@ export default function ChatPage() {
     return next;
   }, []);
   const refreshModels = useCallback(async () => {
-    const list = (await (await fetch("/api/models", { cache: "no-store" })).json()) as ModelOption[];
-    setModels(list);
-    setFamilyId((cur) => {
-      if (cur === AUTO_FAMILY_ID) return cur;
-      const families = [...new Set(list.map((m) => m.familyId))];
-      if (families.includes(cur) && list.some((m) => m.familyId === cur && m.available)) return cur;
-      const first = list.find((m) => m.available);
-      return first?.familyId ?? cur;
-    });
+    try {
+      const res = await fetch("/api/models", { cache: "no-store" });
+      if (!res.ok) return;
+      const list = (await res.json()) as ModelOption[];
+      if (!Array.isArray(list) || !list.length) return;
+      setModels(list);
+      try {
+        window.localStorage.setItem("af_models_cache_v1", JSON.stringify(list));
+      } catch {
+        /* ignore storage quota */
+      }
+      setFamilyId((cur) => {
+        if (cur === AUTO_FAMILY_ID) return cur;
+        const families = [...new Set(list.map((m) => m.familyId))];
+        if (families.includes(cur) && list.some((m) => m.familyId === cur && m.available)) return cur;
+        const first = list.find((m) => m.available);
+        return first?.familyId ?? cur;
+      });
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  // 首頁 0ms 秒出模型清單：掛載瞬間先從 localStorage 快取填入，背景再靜默對齊最新狀態
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem("af_models_cache_v1");
+      if (!raw) return;
+      const cached = JSON.parse(raw) as ModelOption[];
+      if (Array.isArray(cached) && cached.length > 0) {
+        setModels((cur) => (cur.length > 0 ? cur : cached));
+      }
+    } catch {
+      /* ignore */
+    }
   }, []);
 
   const refreshStrategyTemplates = useCallback(async () => {
@@ -3679,6 +3709,9 @@ export default function ChatPage() {
               ...m,
               notices: [...(m.notices ?? []), `${ev.from} 滿載或受限（${ev.reason}），已自動無縫接力下一個帳號`],
             }));
+          if (ev.type === "stage" && typeof ev.label === "string") {
+            patch((m) => ({ ...m, stageLabel: ev.label }));
+          }
           if (ev.type === "thinking") thinkingTw.push(ev.text);
           if (ev.type === "text") {
             hadAssistantText = true;
@@ -4380,6 +4413,7 @@ export default function ChatPage() {
                       <LightMarkdown
                         content={m.content}
                         thinking={!m.content && !m.error && isStreaming}
+                        thinkingLabel={m.stageLabel}
                         streaming={isStreaming}
                       />
                       {isStreaming && m.content && brand !== "grok" ? (

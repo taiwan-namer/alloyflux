@@ -46,6 +46,9 @@ export type RouteChatOptions = {
   cacheAffinityId?: string;
   /** 聯網查證模式：auto（預設：快篩＋灰色地帶交 Flash）、force（強制聯網）、off（關閉聯網） */
   webSearchMode?: WebSearchMode;
+  /** 若呼叫端（如 /api/chat）已與 DB 記憶平行完成查證，直接傳入免重跑 */
+  preparedResearch?: ResearchVerdict | null;
+  hasPreparedResearch?: boolean;
 };
 
 function skippedResearchVerdict(): ResearchVerdict {
@@ -126,6 +129,7 @@ async function explainEmptySupply(model: ModelInfo): Promise<string> {
 }
 
 export type GatewayEvent =
+  | { type: "stage"; label: string }
   | { type: "source"; sourceId: string; label: string; kind: Source["kind"] }
   | { type: "failover"; from: string; reason: string }
   | { type: "text"; text: string }
@@ -262,7 +266,9 @@ export async function* routeChat(
   const researchQuery = options?.researchQuery;
   const webSearchMode: WebSearchMode = options?.webSearchMode ?? "auto";
   let prepared: ResearchVerdict | null = null;
-  if (webSearchMode === "off") {
+  if (options?.hasPreparedResearch) {
+    prepared = options.preparedResearch ?? null;
+  } else if (webSearchMode === "off") {
     prepared = skippedResearchVerdict();
   } else if (researchQuery !== undefined) {
     const q = researchQuery.trim();
@@ -276,7 +282,7 @@ export async function* routeChat(
       : null;
     prepared ??= skippedResearchVerdict();
   } else if (webSearchMode === "force" || modelNeedsPlatformResearch(model)) {
-    yield { type: "thinking", text: "🔍 正在評估並檢索即時資料…\n" };
+    yield { type: "stage", label: "🔍 Google 檢索一手數據中" };
     prepared = await preparePlatformResearch({
       messages: upstreamMessages.map((m) => ({ role: m.role, content: m.content })),
       supplyPath,
@@ -284,13 +290,12 @@ export async function* routeChat(
       webSearchMode,
     });
     if (prepared?.status === "ok" || prepared?.status === "partial") {
-      const qPreview = prepared.webSearchQueries?.slice(0, 2).join(" · ");
       yield {
-        type: "thinking",
-        text: qPreview
-          ? `✅ 已取得 ${prepared.sources.length} 筆來源（${qPreview}），交由主模型整理中…\n`
-          : `✅ 已取得 ${prepared.sources.length} 筆來源，交由主模型整理中…\n`,
+        type: "stage",
+        label: `✅ 已取得 ${prepared.sources.length} 筆來源，整理回覆中`,
       };
+    } else {
+      yield { type: "stage", label: "🧠 思考與撰寫回覆中" };
     }
   }
 

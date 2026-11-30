@@ -1,6 +1,12 @@
 import { after } from "next/server";
 import { findModel, type ModelInfo } from "@/lib/models";
 import { routeChat } from "@/lib/gateway";
+import {
+  modelNeedsPlatformResearch,
+  planResearch,
+  preparePlatformResearch,
+  resolveResearchUserText,
+} from "@/lib/research-v2";
 import { AUTO_MODEL_ID, applyDeepThink, resolveAutoModel, type AutoDecision } from "@/lib/auto-router";
 import { isAbortError, ModelNotInCatalogError, type ChatImage, type ChatMessage } from "@/lib/providers";
 import {
@@ -221,35 +227,76 @@ export async function POST(req: Request) {
         };
         announceAuto();
 
-        // 先寫入本輪語氣／事實記憶，再組裝注入（避免本輪 style 趕不上注入）
-        try {
-          await applyPersonaFromUserMessage({
-            userId: sessionUser ? userId : null,
-            conversationId: convId,
-            content: upstreamContent,
-            sourceMessageId: userMsgId,
-          });
-        } catch (memErr) {
-          console.warn("[chat] persona remember failed", memErr instanceof Error ? memErr.message : memErr);
+        // 平行執行「DB 記憶／語氣／狀態筆記」與「Google 聯網查證」（省掉 3~4 秒串行等待）
+        const chatTurns = history.map((m) => ({ role: m.role, content: m.content }));
+        const quickPlan =
+          webSearchMode === "off"
+            ? null
+            : planResearch({ text: resolveResearchUserText(chatTurns) });
+        const shouldRunSearch =
+          webSearchMode !== "off" &&
+          (webSearchMode === "force" ||
+            (modelNeedsPlatformResearch(model) && Boolean(quickPlan?.requireLive)));
+
+        send({
+          type: "stage",
+          label: shouldRunSearch ? "🔍 Google 檢索一手數據中" : "🧠 思考與撰寫回覆中",
+        });
+
+        const loadDbContexts = async () => {
+          try {
+            await applyPersonaFromUserMessage({
+              userId: sessionUser ? userId : null,
+              conversationId: convId,
+              content: upstreamContent,
+              sourceMessageId: userMsgId,
+            });
+          } catch (memErr) {
+            console.warn("[chat] persona remember failed", memErr instanceof Error ? memErr.message : memErr);
+          }
+          return Promise.all([
+            sessionUser ? buildUserMemoryContext(userId, convId).then((s) => s || "") : Promise.resolve(""),
+            buildStyleOverrideContext(sessionUser ? userId : null, convId),
+            buildConversationStateContext(convId),
+            workspaceId
+              ? buildWorkspaceBrief(userId, workspaceId)
+                  .then((r) =>
+                    r.text
+                      ? `【使用者附加的策略主體：以下是主體共用記憶與各會議室的最新摘要，回答相關問題時以此為準】\n${r.text}`
+                      : "",
+                  )
+                  .catch((e) => {
+                    console.warn("[chat] workspace brief failed", e instanceof Error ? e.message : e);
+                    return "";
+                  })
+              : Promise.resolve(""),
+          ]);
+        };
+
+        const [[userMemoryCtx, styleOverrideCtx, stateNoteCtx, workspaceCtx], preparedResearch] =
+          await Promise.all([
+            loadDbContexts(),
+            shouldRunSearch
+              ? preparePlatformResearch({
+                  messages: chatTurns,
+                  supplyPath: "local",
+                  signal: req.signal,
+                  webSearchMode,
+                }).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+
+        if (shouldRunSearch) {
+          if (preparedResearch?.status === "ok" || preparedResearch?.status === "partial") {
+            send({
+              type: "stage",
+              label: `✅ 已取得 ${preparedResearch.sources.length} 筆來源，整理回覆中`,
+            });
+          } else {
+            send({ type: "stage", label: "🧠 思考與撰寫回覆中" });
+          }
         }
 
-        const [userMemoryCtx, styleOverrideCtx, stateNoteCtx, workspaceCtx] = await Promise.all([
-          sessionUser ? buildUserMemoryContext(userId, convId).then((s) => s || "") : Promise.resolve(""),
-          buildStyleOverrideContext(sessionUser ? userId : null, convId),
-          buildConversationStateContext(convId),
-          workspaceId
-            ? buildWorkspaceBrief(userId, workspaceId)
-                .then((r) =>
-                  r.text
-                    ? `【使用者附加的策略主體：以下是主體共用記憶與各會議室的最新摘要，回答相關問題時以此為準】\n${r.text}`
-                    : "",
-                )
-                .catch((e) => {
-                  console.warn("[chat] workspace brief failed", e instanceof Error ? e.message : e);
-                  return "";
-                })
-            : Promise.resolve(""),
-        ]);
         // 事實／狀態／同串回溯 → 非當前指令；語氣 → 獨立 styleOverride 通道
         const extraSystemContext =
           [stateNoteCtx, recallCtx, userMemoryCtx, workspaceCtx].filter((s) => s.trim()).join("\n\n") || undefined;
@@ -271,7 +318,12 @@ export async function POST(req: Request) {
                 extraSystemContext,
                 undefined,
                 styleOverrideContext,
-                { cacheAffinityId: convId!, webSearchMode },
+                {
+                  cacheAffinityId: convId!,
+                  webSearchMode,
+                  hasPreparedResearch: webSearchMode === "off" ? false : true,
+                  preparedResearch,
+                },
               )) {
                 if (ev.type === "text" || ev.type === "thinking") streamed = true;
                 if (ev.type === "text") answer += ev.text;
