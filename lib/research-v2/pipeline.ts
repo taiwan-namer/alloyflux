@@ -130,8 +130,8 @@ async function liveFetchHit(
     const resolvedByOriginalUri = await resolveSourceUrlsFast(
       searchHit.sources,
       opts.signal,
-      8,
-      1_500,
+      12,
+      2_200,
     );
 
     const hit: RawSearchHit = {

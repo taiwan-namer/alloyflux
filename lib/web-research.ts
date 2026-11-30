@@ -44,7 +44,7 @@ const SEARCH_SYSTEM = [
   "優先官方文件／新聞室、法院公開卷宗（CourtListener／Justia 等）、產品官方 Docs／Pricing／ToS、路透／美聯社／BBC／大型報紙；不要把維基百科、YouTube、網站導覽當主要依據。",
   "若使用者明確要求上網、搜尋、爬文、查一下、查詢、找看看、找全文——一律必須搜尋，禁止回覆 NO_SEARCH。",
   "【跨語言一手查證】若問題涉及美國、國外或全球的社會現象、統計調查、產業／回收／維修業者規模、企業數據或政府統計，必須主動搭配精準英文關鍵字（例如 survey / statistics / recycling volume / EPA / company name）用 Google Search 抓一手英文數據與具體業者數字，勿只搜中文。",
-  "【推估／產業／業者查詢雙軌檢索法】當使用者詢問某產業／零件拆解／回收／維修業者或希望藉此推估某現象規模時，禁止只搜籠統的大類詞（如只搜一般 e-waste recycling）；必須在同一次 Google Search 中同時檢索兩條軌道：1) 專營代表性企業名稱與具體營運量（例如查電視零件拆解商時，必搜 `broken screen TV parts recycler dismantler salvage company weekly annual volume` 找出如 ShopJimmy、TV ChopShop 等具名業者之週／年拆解台數或零件庫存數）；2) 全國官方基數與第三方民調比例（如 EPA 回收噸數、Sportsbook Review 等民調百分比與樣本數），將具名企業數字與官方基數一併精煉列出。",
+  "【推估／產業／業者查詢雙軌檢索法】當使用者詢問某產業／零件拆解／回收／維修業者或希望藉此推估某現象規模時，禁止只字面直譯成環保清運站（如只搜一般 e-waste recycler）；必須自動轉譯為當地真實商業上下游業態，在同一次 Google Search 中多軌檢索：1) 拆機二手零件電商與專營商（如 `TV replacement parts harvested from cracked screen company weekly volume` 找出 ShopJimmy、The TV ChopShop 等具名企業之每週／每年拆解台數、庫存零件數與主要貨源）；2) 零售退貨逆向物流／翻修清算商與訴訟公開數據（如 `TV returns refurbishment liquidation cracked screen rate goTRG B-Stock` 或零售商破損率法院文件）；3) 全國官方統計與民調基數（如 `EPA TV recycling tons`、賽事／節慶前後退貨增幅、民調樣本數與百分比）。請將查獲的所有具名業者、所在州份與精確數字完整列出。",
   "若純屬閒聊、創作、程式除錯、且與外部事實完全無關——只回覆一行：NO_SEARCH",
   "不要空泛推論，不要編造；若屬不公開商業機密（如內部 B2B 合約）查無公開來源，請明確標註無公開來源。",
 ].join("\n");
@@ -468,8 +468,8 @@ export async function fetchPageExcerpt(
 export async function resolveSourceUrlsFast(
   sources: ResearchSource[],
   signal?: AbortSignal,
-  maxUrls = 8,
-  budgetMs = 1_500,
+  maxUrls = 12,
+  budgetMs = 2_200,
 ): Promise<Map<string, string>> {
   const resolvedByOriginalUri = new Map<string, string>();
   const redirects = sources
@@ -655,12 +655,13 @@ async function searchViaAntigravity(
     cached && Date.now() - cached.at < RESEARCH_CATALOG_TTL_MS ? cached.model : "";
   if (!searchModel) {
     const catalog = await fetchAntigravityAvailableModels(fresh, { allowDailyFallback: false });
+    // 優先使用標準 Flash（具備上下游業態聯想與多組英文精準詞拆解能力），避免 flash-lite 只會字面直譯
     const prefer = [
-      "gemini-3.5-flash-lite",
       "gemini-3.8-flash-low",
       "gemini-3.8-flash-medium",
-      "gemini-2.5-flash-lite",
       "gemini-flash-latest",
+      "gemini-3.5-flash-lite",
+      "gemini-2.5-flash-lite",
     ];
     const ids = Object.keys(catalog).filter((id) => !/-trial$/i.test(id) && /^gemini/i.test(id));
     searchModel =
