@@ -30,6 +30,8 @@ const MAX_EVENTS = 8;
 
 const NEWSY_RE =
   /最新|今天|今日|近期|最近|消息|新聞|時事|新聞稿|頭條|快訊|breaking|news/i;
+const CURRENT_AFFAIRS_RE =
+  /最新|今天|今日|明天|明日|近期|最近|消息|新聞|時事|新聞稿|頭條|快訊|breaking|news|選舉|选举|開票|开票|幾席|几席|席次|當選|当选|落選|落选|九合一|得票|選情|选情|大選|大选|補選|补选|公投|罷免|罢免|股價|股价|行情|股市|天氣|天气|匯率|汇率|幾比幾|比分|戰績|战绩|奪冠|夺冠|賽果|赛果|賠率|赔率|賭盤|赌盘|誰贏|谁赢/i;
 const FACTCHECK_RE = /查證|是真的嗎|假訊息|謠言|辟谣|闢謠|真假/i;
 
 /** 使用者明確日期：2026-11-15、11/15、11月15日 */
@@ -103,7 +105,10 @@ export function detectIntent(text: string): ResearchIntent {
   // 明確即時／聯網需求 → 即使同時貼了文件也要 news／factcheck
   if (hasExplicitLiveDemand(instruction)) {
     if (FACTCHECK_RE.test(instruction)) return "factcheck";
-    // 判例／訴狀／全文／條款／運作機制等深度查證（且非詢問「今天／最新／近 N 天」時事）→ 走 factcheck，不硬套 7~14 天新聞窗與外交子題
+    // 非即時時事／選舉／股價的一般查詢（如產業業者、統計調查、判例、條款）→ 走 factcheck，不硬套 72 小時新聞窗與外交／軍事子題
+    if (!hasRecentWindowCue && !CURRENT_AFFAIRS_RE.test(instruction)) {
+      return "factcheck";
+    }
     if (!hasRecentWindowCue && hasDeepResearchDemand(instruction, { stripRemovedPaste })) {
       return "factcheck";
     }
@@ -139,7 +144,8 @@ export function detectIntent(text: string): ResearchIntent {
   }
   if (FACTCHECK_RE.test(instruction)) return "factcheck";
   if (deepDemand && !hasRecentWindowCue) return "factcheck";
-  if (NEWSY_RE.test(instruction) || needsWebResearch(instruction)) return "news";
+  if (NEWSY_RE.test(instruction) || CURRENT_AFFAIRS_RE.test(instruction)) return "news";
+  if (needsWebResearch(instruction)) return "factcheck";
   if (deepDemand) return "factcheck";
   if (shouldSkipLiveResearch(instruction)) return "skip";
   // 寒暄
@@ -222,7 +228,7 @@ function buildQueries(input: {
 
   if (intent === "factcheck" && !timeWindow && !userDateHint) {
     const queries = [
-      `${text}（優先官方原文、法院最新卷宗／docket、產品官方 Docs／Pricing／ToS、權威機構分析；排除農場內容與 YouTube）`,
+      `${text}（優先官方統計、調查報告、產業與業者一手數據、官方原文或權威媒體分析；若涉美國或國外議題請搭配精準英文關鍵字查證；排除農場內容與 YouTube）`,
     ];
     const anchors = extractFactcheckEnglishAnchors(text);
     if (anchors.length > 0) {

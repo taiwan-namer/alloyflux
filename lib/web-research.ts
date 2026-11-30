@@ -460,42 +460,70 @@ export async function fetchPageExcerpt(
   };
 }
 
+/** 層 2 網頁抓取總時間預算（ms）：湊滿 limit 篇有效正文會更早立刻收工，超時僅止損卡住的慢站 */
+const PAGE_FETCH_BATCH_BUDGET_MS = 4_500;
+
 export async function fetchPagesWithResolutions(
   sources: ResearchSource[],
   signal?: AbortSignal,
   limit = MAX_RESEARCH_PAGES,
   queryHint?: string,
 ): Promise<{ pages: ResearchPage[]; resolvedByOriginalUri: Map<string, string> }> {
-  // 多抓幾候補選：許多網站防爬或只回導覽殼，需跳過後再補，同時保留解開後的真實 URL
+  // 多抓幾候補選：許多網站防爬或只回導覽殼，湊滿 limit 篇有效正文立刻提早收工，不等其餘慢站超時
   const candidateLimit = Math.min(sources.length, Math.max(limit * 2 + 2, limit));
   const picked = pickSourcesDiverse(sources, candidateLimit, queryHint);
-  const settled = await Promise.allSettled(picked.map((s) => fetchPageExcerpt(s.uri, signal)));
   const pages: ResearchPage[] = [];
   const resolvedByOriginalUri = new Map<string, string>();
+  if (!picked.length) return { pages, resolvedByOriginalUri };
 
-  for (let i = 0; i < settled.length; i++) {
-    const r = settled[i];
-    if (r.status !== "fulfilled" || !r.value) continue;
-    const page = r.value;
-    const origUri = picked[i]!.uri;
-    const resolvedCandidate = page.resolvedUrl || page.uri;
-    if (
-      resolvedCandidate &&
-      /^https:\/\//i.test(resolvedCandidate) &&
-      !GOOGLE_REDIRECT_HOST_RE.test(hostnameOf(resolvedCandidate))
-    ) {
-      resolvedByOriginalUri.set(origUri, cleanSourceUrl(resolvedCandidate));
-    }
+  const batchCtrl = new AbortController();
+  const onParentAbort = () => batchCtrl.abort();
+  if (signal?.aborted) batchCtrl.abort();
+  else signal?.addEventListener("abort", onParentAbort, { once: true });
 
-    if (pages.length >= limit) continue;
-    // 僅收可用正文；SSRF／失敗頁不進入 pages（Collector 仍可由 grounding sources + resolvedUrl 建來源）
-    if (page.fetchStatus === "ok" && isUsablePageExcerpt(page.excerpt)) {
-      pages.push({
-        ...page,
-        title: page.title && page.title !== page.uri ? page.title : picked[i]!.title,
-      });
+  await new Promise<void>((resolve) => {
+    let remaining = picked.length;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      batchCtrl.abort();
+      resolve();
+    };
+    const timer = setTimeout(finish, PAGE_FETCH_BATCH_BUDGET_MS);
+
+    for (const s of picked) {
+      fetchPageExcerpt(s.uri, batchCtrl.signal)
+        .then((page) => {
+          if (!page) return;
+          const resolvedCandidate = page.resolvedUrl || page.uri;
+          if (
+            resolvedCandidate &&
+            /^https:\/\//i.test(resolvedCandidate) &&
+            !GOOGLE_REDIRECT_HOST_RE.test(hostnameOf(resolvedCandidate))
+          ) {
+            resolvedByOriginalUri.set(s.uri, cleanSourceUrl(resolvedCandidate));
+          }
+          if (pages.length < limit && page.fetchStatus === "ok" && isUsablePageExcerpt(page.excerpt)) {
+            pages.push({
+              ...page,
+              title: page.title && page.title !== page.uri ? page.title : s.title,
+            });
+            if (pages.length >= limit) finish();
+          }
+        })
+        .catch(() => {
+          /* ignore aborted/failed page */
+        })
+        .finally(() => {
+          remaining -= 1;
+          if (remaining <= 0) finish();
+        });
     }
-  }
+  });
+
+  signal?.removeEventListener("abort", onParentAbort);
   return { pages, resolvedByOriginalUri };
 }
 
