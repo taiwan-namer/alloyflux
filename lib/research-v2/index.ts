@@ -70,6 +70,7 @@ export { isResearchDebugEnabled, logResearchDebug } from "./debug";
 export {
   attachResearchToDone,
   modelNeedsPlatformResearch,
+  modelSupportsNativeWebSearch,
   mockGatewayWithResearch,
 } from "./gateway-contract";
 export {

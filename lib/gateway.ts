@@ -19,6 +19,7 @@ import {
   attachResearchToDone,
   gateEvidence,
   modelNeedsPlatformResearch,
+  modelSupportsNativeWebSearch,
   preparePlatformResearch,
   withPlatformResearchScope,
   type ResearchVerdict,
@@ -261,9 +262,19 @@ export async function* routeChat(
   const supplyPath = nodeAvailable || model.category === "node-agent" ? "node" : "local";
   const researchQuery = options?.researchQuery;
   const webSearchMode: WebSearchMode = options?.webSearchMode ?? "auto";
+  // 一般網頁聊天且模型支援上游原生多輪 web_search（ChatGPT Codex / Anthropic API）：
+  // 直接交給主模型自主多輪 tool calling，跳過前置單輪 Flash 搜尋（避免規則漏判與雙重上網）
+  const useNativeWebSearch =
+    webSearchMode !== "off" &&
+    !customSys &&
+    researchQuery === undefined &&
+    supplyPath === "local" &&
+    modelSupportsNativeWebSearch(model);
   let prepared: ResearchVerdict | null = null;
   if (webSearchMode === "off") {
     prepared = skippedResearchVerdict();
+  } else if (useNativeWebSearch) {
+    prepared = null;
   } else if (researchQuery !== undefined) {
     const q = researchQuery.trim();
     prepared = q
@@ -329,6 +340,7 @@ export async function* routeChat(
       prepared,
       styleCtx,
       cacheAffinityId,
+      useNativeWebSearch ? webSearchMode : "off",
     );
   }
 
@@ -345,6 +357,7 @@ async function* routeLocalCandidates(
   prepared: ResearchVerdict | null,
   styleCtx?: string,
   cacheAffinityId?: string,
+  nativeWebSearchMode: WebSearchMode = "off",
 ): AsyncGenerator<GatewayEvent> {
   // 混合水庫：含 oauth_sub；candidatesFor 已過濾 share_limit / cooldown／delegatedToNode
   const allCandidates = await candidatesFor(model);
@@ -390,6 +403,7 @@ async function* routeLocalCandidates(
         customSys,
         styleCtx,
         cacheAffinityId,
+        nativeWebSearchMode,
       )) {
         if (ev.type === "text" || ev.type === "thinking") {
           if (!started) {

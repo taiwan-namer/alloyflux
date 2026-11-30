@@ -1,6 +1,13 @@
 import type { ModelInfo } from "../models";
 import type { ResearchVerdict } from "./types";
 
+/** 模型是否支援上游原生多輪 web_search tool calling（不需前置單輪 Flash 搜尋） */
+export function modelSupportsNativeWebSearch(model: ModelInfo): boolean {
+  if (model.category === "chatgpt" || Boolean(model.codexId)) return true;
+  if (model.provider === "anthropic" && model.category === "claude-api") return true;
+  return false;
+}
+
 /** 與 providers 查證掛點對齊：僅這些路徑需要平台 Research */
 export function modelNeedsPlatformResearch(model: ModelInfo): boolean {
   if (model.codexId) return true;
