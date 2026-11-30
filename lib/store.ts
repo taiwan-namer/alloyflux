@@ -843,6 +843,14 @@ export async function listUserApiKeys(userId: string): Promise<UserApiKeyPublic[
     .all(userId)) as unknown as UserApiKeyPublic[];
 }
 
+/** 讀取使用者本人指定金鑰的完整密鑰（供網頁點選載入至本機啟動指令） */
+export async function getUserApiKeySecret(userId: string, keyId: string): Promise<string | null> {
+  const row = (await db()
+    .prepare("SELECT api_key FROM user_api_keys WHERE id = ? AND user_id = ?")
+    .get(keyId, userId)) as { api_key?: string } | undefined;
+  return row?.api_key ? String(row.api_key) : null;
+}
+
 export async function syncLegacyUserApiKey(
   userId: string,
   apiKey: string,

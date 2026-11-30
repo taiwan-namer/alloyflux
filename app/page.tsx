@@ -1493,6 +1493,9 @@ export default function ChatPage() {
   const [apiKeys, setApiKeys] = useState<ApiKeyRow[]>([]);
   const [apiKeyLabel, setApiKeyLabel] = useState("");
   const [freshApiKey, setFreshApiKey] = useState<string | null>(null);
+  const [selectedApiKeyId, setSelectedApiKeyId] = useState<string | null>(null);
+  const [revealedApiKeys, setRevealedApiKeys] = useState<Record<string, string>>({});
+  const [loadingApiKeyId, setLoadingApiKeyId] = useState<string | null>(null);
   const [runnerCustomRoot, setRunnerCustomRoot] = useState("");
   const [runnerPickedFolderName, setRunnerPickedFolderName] = useState("");
   const runnerDirInputRef = useRef<HTMLInputElement>(null);
@@ -3187,9 +3190,14 @@ export default function ChatPage() {
       } else if (data.key && typeof data.key === "object") {
         setApiKeys((prev) => [data.key, ...prev.filter((k) => k.id !== data.key.id)]);
       }
-      setFreshApiKey(String(data.apiKey ?? ""));
+      const newKeyStr = String(data.apiKey ?? "");
+      setFreshApiKey(newKeyStr);
+      if (data.key?.id && newKeyStr) {
+        setSelectedApiKeyId(data.key.id);
+        setRevealedApiKeys((prev) => ({ ...prev, [data.key.id]: newKeyStr }));
+      }
       setApiKeyLabel("");
-      setRedeemMsg("已新增金鑰，請立即複製保存（之後只會顯示末四碼）");
+      setRedeemMsg("已新增金鑰並自動填入下方啟動指令");
       if (data.apiKey && authUser) {
         setAuthUser({ ...authUser, apiKey: String(data.apiKey) });
       }
@@ -3197,6 +3205,33 @@ export default function ChatPage() {
       setRedeemMsg(e instanceof Error ? e.message : "新增金鑰失敗");
     } finally {
       setApiKeysBusy(false);
+    }
+  }
+
+  async function selectApiKeyForRunner(k: ApiKeyRow) {
+    const cached = revealedApiKeys[k.id];
+    if (cached) {
+      setSelectedApiKeyId(k.id);
+      setFreshApiKey(cached);
+      setRedeemMsg(`已載入「${k.label || "未命名"}」至下方啟動指令`);
+      return;
+    }
+    setLoadingApiKeyId(k.id);
+    try {
+      const res = await fetch(`/api/account/api-keys/${encodeURIComponent(k.id)}`, { cache: "no-store" });
+      const data = (await res.json().catch(() => ({}))) as { apiKey?: string; error?: string };
+      if (!res.ok || !data.apiKey) {
+        setRedeemMsg(data.error ?? "載入金鑰失敗");
+        return;
+      }
+      setRevealedApiKeys((prev) => ({ ...prev, [k.id]: data.apiKey! }));
+      setSelectedApiKeyId(k.id);
+      setFreshApiKey(data.apiKey);
+      setRedeemMsg(`已載入「${k.label || "未命名"}」至下方啟動指令`);
+    } catch {
+      setRedeemMsg("載入金鑰失敗，請稍後再試");
+    } finally {
+      setLoadingApiKeyId(null);
     }
   }
 
@@ -5169,36 +5204,63 @@ export default function ChatPage() {
                 <p className="muted" style={{ fontSize: 12 }}>尚無金鑰，請先新增一把。</p>
               ) : (
                 <ul style={{ listStyle: "none", padding: 0, margin: 0, display: "grid", gap: 8 }}>
-                  {apiKeys.map((k) => (
-                    <li
-                      key={k.id}
-                      className="row"
-                      style={{
-                        justifyContent: "space-between",
-                        gap: 8,
-                        padding: "8px 10px",
-                        border: "1px solid var(--border)",
-                        borderRadius: 8,
-                        background: "var(--panel-2)",
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 13, fontWeight: 600 }}>{k.label || "未命名"}</div>
-                        <div className="muted" style={{ fontSize: 12 }}>
-                          {k.keyHint} · {new Date(k.createdAt).toLocaleString("zh-TW")}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={apiKeysBusy}
-                        onClick={() => void revokeApiKey(k.id, k.keyHint)}
-                        title="刪除後立即失效"
+                  {apiKeys.map((k) => {
+                    const isSelected = selectedApiKeyId === k.id && Boolean(freshApiKey);
+                    const isLoading = loadingApiKeyId === k.id;
+                    return (
+                      <li
+                        key={k.id}
+                        className="row"
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => void selectApiKeyForRunner(k)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            void selectApiKeyForRunner(k);
+                          }
+                        }}
+                        title="點擊自動載入此金鑰至下方本機啟動指令"
+                        style={{
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "8px 10px",
+                          border: isSelected ? "1px solid rgba(52, 211, 153, 0.75)" : "1px solid var(--border)",
+                          borderRadius: 8,
+                          background: isSelected ? "rgba(16, 185, 129, 0.1)" : "var(--panel-2)",
+                          flexWrap: "wrap",
+                          cursor: "pointer",
+                        }}
                       >
-                        🗑 刪除
-                      </button>
-                    </li>
-                  ))}
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                            <span>{k.label || "未命名"}</span>
+                            {isLoading ? (
+                              <span className="muted" style={{ fontSize: 11, fontWeight: 400 }}>載入中…</span>
+                            ) : isSelected ? (
+                              <span style={{ fontSize: 11, color: "#86efac", fontWeight: 600 }}>✅ 已載入下方</span>
+                            ) : (
+                              <span className="muted" style={{ fontSize: 11, fontWeight: 400 }}>點此載入</span>
+                            )}
+                          </div>
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            {k.keyHint} · {new Date(k.createdAt).toLocaleString("zh-TW")}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={apiKeysBusy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void revokeApiKey(k.id, k.keyHint);
+                          }}
+                          title="刪除後立即失效"
+                        >
+                          🗑 刪除
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
 

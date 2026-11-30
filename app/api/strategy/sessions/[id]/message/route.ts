@@ -686,25 +686,27 @@ async function handleJsonMode(opts: {
 
   const startedAt = Date.now();
   const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-  await addSessionMessage({
-    sessionId,
-    userId: authUserId,
-    role: "user",
-    content,
-    structured: { source: fromWeb ? "web" : "cursor", turnId, ...(turnType ? { turnType } : {}) },
-    createdAt: startedAt,
-    turnId,
-    idempotent: true,
-  });
-
-  const { contextBlock, dossier } = await buildContextBlock(authUserId, session, fromWeb, lean);
+  const [, { contextBlock, dossier }, convId] = await Promise.all([
+    addSessionMessage({
+      sessionId,
+      userId: authUserId,
+      role: "user",
+      content,
+      structured: { source: fromWeb ? "web" : "cursor", turnId, ...(turnType ? { turnType } : {}) },
+      createdAt: startedAt,
+      turnId,
+      idempotent: true,
+    }),
+    buildContextBlock(authUserId, session, fromWeb, lean),
+    createConversation(authUserId, `strategy-session ${session.name}`, model.id, {
+      hidden: true,
+    }),
+  ]);
   const lastHostTurnAt = readLedger(session.meta).lastHostTurn?.at ?? 0;
-  const upstream = await buildUpstream(authUserId, sessionId, contextBlock, content, true, lastHostTurnAt, lean);
-
-  const convId = await createConversation(authUserId, `strategy-session ${session.name}`, model.id, {
-    hidden: true,
-  });
-  await addUserMessage(convId, content, model.id);
+  const [upstream] = await Promise.all([
+    buildUpstream(authUserId, sessionId, contextBlock, content, true, lastHostTurnAt, lean),
+    addUserMessage(convId, content, model.id),
+  ]);
 
   let answer = "";
   let doneEv: DoneBill | null = null;
@@ -1430,8 +1432,13 @@ async function handleStreamMode(opts: {
       };
 
       try {
+        // 例行本機執行回報驗收（非僵局狀態）跳過顧問直通主導，省 15～25 秒與顧問點數
+        const isRoutineReport =
+          !fromWeb &&
+          turnType === "report" &&
+          readLedger(session.meta).currentPackage?.status !== "escalated";
         // Advisors：多顧問並行執行（3 AI 會議室可將顧問等待時間減半），各自即時串流到前端氣泡
-        if (advisors.length > 0 && !req.signal.aborted) {
+        if (advisors.length > 0 && !isRoutineReport && !req.signal.aborted) {
           if (Date.now() - startedAt > ADVISOR_BUDGET_MS) {
             send({
               type: "notice",

@@ -437,17 +437,61 @@ function runCliCapture(cmd, args, cwd, stdinText = null) {
   });
 }
 
-async function markDoneAndReport(item, executor, cwd, result) {
-  try {
-    await fetch(`${BASE}/api/strategy/dispatch/${encodeURIComponent(item.id)}/done`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ note: `${executor} exit=${result.code}` }),
-    });
-  } catch {
-    /* ignore */
+const CURSOR_SESSION_MAX_TURNS = 6;
+const cursorSessions = new Map(); // key -> { chatId, turns }
+
+async function createCursorChat(cwd) {
+  const res = await runCliCapture("cursor-agent", ["create-chat"], cwd);
+  if (res.code !== 0 || !res.out) return "";
+  const lines = res.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const candidate = lines[lines.length - 1] || "";
+  return /^[A-Za-z0-9_-]{8,80}$/.test(candidate) ? candidate : "";
+}
+
+async function runCursorWithResume(item, cwd, model, text) {
+  const key = `${item.sessionId || "default"}::${cwd}`;
+  let entry = cursorSessions.get(key);
+  if (!entry || entry.turns >= CURSOR_SESSION_MAX_TURNS) {
+    const newId = await createCursorChat(cwd);
+    entry = newId ? { chatId: newId, turns: 0 } : null;
+    if (entry) {
+      cursorSessions.set(key, entry);
+      log(`[cursor-agent] new chat session ${newId.slice(0, 12)}… (reuse up to ${CURSOR_SESSION_MAX_TURNS} turns)`);
+    }
   }
-  if (!item.sessionId) return;
+  const buildArgs = (chatId) => [
+    ...(chatId ? ["--resume", chatId] : []),
+    "--trust",
+    "-f",
+    ...(model ? ["--model", model] : []),
+    "-p",
+    text,
+  ];
+  let res = await runCliCapture("cursor-agent", buildArgs(entry?.chatId || ""), cwd);
+  if (entry && res.code !== 0 && /not\s+found|invalid\s+chat|session.*expired|unknown\s+chat/i.test(res.out || "")) {
+    log(`[cursor-agent] resume ${entry.chatId.slice(0, 12)}… failed; retrying fresh session`);
+    cursorSessions.delete(key);
+    res = await runCliCapture("cursor-agent", buildArgs(""), cwd);
+    return res;
+  }
+  if (entry) {
+    if (res.code === 0) entry.turns += 1;
+    else cursorSessions.delete(key);
+  }
+  return res;
+}
+
+async function markDoneAndReport(item, executor, cwd, result) {
+  const donePromise = fetch(`${BASE}/api/strategy/dispatch/${encodeURIComponent(item.id)}/done`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+    body: JSON.stringify({ note: `${executor} exit=${result.code}` }),
+  }).catch(() => undefined);
+
+  if (!item.sessionId) {
+    await donePromise;
+    return;
+  }
   const rawOut = (result.out || "").trim();
   const INLINE_MAX = 5_500;
   let bodyText = rawOut || "（無終端輸出）";
@@ -457,34 +501,36 @@ async function markDoneAndReport(item, executor, cwd, result) {
       rawOut.length > 14_000
         ? `${rawOut.slice(0, 7_000)}\n\n…（中間省略 ${rawOut.length - 14_000} 字）…\n\n${rawOut.slice(-7_000)}`
         : rawOut;
-    let uploadedId = "";
-    try {
-      const repRes = await fetch(
-        `${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/report`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-          body: JSON.stringify({
-            title: `${executor} 執行報告（${path.basename(cwd)}｜${item.id}）`,
-            content: reportContent,
-            kind: "execution_output",
-            requestId: item.id,
-          }),
-        },
-      );
-      const repData = await repRes.json().catch(() => ({}));
-      if (repRes.ok && repData?.report?.id) {
-        uploadedId = String(repData.report.id);
-        log(`[${executor}] full report uploaded → ${uploadedId} (${reportContent.length} chars)`);
-      }
-    } catch {
-      /* fallback to head+tail inline */
+    const reportPromise = fetch(
+      `${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/report`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          title: `${executor} 執行報告（${path.basename(cwd)}｜${item.id}）`,
+          content: reportContent,
+          kind: "execution_output",
+          requestId: item.id,
+        }),
+      },
+    )
+      .then(async (repRes) => {
+        const repData = await repRes.json().catch(() => ({}));
+        return repRes.ok && repData?.report?.id ? String(repData.report.id) : "";
+      })
+      .catch(() => "");
+
+    const [, uploadedId] = await Promise.all([donePromise, reportPromise]);
+    if (uploadedId) {
+      log(`[${executor}] full report uploaded → ${uploadedId} (${reportContent.length} chars)`);
     }
     const head = rawOut.slice(0, 2_200);
     const tail = rawOut.slice(-2_200);
     bodyText = uploadedId
       ? `（完整輸出共 ${rawOut.length} 字，已自動上傳報告 ${uploadedId} 並注入本回合全文；以下為頭尾摘要）\n${head}\n\n…（詳見報告 ${uploadedId}）…\n\n${tail}`
       : `${head}\n\n…（中間省略 ${rawOut.length - 4_400} 字）…\n\n${tail}`;
+  } else {
+    await donePromise;
   }
 
   const summary = [
@@ -997,10 +1043,7 @@ async function handleInstruction(item, executors) {
   }
   if (executor === "cursor" && execInfo?.mode === "cli") {
     log(`[cursor-agent] executing in ${cwd}${modelTag}...`);
-    const args = model
-      ? ["--trust", "-f", "--model", model, "-p", text]
-      : ["--trust", "-f", "-p", text];
-    const res = await runCliCapture("cursor-agent", args, cwd);
+    const res = await runCursorWithResume(item, cwd, model, text);
     logCliResult("cursor-agent", res);
     await markDoneAndReport(item, "cursor", cwd, res);
     return;
