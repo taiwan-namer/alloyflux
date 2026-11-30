@@ -1168,7 +1168,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
     onError(null);
     streamErrorRef.current = null;
-    setHoldHint(null);
+    setHoldHint("AI 正在思考中…");
     setDegradedHint(false);
     setNotices([]);
     setPendingUser(content);
@@ -2145,13 +2145,41 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   {b.modelId ? <span className="muted"> · {b.modelId}</span> : null}
                 </div>
                 <div className="strategy-msg-body strategy-md-body">
-                  <SafeLightMarkdown content={b.content || ""} streaming={!b.done} />
-                  {!b.done ? <span className="stream-caret" aria-hidden /> : null}
+                  {b.content.trim() ? (
+                    <>
+                      <SafeLightMarkdown content={b.content} streaming={!b.done} />
+                      {!b.done ? <span className="stream-caret" aria-hidden /> : null}
+                    </>
+                  ) : !b.done ? (
+                    <div className="strategy-thinking-pill" role="status" aria-live="polite">
+                      <span className="strategy-thinking-icon" aria-hidden>
+                        ✦
+                      </span>
+                      <span>思考中</span>
+                      <span className="strategy-thinking-dots" aria-hidden>
+                        <i />
+                        <i />
+                        <i />
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ))}
 
-            {holdHint ? <div className="strategy-stream-notice">{holdHint}</div> : null}
+            {holdHint ? (
+              <div className="strategy-stream-notice strategy-thinking-notice" role="status" aria-live="polite">
+                <span className="strategy-thinking-icon" aria-hidden>
+                  ✦
+                </span>
+                <span>{holdHint}</span>
+                <span className="strategy-thinking-dots" aria-hidden>
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              </div>
+            ) : null}
             {notices.map((n, i) => (
               <div key={`n-${i}`} className="strategy-stream-notice">
                 {n}
