@@ -17,11 +17,13 @@ import {
   encodeNdjson,
   readPartialJsonStringField,
 } from "@/lib/strategy-stream";
+import { STRATEGY_STATE_DELIMITER, type StrategyTemplate } from "@/lib/strategy-templates";
 import {
-  STRATEGY_STATE_DELIMITER,
-  STREAM_REPLY_EMPTY_RULE,
-  type StrategyTemplate,
-} from "@/lib/strategy-templates";
+  buildJsonOnlySystem,
+  buildStreamLeadSystem,
+  emptyHostTurnDurations,
+  type HostTurnDurations,
+} from "@/lib/strategy-speed-telemetry";
 import { after } from "next/server";
 import {
   AUTOPILOT_MAX_STREAK,
@@ -58,6 +60,7 @@ import {
   STRATEGY_LIMITS,
   STRATEGY_SESSION_STATUSES,
   updateStrategySession,
+  type InjectedReportRef,
   type SessionMember,
   type StrategyMessageCompletionStatus,
   type StrategySession,
@@ -68,7 +71,6 @@ import {
   applyLedgerTurn,
   fillInstructionsFromDelivery,
   preferHostReply,
-  ledgerProtocolBlock,
   readLedger,
   renderLedgerAnchor,
   renderLedgerForHost,
@@ -139,15 +141,6 @@ function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
   return map[raw] ?? "Cursor";
 }
 
-function limitsBlock(execLabel = "Cursor"): string {
-  return `## 資料量限制（很重要）
-- 平台每回合只看得到：主線帳本、dossier（≤${L.dossierMaxChars} 字）、你上一回合之後新上傳的報告正文（同系列 _p1/_p2 自動合併，合計 ≤${L.reportsInjectMaxChars} 字）、最近幾則對話。
-- 舊報告只有索引；需要再看時在 JSON 填 "reportFocus": ["srep_…"]（最多 ${L.reportFocusMax} 份），下一回合注入正文。
-- ${execLabel} 單則訊息 ≤${L.messageMaxChars} 字；單份報告 ≤${L.reportMaxChars} 字。
-- 不要要求貼原始 K 線／完整 fills／decision_trace；只要本機彙總。
-- 重要結論寫進 memoryUpdates；summary ≤${L.summaryMaxChars} 字；roomQueries 每回合最多 ${L.roomQueriesPerTurn} 個。`;
-}
-
 function leanSopBlock(execLabel = "Cursor"): string {
   return `## 工作 SOP（精簡會議室，必須遵守）
 你負責規劃與驗收，不看程式碼；程式碼由 ${execLabel} 在本機讀取、對齊與修改。
@@ -162,21 +155,12 @@ reply 控制在 800 字內。你擁有完整路線圖管理權限，改右邊路
 }
 
 function jsonOnlySystem(template: StrategyTemplate, lean: boolean, execLabel = "Cursor"): string {
-  if (lean) {
-    return `${template.systemPrompt}\n\n${leanSopBlock(execLabel)}\nJSON 物件可另含欄位：ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision, suggestedAsks。\nsuggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 summary 裡的項目或缺口，禁止泛用盤點句，每句 40 字內。\n可見回覆只寫「判定」（最多 5 行）和「交付命令」，命令原文同時放入 instructions。寫完後單獨一行輸出 ${STRATEGY_STATE_DELIMITER}，再輸出 JSON。\n${STREAM_REPLY_EMPTY_RULE}`;
-  }
-  return `${template.systemPrompt}\n\n${limitsBlock(execLabel)}\n\n${ledgerProtocolBlock(execLabel)}\nJSON 物件可另含欄位：ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision, reportFocus, suggestedAsks。\nsuggestedAsks 寫 3 到 4 句使用者可直接送出的問句，每句點名 summary 裡的項目或缺口，禁止泛用盤點句，每句 40 字內。\n可見回覆只寫「判定」（最多 5 行）和「交付命令」，命令原文同時放入 instructions。寫完後單獨一行輸出 ${STRATEGY_STATE_DELIMITER}，再輸出 JSON。\n${STREAM_REPLY_EMPTY_RULE}`;
+  // S3：不變段固定為 systemPrompt→limits→協定（見 buildStableJsonSystemPrefix）
+  return buildJsonOnlySystem(template, lean, execLabel, leanSopBlock(execLabel));
 }
 
 function streamLeadSystem(template: StrategyTemplate, lean: boolean, execLabel = "Cursor"): string {
-  return `${template.streamLeadPreface}
-
-${lean ? leanSopBlock(execLabel) : `${limitsBlock(execLabel)}\n\n${ledgerProtocolBlock(execLabel)}`}
-
-分隔標記必須單獨一行：${STRATEGY_STATE_DELIMITER}
-分隔線後 JSON 採「極簡差異輸出」——只填本回合真的有變動的欄位（可選欄位：phase, instructions, ledgerOps, workPackage, verdict, verdictReason, conclusion, escalationDecision, reportRequests, memoryUpdates, canStartRun, openQuestions, summary, suggestedAsks, roomQueries${lean ? "" : ", reportFocus"}），未變動或空陣列一律省略。
-要 ${execLabel} 做事時，分隔線前只寫「判定」（最多 5 行）和「交付命令」，命令原文放入 instructions。
-${STREAM_REPLY_EMPTY_RULE}`;
+  return buildStreamLeadSystem(template, lean, execLabel, leanSopBlock(execLabel));
 }
 
 function advisorSystem(label: string, role?: string): string {
@@ -194,7 +178,12 @@ async function buildContextBlock(
   session: StrategySession,
   fromWeb: boolean,
   lean = false,
-): Promise<{ contextBlock: string; dossier: ReturnType<typeof readDossier> }> {
+): Promise<{
+  contextBlock: string;
+  dossier: ReturnType<typeof readDossier>;
+  /** T2：本回合注入的報告（供近期對話去重） */
+  injectedReports: InjectedReportRef[];
+}> {
   const dossier = readDossier(session.meta);
   const ledger = readLedger(session.meta);
   const roomMemory = formatStrategyRoomMemory(session.meta, session.id);
@@ -229,7 +218,7 @@ async function buildContextBlock(
   if (lean) {
     // 精簡會議室：注入本機執行環境＋路線圖進度（無路線圖時提示產出路線圖）＋本工作包報告
     const fresh = await listSessionReports(authUserId, session.id, 10);
-    const { bodies } = buildReportInjection(fresh, {
+    const { bodies, injectedReports } = buildReportInjection(fresh, {
       lastHostTurnAt: ledger.lastHostTurn?.at ?? 0,
       focusIds: [],
       packageSince,
@@ -246,7 +235,7 @@ async function buildContextBlock(
     ]
       .filter(Boolean)
       .join("\n\n");
-    return { contextBlock, dossier };
+    return { contextBlock, dossier, injectedReports };
   }
 
   const [reports, runs, wsBriefPack, dispatchList] = await Promise.all([
@@ -263,7 +252,12 @@ async function buildContextBlock(
     ? []
     : dispatchList.filter((d) => d.status === "pending");
 
-  const { bodies: reportBodies, index: reportIndex } = buildReportInjection(reports, {
+  // 錨點：報告正文注入（buildReportInjection → contextBlock 報告段）
+  const {
+    bodies: reportBodies,
+    index: reportIndex,
+    injectedReports,
+  } = buildReportInjection(reports, {
     lastHostTurnAt: ledger.lastHostTurn?.at ?? 0,
     focusIds: readReportFocus(session.meta),
     packageSince,
@@ -307,7 +301,7 @@ async function buildContextBlock(
     .filter(Boolean)
     .join("\n\n");
 
-  return { contextBlock, dossier };
+  return { contextBlock, dossier, injectedReports };
 }
 
 async function buildUpstream(
@@ -322,13 +316,17 @@ async function buildUpstream(
     excludeMessageId?: string;
     hasLedgerItems?: boolean;
     hasRoomMemorySummary?: boolean;
+    /** T2：與 buildContextBlock 同回合注入的報告 */
+    injectedReports?: InjectedReportRef[];
   },
 ): Promise<ChatMessage[]> {
   // 起點對齊整房絕對序號的格線，連續幾回合開頭相同才吃得到 prompt cache
+  // 錨點：Cursor 回報訊息進入近期對話（經 selectStrategyHistory；含 T1／T2／T4）
   const page = await listSessionMessagesPage(authUserId, sessionId, { limit: L.historyFetchLimit });
   const fetched = page.messages;
   const offset = Math.max(0, page.total - fetched.length);
   // C1：T1 排除本回合（id 優先，否則 content 全等最新一則）＋ T4 條件預算
+  // T2：已注入報告之 Cursor 回報去重
   const bounded = selectStrategyHistory(
     fetched,
     strategyHistorySelectOpts({
@@ -338,6 +336,7 @@ async function buildUpstream(
       currentTurnContent: content,
       hasLedgerItems: historyCtx?.hasLedgerItems,
       hasRoomMemorySummary: historyCtx?.hasRoomMemorySummary,
+      injectedReports: historyCtx?.injectedReports,
     }),
   );
   const upstream: ChatMessage[] = bounded.map((m) => ({
@@ -711,8 +710,10 @@ async function handleJsonMode(opts: {
   if (!model) return Response.json({ error: `Unknown model: ${lead.modelId}` }, { status: 400 });
 
   const startedAt = Date.now();
+  const hostDurations = emptyHostTurnDurations();
   const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-  const [userMsg, { contextBlock, dossier }, convId] = await Promise.all([
+  const assembleStarted = Date.now();
+  const [userMsg, { contextBlock, dossier, injectedReports }, convId] = await Promise.all([
     addSessionMessage({
       sessionId,
       userId: authUserId,
@@ -734,11 +735,13 @@ async function handleJsonMode(opts: {
     excludeMessageId: userMsg.id,
     hasLedgerItems: ledger.items.length > 0,
     hasRoomMemorySummary: Boolean(formatStrategyRoomMemory(session.meta, session.id).trim()),
+    injectedReports,
   };
   const [upstream] = await Promise.all([
     buildUpstream(authUserId, sessionId, contextBlock, content, true, lastHostTurnAt, lean, historyCtx),
     addUserMessage(convId, content, model.id),
   ]);
+  hostDurations.assemblePromptMs = Math.max(0, Date.now() - assembleStarted);
 
   let answer = "";
   let doneEv: DoneBill | null = null;
@@ -823,6 +826,7 @@ async function handleJsonMode(opts: {
   }, 1000);
   let clientAbort = false;
   let jsonReadyEarly = false;
+  const modelStarted = Date.now();
   try {
     for await (const ev of routeChat(
       model,
@@ -889,6 +893,7 @@ async function handleJsonMode(opts: {
       return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status });
     }
   } finally {
+    hostDurations.modelCallMs = Math.max(0, Date.now() - modelStarted);
     clearInterval(watchdog);
     req.signal.removeEventListener("abort", relayClientAbort);
   }
@@ -957,6 +962,7 @@ async function handleJsonMode(opts: {
     turnId,
     skipMemoryAndDispatch: stalledWithoutJson,
     completionStatus: stalledWithoutJson ? "degraded" : "ok",
+    hostDurations,
   });
 
   const updated = await getStrategySession(authUserId, sessionId);
@@ -981,8 +987,12 @@ async function finalizeTurn(input: {
   visibleText?: string;
   turnId?: string | null;
   completionStatus?: StrategyMessageCompletionStatus;
+  /** S2：組裝／模型段已計時；本函式補 parse／ledger */
+  hostDurations?: HostTurnDurations;
 }) {
   const completionStatus = input.completionStatus ?? "ok";
+  const hostDurations = input.hostDurations ?? emptyHostTurnDurations();
+  const parseStarted = Date.now();
   const parsedPack = parseAssistantStructured(
     input.answer,
     input.session,
@@ -990,6 +1000,7 @@ async function finalizeTurn(input: {
     input.contextChars,
     { visibleText: input.visibleText },
   );
+  hostDurations.parseJsonMs = Math.max(0, Date.now() - parseStarted);
   const {
     reply,
     reportRequests,
@@ -1018,6 +1029,7 @@ async function finalizeTurn(input: {
   const freshSession = await getStrategySession(input.authUserId, input.sessionId);
   const baseMeta = freshSession?.meta ?? input.session.meta;
   const allowIrreversible = input.fromWeb && userAuthorizedIrreversible(input.content);
+  const ledgerStarted = Date.now();
   const ledgerResult = skipLedger
     ? null
     : applyLedgerTurn(readLedger(baseMeta), {
@@ -1031,6 +1043,7 @@ async function finalizeTurn(input: {
         reportRequests,
         allowIrreversible,
       });
+  hostDurations.writeLedgerMs = Math.max(0, Date.now() - ledgerStarted);
   const allowedInstructions = (ledgerResult?.allowedInstructions ?? []).filter(
     (item) => !isNoOpDispatchInstruction(item),
   );
@@ -1134,6 +1147,8 @@ async function finalizeTurn(input: {
     nextDossier: skipLedger ? input.dossier : nextDossier,
     completionStatus,
     turnId: input.turnId ?? undefined,
+    /** S2：寫進既有 structured（非新 DB 欄） */
+    durations: { ...hostDurations },
   };
 
   await addSessionMessage({
@@ -1335,6 +1350,7 @@ async function handleStreamMode(opts: {
   });
 
   const startedAt = Date.now();
+  const hostDurations = emptyHostTurnDurations();
   const encoder = encodeNdjson;
 
   // 先回串流讓前端可立刻「停止」；組 context／upstream 放到 start 內並尊重 req.signal
@@ -1374,6 +1390,7 @@ async function handleStreamMode(opts: {
       let contextBlock: string;
       let dossier: ReturnType<typeof readDossier>;
       let upstreamBase: ChatMessage[];
+      const assembleStarted = Date.now();
       try {
         const built = await buildContextBlock(authUserId, session, fromWeb, lean);
         contextBlock = built.contextBlock;
@@ -1398,8 +1415,10 @@ async function handleStreamMode(opts: {
             excludeMessageId: userMsg.id,
             hasLedgerItems: ledger.items.length > 0,
             hasRoomMemorySummary: Boolean(formatStrategyRoomMemory(session.meta, session.id).trim()),
+            injectedReports: built.injectedReports,
           },
         );
+        hostDurations.assemblePromptMs = Math.max(0, Date.now() - assembleStarted);
       } catch (e) {
         if (isAbortError(e) || req.signal.aborted) {
           send({ type: "error", message: "aborted", aborted: true });
@@ -1729,6 +1748,7 @@ async function handleStreamMode(opts: {
         }, 1000);
 
         let leadSentThinking = false;
+        const modelStarted = Date.now();
         try {
           for await (const ev of routeChat(
             leadModel,
@@ -1868,6 +1888,7 @@ async function handleStreamMode(opts: {
 
         await finishCheckpoints();
         req.signal.removeEventListener("abort", onClientGone);
+        hostDurations.modelCallMs = Math.max(0, Date.now() - modelStarted);
 
         const skipMemory = (softTimeout || visibleStall) && !extractJsonObject(leadAnswer);
         if (softTimeout) {
@@ -1901,6 +1922,7 @@ async function handleStreamMode(opts: {
           visibleText,
           turnId,
           completionStatus: softTimeout || (visibleStall && skipMemory) ? "degraded" : "ok",
+          hostDurations,
         });
 
         send({

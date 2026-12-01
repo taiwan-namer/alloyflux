@@ -42,6 +42,11 @@ import { createAdaptiveDripDriver } from "@/lib/adaptive-drip";
 import { previewUserText, shouldCollapseUserText } from "@/lib/user-message-display";
 import { asksFromSummary, normalizeSuggestedAsks } from "@/lib/strategy-suggested-asks";
 import {
+  REPORT_FOCUS_MAX,
+  toggleReportFocus,
+  updateStickToBottom,
+} from "@/lib/strategy-ux-c9";
+import {
   applyServerTemplateId,
   beginTemplateSave,
   displayTemplateId,
@@ -521,6 +526,8 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   }
   /** generating：串流接收中；committing 保留相容（#9 後收尾改背景，不再擋輸入／送出） */
   const [generating, setGenerating] = useState(false);
+  /** C9／U1：下一回合要注入正文的報告 id（最多 REPORT_FOCUS_MAX；採拒絕第 4 份） */
+  const [reportFocusIds, setReportFocusIds] = useState<string[]>([]);
   const [committing, setCommitting] = useState(false);
   const [applyingTail, setApplyingTail] = useState(false);
   const streaming = generating;
@@ -679,6 +686,8 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     streamCommittingRef.current = false;
     setCommitting(false);
     setGenerating(false);
+    // 本回合已消耗 reportFocus；清空釘選（伺服器亦會由主持 JSON 覆寫）
+    setReportFocusIds([]);
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, [flushDripNow]);
   const unlockComposerAfterVisibleRef = useRef(unlockComposerAfterVisible);
@@ -759,6 +768,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       lastUpdatedAtRef.current = detail.session.updatedAt || 0;
       lastMessageCountRef.current = totalHint;
       olderArmedRef.current = true;
+      setReportFocusIds([]);
     } else {
       lastUpdatedAtRef.current = Math.max(
         lastUpdatedAtRef.current,
@@ -1024,10 +1034,13 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   function onScroll() {
     const el = roomScrollRef.current;
     if (!el) return;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const overflows = el.scrollHeight > el.clientHeight + 8;
     // 內容還不夠長時仍算貼底，回覆變長才會跟著往下。只有真的往上捲才停止跟隨。
-    stickToBottomRef.current = !overflows || dist < 80;
+    stickToBottomRef.current = updateStickToBottom({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+    });
+    const overflows = el.scrollHeight > el.clientHeight + 8;
     if (el.scrollTop > 120) olderArmedRef.current = true;
     // 短內容 scrollTop 會是 0，不能因此把更早訊息一次補進來
     if (overflows && el.scrollTop < 72 && olderArmedRef.current && !stickToBottomRef.current) {
@@ -1587,6 +1600,36 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       toastTimerRef.current = null;
       setToast(null);
     }, 2600);
+  }
+
+  /** C9／U1：報告索引「帶入」→ 寫入 session.meta.reportFocus（上限 3；第 4 份拒絕） */
+  async function pinReportFocus(reportId: string) {
+    const result = toggleReportFocus(reportFocusIds, reportId, REPORT_FOCUS_MAX);
+    if (!result.ok) {
+      showToast(`最多帶入 ${REPORT_FOCUS_MAX} 份報告（已拒絕第 4 份）`);
+      return;
+    }
+    const prev = reportFocusIds;
+    setReportFocusIds(result.next);
+    showToast(
+      result.action === "remove"
+        ? "已取消帶入此報告"
+        : `已帶入報告（${result.next.length}/${REPORT_FOCUS_MAX}）`,
+    );
+    try {
+      const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reportFocus: result.next }),
+      });
+      if (!res.ok) {
+        setReportFocusIds(prev);
+        showToast("帶入報告失敗，請重試");
+      }
+    } catch {
+      setReportFocusIds(prev);
+      showToast("帶入報告失敗，請檢查網路");
+    }
   }
 
   /** SOP 範本：選擇即儲存；null 顯示預設仍可 PATCH；防晚到舊 sync；失敗僅 rollback 同世代 */
@@ -2534,13 +2577,38 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             {detail.reports.length > 0 ? (
               <DrawerFold title={`報告索引（${detail.reports.length}${detail.reports.length >= 30 ? "+" : ""}）`}>
                 <ul className="strategy-report-list">
-                  {detail.reports.map((r) => (
-                    <li key={r.id}>
-                      <span className="title">{r.title}</span>
-                      <span className="muted">{r.chars.toLocaleString("zh-TW")} 字</span>
-                    </li>
-                  ))}
+                  {detail.reports.map((r) => {
+                    const pinned = reportFocusIds.includes(r.id);
+                    return (
+                      <li key={r.id}>
+                        <span className="title" title={r.title}>
+                          {r.title}
+                        </span>
+                        <span className="strategy-report-list-actions">
+                          <span className="muted">{r.chars.toLocaleString("zh-TW")} 字</span>
+                          <button
+                            type="button"
+                            className={`ghost strategy-report-focus-btn${pinned ? " is-on" : ""}`}
+                            title={
+                              pinned
+                                ? "取消帶入 reportFocus"
+                                : `帶入 reportFocus（最多 ${REPORT_FOCUS_MAX} 份）`
+                            }
+                            disabled={detail.session.status === "closed"}
+                            onClick={() => void pinReportFocus(r.id)}
+                          >
+                            {pinned ? "已帶入" : "帶入"}
+                          </button>
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
+                {reportFocusIds.length > 0 ? (
+                  <p className="muted strategy-fold-note">
+                    下一回合將帶入正文：{reportFocusIds.length}/{REPORT_FOCUS_MAX}
+                  </p>
+                ) : null}
                 {detail.reports.length >= 30 ? (
                   <p className="muted strategy-fold-note">這裡只列最近 30 份標題。更早的報告仍留在資料庫。</p>
                 ) : null}
@@ -3400,6 +3468,16 @@ function LedgerRoadmapPanel({
   );
 }
 
+function formatDispatchPhaseMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  return `${Math.max(0, Math.round(ms))}ms`;
+}
+
+function dispatchTimelineLabel(d: StrategyDispatchItem): string {
+  const dur = d.durations;
+  return `排隊 ${formatDispatchPhaseMs(dur?.queueMs)} · 啟動 ${formatDispatchPhaseMs(dur?.startupMs)} · 執行 ${formatDispatchPhaseMs(dur?.runMs)}`;
+}
+
 function DispatchDrawer(props: {
   executorLabel: string;
   pending: StrategyDispatchItem[];
@@ -3452,7 +3530,7 @@ function DispatchDrawer(props: {
       {recent.length > 0 ? (
         <ul className="strategy-dispatch-list strategy-dispatch-history">
           {recent.map((d) => (
-            <li key={d.id}>
+            <li key={d.id} style={{ flexWrap: "wrap" }}>
               <span className={`strategy-dispatch-chip is-${d.status}`}>{DISPATCH_STATUS_LABEL[d.status]}</span>
               <span style={{ flex: 1, minWidth: 0 }}>{dispatchText(d.instruction)}</span>
               {d.status === "dispatched" ? (
@@ -3460,6 +3538,9 @@ function DispatchDrawer(props: {
                   標記完成
                 </button>
               ) : null}
+              <span className="muted" style={{ flexBasis: "100%", fontSize: 11, marginTop: 2 }}>
+                {dispatchTimelineLabel(d)}
+              </span>
             </li>
           ))}
         </ul>

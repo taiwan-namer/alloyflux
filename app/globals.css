@@ -938,6 +938,7 @@ a {
 .strategy-report-list li {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 10px;
   font-size: 13px;
 }
@@ -947,6 +948,24 @@ a {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+.strategy-report-list-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.strategy-report-focus-btn {
+  font-size: 12px;
+  padding: 2px 8px;
+  line-height: 1.4;
+}
+
+.strategy-report-focus-btn.is-on {
+  border-color: var(--accent, #3b82f6);
+  color: var(--accent, #3b82f6);
 }
 
 .strategy-msg-list {

@@ -152,12 +152,23 @@ export interface StrategySessionMessage {
   completionStatus?: "ok" | "degraded" | "partial" | "aborted" | "failed" | null;
 }
 
+export interface StrategyDispatchDurations {
+  queueMs: number | null;
+  startupMs: number | null;
+  runMs: number | null;
+}
+
 export interface StrategyDispatchItem {
   id: string;
   instruction: unknown;
   status: "pending" | "dispatched" | "done" | "rejected";
   note: string;
   createdAt: number;
+  /** B2／S1：本機開始／執行／回報時間（缺則前端顯示 —） */
+  startedAt?: number | null;
+  executingAt?: number | null;
+  reportedAt?: number | null;
+  durations?: StrategyDispatchDurations | null;
 }
 
 export type StrategyLedgerItemStatus = "todo" | "in_progress" | "done" | "parked" | "blocked";

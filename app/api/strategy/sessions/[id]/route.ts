@@ -24,6 +24,7 @@ import {
 } from "@/lib/strategy-loop";
 import { projectVisibleDelivery, readLedger, renderLedgerForHuman, validateLedgerInput } from "@/lib/strategy-ledger";
 import { normalizeSuggestedAsks } from "@/lib/strategy-suggested-asks";
+import { normalizeReportFocusIds } from "@/lib/strategy-ux-c9";
 
 export const dynamic = "force-dynamic";
 
@@ -162,6 +163,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     models?: unknown;
     templateId?: string;
     ledger?: unknown;
+    reportFocus?: unknown;
     mode?: string;
     runnerTargetDir?: string;
     runnerExecutor?: string;
@@ -241,6 +243,23 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
       session,
       ledger: checked.ledger,
       ledgerText: renderLedgerForHuman(checked.ledger),
+    });
+  }
+
+  /** C9／U1：網頁帶入 reportFocus（最多 3 份；既有 meta 欄位，非新持久化格式） */
+  if (body.reportFocus !== undefined) {
+    const nextFocus = normalizeReportFocusIds(body.reportFocus);
+    if (nextFocus == null) {
+      return Response.json({ error: "reportFocus 須為字串陣列（srep_…）" }, { status: 400 });
+    }
+    const cur = await getStrategySession(auth.userId, id);
+    if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
+    const nextMeta: Record<string, unknown> = { ...cur.meta, reportFocus: nextFocus };
+    const ok = await updateStrategySession(auth.userId, id, { meta: nextMeta });
+    if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
+    return Response.json({
+      session: { ...cur, meta: nextMeta, reportFocus: nextFocus },
+      reportFocus: nextFocus,
     });
   }
 

@@ -321,6 +321,7 @@ export async function absorbStrategyRoomMemory(input: {
     .reverse()
     .find((m) => m.role === "user" && m.structured?.kind !== "note");
   const ledger = readLedger(input.meta);
+  // 錨點：Cursor 回報進入近期對話視窗（absorb 路徑；無報告注入上下文時 T2 為 no-op）
   const bounded = selectStrategyHistory(
     page.messages,
     strategyHistorySelectOpts({

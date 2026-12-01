@@ -246,6 +246,16 @@ export function strategyHistoryCharBudget(opts?: {
   return STRATEGY_LIMITS.strategyHistoryCharBudget;
 }
 
+/** T2：已注入（正文或摘要）的報告，供近期對話去重。 */
+export type InjectedReportRef = {
+  id: string;
+  title?: string;
+  /** 實際注入字串（全文或 T5 摘要） */
+  injectedText: string;
+  /** 可選：同份報告的本機路徑（opt_reports/*.md） */
+  paths?: string[];
+};
+
 /** route／absorb 組裝 selectStrategyHistory 參數（可單測；不含 DB）。 */
 export type StrategyHistorySelectInput = {
   offset?: number;
@@ -254,6 +264,8 @@ export type StrategyHistorySelectInput = {
   currentTurnContent?: string;
   hasLedgerItems?: boolean;
   hasRoomMemorySummary?: boolean;
+  /** T2：本回合已注入的報告（有則對 Cursor 回報做去重） */
+  injectedReports?: InjectedReportRef[];
 };
 
 export function strategyHistorySelectOpts(input: StrategyHistorySelectInput): {
@@ -265,12 +277,14 @@ export function strategyHistorySelectOpts(input: StrategyHistorySelectInput): {
   currentTurnContent?: string;
   hasLedgerItems?: boolean;
   hasRoomMemorySummary?: boolean;
+  injectedReports?: InjectedReportRef[];
 } {
   const turn = {
     excludeMessageId: input.excludeMessageId,
     currentTurnContent: input.currentTurnContent,
     hasLedgerItems: input.hasLedgerItems,
     hasRoomMemorySummary: input.hasRoomMemorySummary,
+    injectedReports: input.injectedReports,
   };
   if (input.lean) {
     return {
@@ -306,11 +320,169 @@ export function excludeCurrentTurnFromHistory<
   return messages;
 }
 
+const SREP_ID_RE = /srep_[a-z0-9]+/gi;
+const OPT_REPORT_PATH_RE = /opt_reports\/[\w.\-]+\.md/gi;
+
+/** 自訊息抽出報告引用（srep id 或 opt_reports 路徑） */
+export function extractReportRefsFromText(text: string): { ids: string[]; paths: string[] } {
+  const ids = [...new Set([...(text.match(SREP_ID_RE) ?? [])].map((x) => x.toLowerCase()))];
+  const paths = [...new Set([...(text.match(OPT_REPORT_PATH_RE) ?? [])])];
+  return { ids, paths };
+}
+
+function isCursorReportMessage(m: {
+  role: string;
+  content: string;
+  structured?: Record<string, unknown> | null;
+}): boolean {
+  if (m.role !== "user") return false;
+  const st = m.structured;
+  if (st?.turnType === "report" || st?.kind === "report") return true;
+  const c = m.content ?? "";
+  if (/本機自動執行回報|已自動上傳報告|詳見報告\s+srep_/i.test(c)) return true;
+  if (SREP_ID_RE.test(c) && c.length > 400) {
+    SREP_ID_RE.lastIndex = 0;
+    return true;
+  }
+  SREP_ID_RE.lastIndex = 0;
+  if (OPT_REPORT_PATH_RE.test(c) && c.length > 400) {
+    OPT_REPORT_PATH_RE.lastIndex = 0;
+    return true;
+  }
+  OPT_REPORT_PATH_RE.lastIndex = 0;
+  return false;
+}
+
+/** 驗收數字／自查清單／指標列：去重時必須保留 */
+export function isT2PreservedLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return true;
+  if (/〔見報告/.test(t)) return true;
+  if (/exit\s*=/i.test(t)) return true;
+  if (/字數/.test(t)) return true;
+  if (/驗收|自查/.test(t)) return true;
+  if (/[✅❌]/.test(t)) return true;
+  if (/^【.*回報/.test(t)) return true;
+  if (/已自動上傳報告/i.test(t)) return true;
+  if (/^#{1,6}\s*(驗收|自查|Summary)/i.test(t)) return true;
+  if (/N[_＝=]\s*\d+|≤\s*\d+|≥\s*\d+|\/\s*7\b/.test(t)) return true;
+  if (/^(\(?[a-g]\)|\d+[\.\)、])\s*.{0,160}$/i.test(t) && /通過|失敗|驗收|✅|❌|基線|tsc|estTokens|duplicate/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+function paragraphDuplicatesInjected(para: string, injectedText: string): boolean {
+  const p = para.trim();
+  if (p.length < 40) return false;
+  if (injectedText.includes(p)) return true;
+  const needle = p.slice(0, Math.min(120, p.length));
+  if (needle.length >= 40 && injectedText.includes(needle)) return true;
+  const lines = p
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 20 && !isT2PreservedLine(l));
+  if (lines.length >= 2) {
+    const hit = lines.filter((l) => injectedText.includes(l)).length;
+    if (hit / lines.length >= 0.5) return true;
+  }
+  return false;
+}
+
+function matchInjectedReports(
+  content: string,
+  injected: InjectedReportRef[],
+): InjectedReportRef[] {
+  const { ids, paths } = extractReportRefsFromText(content);
+  const idSet = new Set(ids.map((x) => x.toLowerCase()));
+  const pathSet = new Set(paths);
+  const out: InjectedReportRef[] = [];
+  const seen = new Set<string>();
+  for (const r of injected) {
+    const key = r.id.toLowerCase();
+    const pathHit = (r.paths ?? []).some((p) => pathSet.has(p));
+    if (!idSet.has(key) && !pathHit) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(r);
+  }
+  return out;
+}
+
+/**
+ * T2：若 Cursor 回報引用的報告已注入正文／摘要，將重複段落換成〔見報告 X〕；
+ * 保留驗收數字、自查清單、exit／字數等指標列。
+ */
+export function dedupeMessageAgainstInjectedReports(
+  content: string,
+  injected: InjectedReportRef[],
+): string {
+  if (!content || !injected.length) return content;
+  const matched = matchInjectedReports(content, injected);
+  if (!matched.length) return content;
+
+  const combinedInjected = matched.map((r) => r.injectedText).join("\n");
+  const label = matched.map((r) => r.id).join("、");
+  const refLine = `〔見報告 ${label}〕`;
+
+  const paras = content.split(/\n{2,}/);
+  const out: string[] = [];
+  let replaced = false;
+  for (const para of paras) {
+    const lines = para.split("\n");
+    const keepLines = lines.filter((l) => isT2PreservedLine(l));
+    const bodyLines = lines.filter((l) => !isT2PreservedLine(l));
+    const bodyPara = bodyLines.join("\n").trim();
+    if (bodyPara && paragraphDuplicatesInjected(bodyPara, combinedInjected)) {
+      const next = [...keepLines];
+      if (!replaced) {
+        next.push(refLine);
+        replaced = true;
+      } else if (!next.some((l) => /〔見報告/.test(l))) {
+        // 已換過則略過重複正文段，只留保留列
+      }
+      const joined = next.join("\n").trim();
+      if (joined) out.push(joined);
+      continue;
+    }
+    out.push(para);
+  }
+
+  if (!replaced) {
+    // 整篇高度重疊但分段沒抓到：在文末附參照並裁掉與注入重疊的長段
+    const flat = content.trim();
+    if (paragraphDuplicatesInjected(flat, combinedInjected)) {
+      const kept = content
+        .split("\n")
+        .filter((l) => isT2PreservedLine(l) || l.trim().length === 0)
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      return kept ? `${kept}\n${refLine}` : refLine;
+    }
+    return content;
+  }
+
+  return out.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function dedupeHistoryAgainstInjectedReports<
+  T extends { role: string; content: string; structured?: Record<string, unknown> | null },
+>(messages: T[], injected: InjectedReportRef[] | undefined): T[] {
+  if (!injected?.length || !messages.length) return messages;
+  return messages.map((m) => {
+    if (!isCursorReportMessage(m)) return m;
+    const next = dedupeMessageAgainstInjectedReports(m.content, injected);
+    return next === m.content ? m : { ...m, content: next };
+  });
+}
+
 /**
  * 主持人歷史：起點對齊格線（每 historyWindowStep 則才前移），超出字數也按格線前移；
  * 較舊訊息依自身內容固定壓縮。連續幾回合送出的開頭完全相同，才命中 prompt cache。
  * T1：可經 excludeMessageId／currentTurnContent 排除本回合訊息（不計入預算）。
  * T4：未顯式傳 maxChars 時，依帳本＋記憶摘要決定 8000／14000。
+ * T2：可經 injectedReports 對 Cursor 回報與已注入報告去重（在預算計算前套用）。
  */
 export function selectStrategyHistory<
   T extends { role: string; content: string; id?: string; structured?: Record<string, unknown> | null },
@@ -328,9 +500,13 @@ export function selectStrategyHistory<
     currentTurnContent?: string;
     hasLedgerItems?: boolean;
     hasRoomMemorySummary?: boolean;
+    /** T2 */
+    injectedReports?: InjectedReportRef[];
   },
 ): T[] {
-  const filtered = excludeCurrentTurnFromHistory(messages, opts);
+  const afterT1 = excludeCurrentTurnFromHistory(messages, opts);
+  // T2：先去重再算預算，避免重複報告正文佔滿近期對話額度
+  const filtered = dedupeHistoryAgainstInjectedReports(afterT1, opts?.injectedReports);
   const minKeep = Math.max(2, opts?.minKeep ?? STRATEGY_LIMITS.historyMinMessages);
   const step = Math.max(1, opts?.step ?? STRATEGY_LIMITS.historyWindowStep);
   const maxChars = Math.max(
@@ -404,7 +580,7 @@ function oneLine(content: string, max = 60): string {
 export function buildReportInjection(
   reports: InjectableReport[],
   opts: { lastHostTurnAt: number; focusIds: string[]; packageSince?: number },
-): { bodies: string; index: string; injectedIds: string[] } {
+): { bodies: string; index: string; injectedIds: string[]; injectedReports: InjectedReportRef[] } {
   const L = STRATEGY_LIMITS;
   const focus = new Set(opts.focusIds.slice(0, L.reportFocusMax));
   const since = opts.packageSince ?? 0;
@@ -426,6 +602,7 @@ export function buildReportInjection(
 
   let bodies = "";
   const injectedIds: string[] = [];
+  const injectedReports: InjectedReportRef[] = [];
   for (const parts of ordered) {
     const head = parts
       .map((r) => `${r.id}${r.requestId ? ` [${r.requestId}]` : ""}`)
@@ -446,6 +623,26 @@ export function buildReportInjection(
     if (bodies.length + block.length > L.reportsInjectMaxChars) continue;
     bodies += block;
     injectedIds.push(...parts.map((r) => r.id));
+    const pathRe = /opt_reports\/[\w.\-]+\.md/gi;
+    const paths = [
+      ...new Set(
+        parts.flatMap((r) => {
+          const fromTitle = [...(r.title.match(pathRe) ?? [])];
+          pathRe.lastIndex = 0;
+          const fromBody = [...(r.content.match(pathRe) ?? [])];
+          pathRe.lastIndex = 0;
+          return [...fromTitle, ...fromBody];
+        }),
+      ),
+    ];
+    for (const r of parts) {
+      injectedReports.push({
+        id: r.id,
+        title: r.title,
+        injectedText: body,
+        paths: paths.length ? paths : undefined,
+      });
+    }
   }
 
   const injectedSet = new Set(injectedIds);
@@ -460,7 +657,7 @@ export function buildReportInjection(
     }
     index += line;
   }
-  return { bodies, index: index.trimEnd(), injectedIds };
+  return { bodies, index: index.trimEnd(), injectedIds, injectedReports };
 }
 
 export type StrategyDossier = {
