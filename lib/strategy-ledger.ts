@@ -4,6 +4,9 @@
  * 純函式（不碰 DB），方便測試。
  */
 
+import { gapFingerprint, isSameGap } from "./gap-fingerprint";
+import { validateLedgerBatch, type LedgerBatchError } from "./ledger-batch";
+
 export type LedgerItemStatus = "todo" | "in_progress" | "done" | "parked" | "blocked";
 
 export const LEDGER_ITEM_STATUSES: LedgerItemStatus[] = ["todo", "in_progress", "done", "parked", "blocked"];
@@ -42,6 +45,10 @@ export type WorkPackage = {
   rejectCount: number;
   status: WorkPackageStatus;
   lastRejectReason?: string;
+  /** 歷次退回理由（帳本 JSON 內，供同缺口指紋比對；非 DB 欄位） */
+  rejectGapHistory?: string[];
+  /** 同缺口升級時寫入 duplicate_gap:<指紋> */
+  note?: string;
   createdAt: number;
   updatedAt: number;
 };
@@ -227,6 +234,15 @@ function normalizePackage(raw: unknown, now: number): WorkPackage | null {
   };
   const lastRejectReason = str(r.lastRejectReason);
   if (lastRejectReason) pkg.lastRejectReason = clip(lastRejectReason, L.noteMaxChars);
+  const gapHist = Array.isArray(r.rejectGapHistory)
+    ? r.rejectGapHistory
+        .map((x) => clip(str(x), L.noteMaxChars))
+        .filter(Boolean)
+        .slice(-L.packageListMax)
+    : [];
+  if (gapHist.length) pkg.rejectGapHistory = gapHist;
+  const note = str(r.note);
+  if (note) pkg.note = clip(note, L.noteMaxChars);
   return pkg;
 }
 
@@ -340,6 +356,8 @@ export type LedgerTurnResult = {
   /** 本回合帳本做了哪些事（給回應與紀錄） */
   events: string[];
   escalated: boolean;
+  /** 路線圖批次驗證失敗時的錯誤（ok 時為空陣列） */
+  batchErrors: LedgerBatchError[];
 };
 
 function instructionText(x: unknown): string {
@@ -638,8 +656,17 @@ export function applyLedgerTurn(
   const events: string[] = [];
   const held: HeldInstruction[] = [];
   const wasEscalated = ledger.currentPackage?.status === "escalated";
+  let batchErrors: LedgerBatchError[] = [];
 
-  applyOps(ledger, turn.ledgerOps, now, events);
+  // 路線圖整批驗證：失敗則不套用任何 op（不截斷、不部分套用）
+  const batch = validateLedgerBatch(ledger, turn.ledgerOps);
+  if (!batch.ok) {
+    batchErrors = batch.errors;
+    const codes = [...new Set(batch.errors.map((e) => e.code))].join(",");
+    events.push(`batch_rejected:${codes || "unknown"}`);
+  } else {
+    applyOps(ledger, batch.normalizedOps, now, events);
+  }
 
   // 僵局處置：已僵局，或本回合剛第二次退回，只要有 narrow／alternate＋新包（或 park）就同回合放行，不必等網頁批准
   let escalationResolved = false;
@@ -713,10 +740,21 @@ export function applyLedgerTurn(
       judged.rejectCount += 1;
       const reason = clip(str(turn.verdictReason), LEDGER_LIMITS.noteMaxChars);
       if (reason) judged.lastRejectReason = reason;
-      if (judged.rejectCount >= LEDGER_LIMITS.rejectEscalateAt) {
+      const history = Array.isArray(judged.rejectGapHistory) ? judged.rejectGapHistory : [];
+      const duplicateGap = Boolean(reason) && history.some((prev) => isSameGap(prev, reason));
+      if (reason) {
+        judged.rejectGapHistory = [...history, reason].slice(-LEDGER_LIMITS.packageListMax);
+      }
+      if (duplicateGap || judged.rejectCount >= LEDGER_LIMITS.rejectEscalateAt) {
         judged.status = "escalated";
         justEscalated = true;
-        events.push(`工作包 ${judged.id} 已退回 ${judged.rejectCount} 次 → 進入僵局處置`);
+        if (duplicateGap) {
+          const fp = gapFingerprint(reason);
+          judged.note = `duplicate_gap:${fp}`;
+          events.push(`工作包 ${judged.id} 同缺口重複（duplicate_gap:${fp}）→ 進入僵局處置`);
+        } else {
+          events.push(`工作包 ${judged.id} 已退回 ${judged.rejectCount} 次 → 進入僵局處置`);
+        }
       } else {
         judged.status = "executing";
         events.push(`工作包 ${judged.id} 退回第 ${judged.rejectCount} 次${reason ? `：${clip(reason, 60)}` : ""}`);
@@ -773,9 +811,14 @@ export function applyLedgerTurn(
     const pkg = normalizePackage(
       {
         ...(turn.workPackage as Record<string, unknown>),
-        rejectCount: sameOpen ? prev.rejectCount : 0,
+        rejectCount: sameOpen ? prev!.rejectCount : 0,
+        rejectGapHistory: sameOpen ? prev!.rejectGapHistory : undefined,
+        note: sameOpen ? prev!.note : undefined,
+        lastRejectReason: sameOpen
+          ? (turn.workPackage as Record<string, unknown>).lastRejectReason ?? prev!.lastRejectReason
+          : (turn.workPackage as Record<string, unknown>).lastRejectReason,
         status: "executing",
-        createdAt: sameOpen ? prev.createdAt : now,
+        createdAt: sameOpen ? prev!.createdAt : now,
         updatedAt: now,
       },
       now,
@@ -861,7 +904,7 @@ export function applyLedgerTurn(
     ledger.log = [...ledger.log, clip(line, 200)].slice(-LEDGER_LIMITS.logMax);
   }
 
-  return { ledger, allowedInstructions, allowedReportRequests, held, events, escalated };
+  return { ledger, allowedInstructions, allowedReportRequests, held, events, escalated, batchErrors };
 }
 
 // ─── 注入給主持人的文字 ───────────────────────────────────────────

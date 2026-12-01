@@ -8,6 +8,7 @@ import {
   type StrategyTemplate,
 } from "./strategy-templates";
 import { normalizeSuggestedAsks } from "./strategy-suggested-asks";
+import { summarizeReportForInject } from "./strategy-report-summary";
 
 export type StrategyPlanStatus =
   | "pending_code"
@@ -82,6 +83,7 @@ export const STRATEGY_LIMITS = {
   /** 主持人歷史視窗：至少保留則數；起點對齊 historyWindowStep 的倍數（前綴穩定才吃得到 prompt cache） */
   historyMinMessages: 8,
   historyWindowStep: 4,
+  /** 近期對話預設預算；有帳本＋記憶摘要時改走 strategyHistoryCharBudget() → 8000 */
   strategyHistoryCharBudget: 14000,
   /** 歷史中較舊主持人回覆的固定壓縮上限（與聊天的舊回覆相同；使用者原文不裁） */
   historyOlderAssistantMaxChars: 1800,
@@ -234,11 +236,84 @@ export function isHistoryExcluded(structured: Record<string, unknown> | null | u
 }
 
 /**
+ * 近期對話字數預算（T4）：帳本有項目且會議室記憶摘要非空 → 8000；其餘維持 14000。
+ */
+export function strategyHistoryCharBudget(opts?: {
+  hasLedgerItems?: boolean;
+  hasRoomMemorySummary?: boolean;
+}): number {
+  if (opts?.hasLedgerItems && opts?.hasRoomMemorySummary) return 8000;
+  return STRATEGY_LIMITS.strategyHistoryCharBudget;
+}
+
+/** route／absorb 組裝 selectStrategyHistory 參數（可單測；不含 DB）。 */
+export type StrategyHistorySelectInput = {
+  offset?: number;
+  lean?: boolean;
+  excludeMessageId?: string;
+  currentTurnContent?: string;
+  hasLedgerItems?: boolean;
+  hasRoomMemorySummary?: boolean;
+};
+
+export function strategyHistorySelectOpts(input: StrategyHistorySelectInput): {
+  offset?: number;
+  minKeep?: number;
+  maxChars?: number;
+  olderAssistantMaxChars?: number;
+  excludeMessageId?: string;
+  currentTurnContent?: string;
+  hasLedgerItems?: boolean;
+  hasRoomMemorySummary?: boolean;
+} {
+  const turn = {
+    excludeMessageId: input.excludeMessageId,
+    currentTurnContent: input.currentTurnContent,
+    hasLedgerItems: input.hasLedgerItems,
+    hasRoomMemorySummary: input.hasRoomMemorySummary,
+  };
+  if (input.lean) {
+    return {
+      ...turn,
+      offset: input.offset,
+      minKeep: STRATEGY_LIMITS.leanHistoryMinMessages,
+      maxChars: STRATEGY_LIMITS.leanHistoryCharBudget,
+      olderAssistantMaxChars: STRATEGY_LIMITS.leanOlderAssistantMaxChars,
+    };
+  }
+  return { ...turn, offset: input.offset };
+}
+
+/** T1：自歷史中排除本回合訊息；有 id 優先，否則只排除最新一則內容全等者。 */
+export function excludeCurrentTurnFromHistory<
+  T extends { id?: string; content: string },
+>(
+  messages: T[],
+  opts?: { excludeMessageId?: string; currentTurnContent?: string },
+): T[] {
+  if (!messages.length) return messages;
+  const id = opts?.excludeMessageId?.trim();
+  if (id) return messages.filter((m) => m.id !== id);
+
+  const content = opts?.currentTurnContent;
+  if (typeof content === "string") {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]!.content === content) {
+        return messages.slice(0, i).concat(messages.slice(i + 1));
+      }
+    }
+  }
+  return messages;
+}
+
+/**
  * 主持人歷史：起點對齊格線（每 historyWindowStep 則才前移），超出字數也按格線前移；
  * 較舊訊息依自身內容固定壓縮。連續幾回合送出的開頭完全相同，才命中 prompt cache。
+ * T1：可經 excludeMessageId／currentTurnContent 排除本回合訊息（不計入預算）。
+ * T4：未顯式傳 maxChars 時，依帳本＋記憶摘要決定 8000／14000。
  */
 export function selectStrategyHistory<
-  T extends { role: string; content: string; structured?: Record<string, unknown> | null },
+  T extends { role: string; content: string; id?: string; structured?: Record<string, unknown> | null },
 >(
   messages: T[],
   opts?: {
@@ -247,24 +322,38 @@ export function selectStrategyHistory<
     maxChars?: number;
     offset?: number;
     olderAssistantMaxChars?: number;
+    /** 本回合訊息 id（優先） */
+    excludeMessageId?: string;
+    /** 無 id 時：只排除最新一則、內容與本回合全等者 */
+    currentTurnContent?: string;
+    hasLedgerItems?: boolean;
+    hasRoomMemorySummary?: boolean;
   },
 ): T[] {
+  const filtered = excludeCurrentTurnFromHistory(messages, opts);
   const minKeep = Math.max(2, opts?.minKeep ?? STRATEGY_LIMITS.historyMinMessages);
   const step = Math.max(1, opts?.step ?? STRATEGY_LIMITS.historyWindowStep);
-  const maxChars = Math.max(500, opts?.maxChars ?? STRATEGY_LIMITS.strategyHistoryCharBudget);
+  const maxChars = Math.max(
+    500,
+    opts?.maxChars ??
+      strategyHistoryCharBudget({
+        hasLedgerItems: opts?.hasLedgerItems,
+        hasRoomMemorySummary: opts?.hasRoomMemorySummary,
+      }),
+  );
   // offset＝這批訊息之前還有幾則（DB 只撈最新 N 則時）；格線以整房的絕對序號計算
   const offset = Math.max(0, Math.floor(opts?.offset ?? 0));
-  if (!messages.length) return [];
+  if (!filtered.length) return [];
 
-  const total = offset + messages.length;
+  const total = offset + filtered.length;
   let startAbs = total <= minKeep ? 0 : Math.floor((total - minKeep) / step) * step;
   if (startAbs < offset) startAbs = Math.ceil(offset / step) * step;
   const counted = (m: T) => (isHistoryExcluded(m.structured) ? 0 : m.content?.length ?? 0);
-  const charsFrom = (abs: number) => messages.slice(abs - offset).reduce((n, m) => n + counted(m), 0);
+  const charsFrom = (abs: number) => filtered.slice(abs - offset).reduce((n, m) => n + counted(m), 0);
   while (startAbs + step < total && charsFrom(startAbs) > maxChars) startAbs += step;
 
-  const localStart = Math.min(Math.max(0, startAbs - offset), Math.max(0, messages.length - 2));
-  let slice = messages
+  const localStart = Math.min(Math.max(0, startAbs - offset), Math.max(0, filtered.length - 2));
+  let slice = filtered
     .slice(localStart)
     .filter((m) => (m.role === "user" || m.role === "assistant") && !isHistoryExcluded(m.structured));
   while (slice.length > 1 && slice[0]!.role !== "user") slice = slice.slice(1);
@@ -310,7 +399,7 @@ function oneLine(content: string, max = 60): string {
 
 /**
  * 報告注入：放「上一回合之後新上傳」、目前工作包開始後上傳（驗收前）與主持人指名（reportFocus）的報告正文，
- * 同系列分段合併；其餘只進索引。
+ * 同系列分段合併；其餘只進索引。T5：非 reportFocus 先合併再摘要；focus 仍全文（受系列上限）。
  */
 export function buildReportInjection(
   reports: InjectableReport[],
@@ -342,9 +431,17 @@ export function buildReportInjection(
       .map((r) => `${r.id}${r.requestId ? ` [${r.requestId}]` : ""}`)
       .join("、");
     const merged = parts.map((r) => r.content).join("\n");
-    const body = merged.length > L.reportSeriesInjectMaxChars
-      ? `${merged.slice(0, L.reportSeriesInjectMaxChars)}\n…[截斷]`
-      : merged;
+    const focused = parts.some((r) => focus.has(r.id));
+    const primaryId = parts[parts.length - 1]!.id;
+    let body: string;
+    if (focused) {
+      body =
+        merged.length > L.reportSeriesInjectMaxChars
+          ? `${merged.slice(0, L.reportSeriesInjectMaxChars)}\n…[截斷]`
+          : merged;
+    } else {
+      body = summarizeReportForInject(primaryId, merged);
+    }
     const block = `\n### 報告 ${head}：${parts[0]!.title}${parts.length > 1 ? `（${parts.length} 段已合併）` : ""}\n${body}\n`;
     if (bodies.length + block.length > L.reportsInjectMaxChars) continue;
     bodies += block;
@@ -549,6 +646,9 @@ async function createTables(): Promise<void> {
     `ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS speaker_label TEXT`,
     `ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS turn_id TEXT`,
     `ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS completion_status TEXT`,
+    `ALTER TABLE strategy_dispatch_items ADD COLUMN IF NOT EXISTS started_at BIGINT`,
+    `ALTER TABLE strategy_dispatch_items ADD COLUMN IF NOT EXISTS executing_at BIGINT`,
+    `ALTER TABLE strategy_dispatch_items ADD COLUMN IF NOT EXISTS reported_at BIGINT`,
   ]);
 
   await execAll([
@@ -1032,6 +1132,56 @@ export function readDossier(meta: Record<string, unknown>): StrategyDossier {
 
 function clip(s: string, n: number): string {
   return s.length <= n ? s : `${s.slice(0, n)}…`;
+}
+
+/** T3：從帳本抽出目前／紀錄中的工作包 id（不查 DB） */
+export function ledgerPackageIdsForDossier(ledger: {
+  currentPackage?: { id?: string } | null;
+  log?: string[];
+}): { currentPackageId: string | null; knownPackageIds: string[] } {
+  const known: string[] = [];
+  const current = typeof ledger.currentPackage?.id === "string" ? ledger.currentPackage.id.trim() : "";
+  if (current) known.push(current);
+  for (const line of ledger.log ?? []) {
+    const matches = String(line).match(/wp-[A-Za-z0-9][A-Za-z0-9_.\-/]*/g);
+    if (!matches) continue;
+    for (const id of matches) {
+      if (!known.includes(id)) known.push(id);
+    }
+  }
+  return { currentPackageId: current || null, knownPackageIds: known };
+}
+
+/**
+ * T3：注入用 dossier 複本——fPlan 僅在 workPackageId 屬於目前／紀錄工作包時保留；
+ * findings／decisions 各取最新 10 則。不改寫傳入的持久化物件。
+ */
+export function filterDossierForInject(
+  dossier: StrategyDossier,
+  opts?: { currentPackageId?: string | null; knownPackageIds?: Iterable<string> },
+): StrategyDossier {
+  const known = new Set(opts?.knownPackageIds ?? []);
+  const cur = opts?.currentPackageId?.trim();
+  if (cur) known.add(cur);
+  const wpId =
+    dossier.fPlan && typeof dossier.fPlan.workPackageId === "string"
+      ? String(dossier.fPlan.workPackageId).trim()
+      : "";
+  const injectFPlan = wpId && known.has(wpId) ? dossier.fPlan : null;
+  return {
+    strategies: { ...dossier.strategies },
+    findings: dossier.findings.slice(-10),
+    decisions: dossier.decisions.slice(-10),
+    fPlan: injectFPlan,
+  };
+}
+
+/** T3：dossier 注入字串（route 用） */
+export function formatDossierForInject(
+  dossier: StrategyDossier,
+  opts?: { currentPackageId?: string | null; knownPackageIds?: Iterable<string> },
+): string {
+  return JSON.stringify(filterDossierForInject(dossier, opts));
 }
 
 /** 合併模型回傳的 memoryUpdates；超過 dossierMaxChars 時先丟最舊的 findings／decisions。 */
@@ -1708,16 +1858,67 @@ export async function queryRoomContent(
 
 export type DispatchStatus = "pending" | "dispatched" | "done" | "rejected";
 
-function mapDispatch(row: Record<string, unknown>) {
+/** queuedAt 語意對應 createdAt；缺任一端點則該段 ms 為 null */
+export function computeDispatchDurations(input: {
+  createdAt: number;
+  startedAt: number | null;
+  executingAt: number | null;
+  reportedAt: number | null;
+}): { queueMs: number | null; startupMs: number | null; runMs: number | null } {
+  const { createdAt, startedAt, executingAt, reportedAt } = input;
+  const queueMs =
+    startedAt != null && Number.isFinite(startedAt) && Number.isFinite(createdAt)
+      ? startedAt - createdAt
+      : null;
+  const startupMs =
+    executingAt != null && startedAt != null && Number.isFinite(executingAt) && Number.isFinite(startedAt)
+      ? executingAt - startedAt
+      : null;
+  const runMs =
+    reportedAt != null && executingAt != null && Number.isFinite(reportedAt) && Number.isFinite(executingAt)
+      ? reportedAt - executingAt
+      : null;
+  return { queueMs, startupMs, runMs };
+}
+
+/** 只在對應欄位仍為 null 時寫入；供 markDispatchStarted 與單元測試共用 */
+export function nextDispatchPhaseTimestamps(
+  current: { startedAt: number | null; executingAt: number | null },
+  phase: "started" | "executing",
+  now: number,
+): { startedAt: number | null; executingAt: number | null; changed: boolean } {
+  if (phase === "started") {
+    if (current.startedAt != null) {
+      return { startedAt: current.startedAt, executingAt: current.executingAt, changed: false };
+    }
+    return { startedAt: now, executingAt: current.executingAt, changed: true };
+  }
+  if (current.executingAt != null) {
+    return { startedAt: current.startedAt, executingAt: current.executingAt, changed: false };
+  }
+  return { startedAt: current.startedAt, executingAt: now, changed: true };
+}
+
+export function mapDispatch(row: Record<string, unknown>) {
+  const createdAt = Number(row.created_at);
+  const startedAt = row.started_at == null ? null : Number(row.started_at);
+  const executingAt = row.executing_at == null ? null : Number(row.executing_at);
+  const reportedAt = row.reported_at == null ? null : Number(row.reported_at);
   return {
     id: String(row.id),
     sessionId: String(row.session_id),
     instruction: safeJson(row.instruction_json, {} as unknown),
     status: String(row.status) as DispatchStatus,
     note: String(row.note ?? ""),
-    createdAt: Number(row.created_at),
+    createdAt,
+    /** queuedAt 別名：等同 createdAt */
+    queuedAt: createdAt,
     dispatchedAt: row.dispatched_at == null ? null : Number(row.dispatched_at),
     doneAt: row.done_at == null ? null : Number(row.done_at),
+    startedAt,
+    executingAt,
+    reportedAt,
+    durations: computeDispatchDurations({ createdAt, startedAt, executingAt, reportedAt }),
   };
 }
 
@@ -2012,6 +2213,48 @@ export async function applySessionPauseAction(
   return { session, closedCount, remainingDispatched };
 }
 
+/** 代理回報開始／進入執行；僅在對應時間欄仍為 null 時寫入 */
+export async function markDispatchStarted(
+  userId: string,
+  dispatchId: string,
+  phase: "started" | "executing",
+): Promise<{ ok: boolean; sessionId?: string; changed?: boolean }> {
+  await ensureTables();
+  const existing = (await db()
+    .prepare(
+      `SELECT session_id, started_at, executing_at FROM strategy_dispatch_items
+       WHERE id = ? AND user_id = ? AND status = 'dispatched'`,
+    )
+    .get(dispatchId, userId)) as Record<string, unknown> | undefined;
+  if (!existing) return { ok: false };
+
+  const sessionId = String(existing.session_id);
+  const current = {
+    startedAt: existing.started_at == null ? null : Number(existing.started_at),
+    executingAt: existing.executing_at == null ? null : Number(existing.executing_at),
+  };
+  const next = nextDispatchPhaseTimestamps(current, phase, nowMs());
+  if (!next.changed) return { ok: true, sessionId, changed: false };
+
+  if (phase === "started") {
+    await db()
+      .prepare(
+        `UPDATE strategy_dispatch_items SET started_at = ?
+         WHERE id = ? AND user_id = ? AND status = 'dispatched' AND started_at IS NULL`,
+      )
+      .run(next.startedAt, dispatchId, userId);
+  } else {
+    await db()
+      .prepare(
+        `UPDATE strategy_dispatch_items SET executing_at = ?
+         WHERE id = ? AND user_id = ? AND status = 'dispatched' AND executing_at IS NULL`,
+      )
+      .run(next.executingAt, dispatchId, userId);
+  }
+  await touchSessionUpdatedAt(userId, sessionId);
+  return { ok: true, sessionId, changed: true };
+}
+
 export async function markDispatchDone(
   userId: string,
   dispatchId: string,
@@ -2027,12 +2270,14 @@ export async function markDispatchDone(
   if (!existing) return { ok: false };
 
   const sessionId = String(existing.session_id);
+  const ts = nowMs();
   const r = await db()
     .prepare(
-      `UPDATE strategy_dispatch_items SET status = 'done', done_at = ?, note = ?
+      `UPDATE strategy_dispatch_items
+       SET status = 'done', done_at = ?, reported_at = COALESCE(reported_at, ?), note = ?
        WHERE id = ? AND user_id = ? AND status = 'dispatched'`,
     )
-    .run(nowMs(), clip(note.trim(), 2000), dispatchId, userId);
+    .run(ts, ts, clip(note.trim(), 2000), dispatchId, userId);
   if ((r.changes ?? 0) <= 0) return { ok: false };
 
   const sess = await getStrategySession(userId, sessionId);

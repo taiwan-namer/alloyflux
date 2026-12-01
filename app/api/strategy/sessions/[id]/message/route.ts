@@ -38,9 +38,11 @@ import {
   type LeanTurnType,
   ensureDefaultWorkspace,
   extractJsonObject,
+  formatDossierForInject,
   getStrategySession,
   getStrategyTemplateById,
   getStrategyWorkspace,
+  ledgerPackageIdsForDossier,
   listRunsForSession,
   listSessionDispatch,
   listSessionMessages,
@@ -52,6 +54,7 @@ import {
   leadStreamWatchdog,
   resolveSessionMembers,
   selectStrategyHistory,
+  strategyHistorySelectOpts,
   STRATEGY_LIMITS,
   STRATEGY_SESSION_STATUSES,
   updateStrategySession,
@@ -72,6 +75,7 @@ import {
   userAuthorizedIrreversible,
   type HeldInstruction,
 } from "@/lib/strategy-ledger";
+import { assembleDispatchItems } from "@/lib/gap-fingerprint";
 import { randomUUID } from "crypto";
 
 export const dynamic = "force-dynamic";
@@ -283,7 +287,7 @@ async function buildContextBlock(
     session.summary ? `## 本會議室上一版摘要\n${session.summary}` : "",
     queryBodies ? `## 上一回合 roomQueries 的結果${queryBodies}` : "",
     memoryBlock,
-    `## 策略檔案夾 dossier\n${JSON.stringify(dossier)}`,
+    `## 策略檔案夾 dossier\n${formatDossierForInject(dossier, ledgerPackageIdsForDossier(ledger))}`,
     // 帳本已列「你上一回合下的指令」時不重複
     ledger.lastHostTurn
       ? ""
@@ -314,21 +318,27 @@ async function buildUpstream(
   includeCurrentUserInHistory: boolean,
   lastHostTurnAt: number,
   lean = false,
+  historyCtx?: {
+    excludeMessageId?: string;
+    hasLedgerItems?: boolean;
+    hasRoomMemorySummary?: boolean;
+  },
 ): Promise<ChatMessage[]> {
   // 起點對齊整房絕對序號的格線，連續幾回合開頭相同才吃得到 prompt cache
   const page = await listSessionMessagesPage(authUserId, sessionId, { limit: L.historyFetchLimit });
   const fetched = page.messages;
   const offset = Math.max(0, page.total - fetched.length);
+  // C1：T1 排除本回合（id 優先，否則 content 全等最新一則）＋ T4 條件預算
   const bounded = selectStrategyHistory(
     fetched,
-    lean
-      ? {
-          offset,
-          minKeep: L.leanHistoryMinMessages,
-          maxChars: L.leanHistoryCharBudget,
-          olderAssistantMaxChars: L.leanOlderAssistantMaxChars,
-        }
-      : { offset },
+    strategyHistorySelectOpts({
+      lean,
+      offset,
+      excludeMessageId: historyCtx?.excludeMessageId,
+      currentTurnContent: content,
+      hasLedgerItems: historyCtx?.hasLedgerItems,
+      hasRoomMemorySummary: historyCtx?.hasRoomMemorySummary,
+    }),
   );
   const upstream: ChatMessage[] = bounded.map((m) => ({
     role: m.role as "user" | "assistant",
@@ -359,11 +369,12 @@ async function buildUpstream(
     .filter(Boolean)
     .join("\n\n");
 
-  if (includeCurrentUserInHistory) {
-    const last = upstream[upstream.length - 1];
-    if (last?.role === "user") {
-      last.content = `${block}\n\n---\n# 本回合訊息\n${last.content}`;
-    }
+  // T1 排除後歷史末則通常不再是本回合；僅當末則仍為本回合原文時才原地改寫
+  const last = upstream[upstream.length - 1];
+  const canReuseLastUser =
+    includeCurrentUserInHistory && last?.role === "user" && last.content === content;
+  if (canReuseLastUser && last) {
+    last.content = `${block}\n\n---\n# 本回合訊息\n${last.content}`;
   } else {
     upstream.push({
       role: "user",
@@ -701,7 +712,7 @@ async function handleJsonMode(opts: {
 
   const startedAt = Date.now();
   const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
-  const [, { contextBlock, dossier }, convId] = await Promise.all([
+  const [userMsg, { contextBlock, dossier }, convId] = await Promise.all([
     addSessionMessage({
       sessionId,
       userId: authUserId,
@@ -717,9 +728,15 @@ async function handleJsonMode(opts: {
       hidden: true,
     }),
   ]);
-  const lastHostTurnAt = readLedger(session.meta).lastHostTurn?.at ?? 0;
+  const ledger = readLedger(session.meta);
+  const lastHostTurnAt = ledger.lastHostTurn?.at ?? 0;
+  const historyCtx = {
+    excludeMessageId: userMsg.id,
+    hasLedgerItems: ledger.items.length > 0,
+    hasRoomMemorySummary: Boolean(formatStrategyRoomMemory(session.meta, session.id).trim()),
+  };
   const [upstream] = await Promise.all([
-    buildUpstream(authUserId, sessionId, contextBlock, content, true, lastHostTurnAt, lean),
+    buildUpstream(authUserId, sessionId, contextBlock, content, true, lastHostTurnAt, lean, historyCtx),
     addUserMessage(convId, content, model.id),
   ]);
 
@@ -1021,7 +1038,12 @@ async function finalizeTurn(input: {
   const held: HeldInstruction[] = (ledgerResult?.held ?? []).filter(
     (h) => !isNoOpDispatchInstruction(h.text),
   );
-  const toDispatch = [...allowedInstructions, ...allowedReportRequests];
+  // 同 itemId 合併為 1 筆；工作包有 acceptance 時附驗收自查清單
+  const dispatchInstructions = assembleDispatchItems(
+    allowedInstructions,
+    ledgerResult?.ledger.currentPackage ?? null,
+  );
+  const toDispatch = [...dispatchInstructions, ...allowedReportRequests];
   const autopilotEnabled = Boolean(baseMeta?.autopilot);
   const prevAutopilotStreak = Number(baseMeta?.autopilotStreak || 0);
   const autopilotHitCap = !input.fromWeb && autopilotEnabled && prevAutopilotStreak >= AUTOPILOT_MAX_STREAK;
@@ -1302,7 +1324,7 @@ async function handleStreamMode(opts: {
   const researchOpts = { researchQuery: fromWeb ? content : "", cacheAffinityId: sessionId };
   const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
   // 串流開始即 idempotent 落庫 user，避免 abort 提前 return 丟訊
-  await addSessionMessage({
+  const userMsg = await addSessionMessage({
     sessionId,
     userId: authUserId,
     role: "user",
@@ -1362,7 +1384,8 @@ async function handleStreamMode(opts: {
           controller.close();
           return;
         }
-        const lastHostTurnAt = readLedger(session.meta).lastHostTurn?.at ?? 0;
+        const ledger = readLedger(session.meta);
+        const lastHostTurnAt = ledger.lastHostTurn?.at ?? 0;
         upstreamBase = await buildUpstream(
           authUserId,
           sessionId,
@@ -1371,6 +1394,11 @@ async function handleStreamMode(opts: {
           false,
           lastHostTurnAt,
           lean,
+          {
+            excludeMessageId: userMsg.id,
+            hasLedgerItems: ledger.items.length > 0,
+            hasRoomMemorySummary: Boolean(formatStrategyRoomMemory(session.meta, session.id).trim()),
+          },
         );
       } catch (e) {
         if (isAbortError(e) || req.signal.aborted) {

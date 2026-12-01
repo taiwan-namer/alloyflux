@@ -16,10 +16,12 @@ import {
 } from "@/lib/conversation-state";
 import { newId } from "@/lib/db";
 import { estimateTokensApprox } from "@/lib/research-v2/token-budget";
+import { readLedger } from "@/lib/strategy-ledger";
 import {
   listSessionMessagesBetween,
   listSessionMessagesPage,
   selectStrategyHistory,
+  strategyHistorySelectOpts,
   STRATEGY_LIMITS,
   type StrategySessionMessageRow,
 } from "@/lib/strategy-loop";
@@ -29,11 +31,18 @@ const ABSORB_PAGE = 40;
 const USER_SPEC_KEEP = 3;
 const USER_SPEC_CHARS = 2800;
 const USER_SPEC_INJECT_CHARS = 4500;
+/** M1：待確認項目經幾次摘要仍未確認就停止注入 */
+export const PENDING_ABSORB_INJECT_MAX = 3;
 
 export type UserSpec = {
   messageId: string;
   createdAt: number;
   text: string;
+};
+
+/** 既有 StateEntry JSON 內加 absorbCount（不改 DB schema） */
+export type RoomStateEntry = ConversationStateNote["openQuestions"][number] & {
+  absorbCount?: number;
 };
 
 type RoomMemory = {
@@ -61,12 +70,117 @@ function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
-function entries(raw: unknown): ConversationStateNote["hardConstraints"] {
+function entries(raw: unknown): RoomStateEntry[] {
   if (!Array.isArray(raw)) return [];
-  return raw.filter(
-    (e): e is ConversationStateNote["hardConstraints"][number] =>
-      !!e && typeof e === "object" && typeof (e as { text?: unknown }).text === "string",
-  );
+  const out: RoomStateEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.text !== "string" || !o.text.trim()) continue;
+    const entry: RoomStateEntry = {
+      id: typeof o.id === "string" && o.id ? o.id : newId(),
+      text: o.text,
+      provenance:
+        o.provenance === "assistant_inferred" || o.provenance === "system" || o.provenance === "user"
+          ? o.provenance
+          : "user",
+      status:
+        o.status === "pending" || o.status === "superseded" || o.status === "confirmed"
+          ? o.status
+          : "confirmed",
+      createdAt: Number(o.createdAt) || Date.now(),
+    };
+    if (typeof o.sourceMessageId === "string" && o.sourceMessageId) {
+      entry.sourceMessageId = o.sourceMessageId;
+    }
+    if (typeof o.supersededBy === "string" && o.supersededBy) entry.supersededBy = o.supersededBy;
+    const absorbCount = Math.max(0, Math.floor(Number(o.absorbCount) || 0));
+    if (absorbCount > 0) entry.absorbCount = absorbCount;
+    out.push(entry);
+  }
+  return out;
+}
+
+export function entryAbsorbCount(e: RoomStateEntry): number {
+  return Math.max(0, Math.floor(Number(e.absorbCount) || 0));
+}
+
+/** 計數 ≥3 且仍 pending 的待確認 → 注入時跳過 */
+export function isStalePendingEntry(e: RoomStateEntry): boolean {
+  return e.status === "pending" && entryAbsorbCount(e) >= PENDING_ABSORB_INJECT_MAX;
+}
+
+export function stalePendingTexts(note: ConversationStateNote): string[] {
+  const lists = [note.hardConstraints, note.decisions, note.progress, note.openQuestions];
+  const texts: string[] = [];
+  for (const list of lists) {
+    for (const e of list as RoomStateEntry[]) {
+      if (isStalePendingEntry(e) && e.text.trim()) texts.push(e.text.trim());
+    }
+  }
+  return texts;
+}
+
+/** 注入用筆記複本：去掉過期待確認；不改寫傳入物件 */
+export function filterNoteForInject(note: ConversationStateNote): ConversationStateNote {
+  const keep = (list: ConversationStateNote["openQuestions"]) =>
+    (list as RoomStateEntry[]).filter((e) => !isStalePendingEntry(e));
+  return {
+    ...note,
+    hardConstraints: keep(note.hardConstraints),
+    decisions: keep(note.decisions),
+    progress: keep(note.progress),
+    openQuestions: keep(note.openQuestions),
+  };
+}
+
+/** 較早對話摘要：去掉含過期待確認／約束原文的行 */
+export function filterSummaryTextForInject(summaryText: string, blockedTexts: string[]): string {
+  if (!summaryText.trim() || !blockedTexts.length) return summaryText;
+  const blocked = blockedTexts.map((t) => t.trim()).filter(Boolean);
+  return summaryText
+    .split("\n")
+    .filter((line) => !blocked.some((t) => line.includes(t)))
+    .join("\n");
+}
+
+/** 寫入一則摘要時，所有仍 pending 的條目 absorbCount +1（持久化於 roomMemory JSON） */
+export function bumpPendingAbsorbCounts(note: ConversationStateNote): ConversationStateNote {
+  const bump = (list: ConversationStateNote["openQuestions"]) =>
+    (list as RoomStateEntry[]).map((e) => {
+      if (e.status !== "pending") return e;
+      return { ...e, absorbCount: entryAbsorbCount(e) + 1 };
+    });
+  return {
+    ...note,
+    hardConstraints: bump(note.hardConstraints),
+    decisions: bump(note.decisions),
+    progress: bump(note.progress),
+    openQuestions: bump(note.openQuestions),
+    updatedAt: Date.now(),
+  };
+}
+
+/**
+ * absorb 視窗內最新 user：搜 page.messages（非整窗 bounded）。
+ * C1 排除本回合不影響此挑選 → 本回合仍可進記憶輸入。
+ */
+export function pickLatestUserForAbsorb<
+  T extends { role: string; content: string; createdAt: number; structured?: Record<string, unknown> | null },
+>(messages: T[], windowStartAt: number): T | undefined {
+  const latestWeb = [...messages]
+    .reverse()
+    .find(
+      (m) =>
+        m.role === "user" &&
+        m.structured?.source === "web" &&
+        m.createdAt >= windowStartAt &&
+        m.structured?.kind !== "note",
+    );
+  if (latestWeb) return latestWeb;
+  return [...messages]
+    .reverse()
+    .find((m) => m.role === "user" && m.createdAt >= windowStartAt && m.structured?.kind !== "note");
 }
 
 function readRoomMemory(meta: Record<string, unknown>, sessionId: string): RoomMemory {
@@ -162,25 +276,25 @@ export function formatUserSpecBlock(goal: string, specs: UserSpec[]): string {
   return lines.join("\n");
 }
 
-/** 注入模型的會議室記憶。沒有內容就回空字串。 */
-export function formatStrategyRoomMemory(meta: Record<string, unknown> | null | undefined, sessionId: string): string {
+/** 注入模型的會議室記憶（M1：過期待確認不注入）。沒有內容就回空字串。不改寫 meta。 */
+export function formatStrategyRoomMemory(
+  meta: Record<string, unknown> | null | undefined,
+  sessionId: string,
+  opts?: { applyPendingFilter?: boolean },
+): string {
   if (!meta) return "";
+  const applyPendingFilter = opts?.applyPendingFilter !== false;
   const memory = readRoomMemory(meta, sessionId);
+  const blocked = applyPendingFilter ? stalePendingTexts(memory.note) : [];
+  const injectNote = applyPendingFilter ? filterNoteForInject(memory.note) : memory.note;
   const spec = formatUserSpecBlock(memory.note.goal, memory.userSpecs);
-  const note = formatConversationStateForInject(memory.note);
-  const summaries = formatHistorySummariesForInject(memory.summaries.slice(-2));
+  const note = formatConversationStateForInject(injectNote);
+  const summaryBlocks = memory.summaries.slice(-2).map((b) => ({
+    ...b,
+    summaryText: applyPendingFilter ? filterSummaryTextForInject(b.summaryText, blocked) : b.summaryText,
+  }));
+  const summaries = formatHistorySummariesForInject(summaryBlocks);
   return [spec, note, summaries].filter((s) => s.trim()).join("\n\n");
-}
-
-function historyOpts(lean: boolean, offset: number) {
-  return lean
-    ? {
-        offset,
-        minKeep: STRATEGY_LIMITS.leanHistoryMinMessages,
-        maxChars: STRATEGY_LIMITS.leanHistoryCharBudget,
-        olderAssistantMaxChars: STRATEGY_LIMITS.leanOlderAssistantMaxChars,
-      }
-    : { offset };
 }
 
 /**
@@ -202,7 +316,22 @@ export async function absorbStrategyRoomMemory(input: {
     limit: STRATEGY_LIMITS.historyFetchLimit,
   });
   const offset = Math.max(0, page.total - page.messages.length);
-  const bounded = selectStrategyHistory(page.messages, historyOpts(input.lean, offset));
+  // C1：本回合＝最新一則非 note 的 user；帳本／摘要自已載入 meta 判斷（無新 DB）
+  const currentTurn = [...page.messages]
+    .reverse()
+    .find((m) => m.role === "user" && m.structured?.kind !== "note");
+  const ledger = readLedger(input.meta);
+  const bounded = selectStrategyHistory(
+    page.messages,
+    strategyHistorySelectOpts({
+      lean: input.lean,
+      offset,
+      excludeMessageId: currentTurn?.id,
+      currentTurnContent: currentTurn?.content,
+      hasLedgerItems: ledger.items.length > 0,
+      hasRoomMemorySummary: memory.summaries.some((s) => s.summaryText.trim().length > 0),
+    }),
+  );
   const windowStartAt = bounded[0]?.createdAt ?? Number.MAX_SAFE_INTEGER;
 
   const webUsers = page.messages.filter(
@@ -217,12 +346,7 @@ export async function absorbStrategyRoomMemory(input: {
     })),
   );
 
-  const latestWeb = [...page.messages]
-    .reverse()
-    .find((m) => m.role === "user" && m.structured?.source === "web" && m.createdAt >= windowStartAt);
-  const latestUser =
-    latestWeb ??
-    [...page.messages].reverse().find((m) => m.role === "user" && m.createdAt >= windowStartAt);
+  const latestUser = pickLatestUserForAbsorb(page.messages, windowStartAt);
   if (latestUser) {
     note = mergeStateNote(note, extractStatePatchesFromMessages([toPatchMessage(latestUser)]));
   }
@@ -272,6 +396,8 @@ export async function absorbStrategyRoomMemory(input: {
           sourceMessageIds: batch.take.map((m) => m.id),
           createdAt: Date.now(),
         });
+        // M1：每寫一則摘要，pending 條目 absorbCount +1（存於 roomMemory JSON）
+        note = bumpPendingAbsorbCounts(note);
       }
     }
   }
