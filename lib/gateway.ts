@@ -439,6 +439,25 @@ async function* routeLocalCandidates(
     } catch (e) {
       // 買家停止／斷線：釋放鎖即可，絕對不要 markFailure 把帳號打進冷卻
       if (signal?.aborted || isAbortError(e)) {
+        // 策略會議室提早 abort 時仍可能已有 usage（Anthropic message_start）；先結算再拋中止
+        if (started && usage) {
+          const bill = chargePointsFromUsd(officialCostUsd(model, usage), model.tier, model.effort);
+          yield attachResearchToDone(
+            {
+              type: "done",
+              usage,
+              officialCostPoints: bill.officialCostPoints,
+              chargedPoints: bill.chargedPoints,
+              sourceId: c.source.id,
+              upstreamModelId: usage.upstreamModelId,
+              upstreamModelVersion: usage.upstreamModelVersion,
+              viaDailyBypass: usage.viaDailyBypass,
+              groundingSources: usage.groundingSources,
+              webSearchQueries: usage.webSearchQueries,
+            },
+            prepared,
+          );
+        }
         throw e instanceof ClientAbortError ? e : new ClientAbortError();
       }
       // 目錄沒有此模型：帳號本身正常，不冷卻（否則同帳號的其他模型也會被連坐 30 秒）

@@ -1663,41 +1663,63 @@ async function* anthropic(
     const b = legacyBundleFromAttach(research);
     if (b) applyResearchBundle(usage, b);
   }
-  for await (const data of sseData(res, signal)) {
-    const json = JSON.parse(data);
-    switch (json.type) {
-      case "message_start": {
-        const u = json.message?.usage ?? {};
-        usage.cachedInputTokens = u.cache_read_input_tokens ?? 0;
-        usage.inputTokens = (u.input_tokens ?? 0) + usage.cachedInputTokens + (u.cache_creation_input_tokens ?? 0);
-        break;
-      }
-      case "content_block_start": {
-        const block = json.content_block;
-        if (block?.type === "web_search_tool_result" || block?.type === "web_search_tool_use") {
-          const cites = extractUrlCitations(block);
-          if (cites.length) mergeGroundingSources(usage, cites);
-          const q = block?.input?.query;
-          if (typeof q === "string" && q) mergeGroundingSources(usage, [], [q]);
+  // 策略會議室會在 JSON 齊了就 abort；仍需吐出已收到的 usage，否則 Anthropic 有帳單、平台卻沒結算
+  let streamedChars = 0;
+  try {
+    for await (const data of sseData(res, signal)) {
+      const json = JSON.parse(data);
+      switch (json.type) {
+        case "message_start": {
+          const u = json.message?.usage ?? {};
+          usage.cachedInputTokens = u.cache_read_input_tokens ?? 0;
+          usage.inputTokens =
+            (u.input_tokens ?? 0) + usage.cachedInputTokens + (u.cache_creation_input_tokens ?? 0);
+          break;
         }
-        break;
-      }
-      case "content_block_delta":
-        if (json.delta?.type === "thinking_delta" && json.delta.thinking) {
-          yield { type: "thinking", text: json.delta.thinking };
-        } else if (json.delta?.type === "text_delta" && json.delta.text) {
-          yield { type: "text", text: json.delta.text };
-        } else if (json.delta?.type === "citations_delta" || json.delta?.citation) {
-          const cites = extractUrlCitations(json.delta);
-          if (cites.length) mergeGroundingSources(usage, cites);
+        case "content_block_start": {
+          const block = json.content_block;
+          if (block?.type === "web_search_tool_result" || block?.type === "web_search_tool_use") {
+            const cites = extractUrlCitations(block);
+            if (cites.length) mergeGroundingSources(usage, cites);
+            const q = block?.input?.query;
+            if (typeof q === "string" && q) mergeGroundingSources(usage, [], [q]);
+          }
+          break;
         }
-        break;
-      case "message_delta":
-        usage.outputTokens = json.usage?.output_tokens ?? usage.outputTokens;
-        break;
-      case "error":
-        throw new UpstreamError(json.error?.type === "overloaded_error" ? 529 : 500, json.error?.message ?? "stream error");
+        case "content_block_delta":
+          if (json.delta?.type === "thinking_delta" && json.delta.thinking) {
+            streamedChars += String(json.delta.thinking).length;
+            yield { type: "thinking", text: json.delta.thinking };
+          } else if (json.delta?.type === "text_delta" && json.delta.text) {
+            streamedChars += String(json.delta.text).length;
+            yield { type: "text", text: json.delta.text };
+          } else if (json.delta?.type === "citations_delta" || json.delta?.citation) {
+            const cites = extractUrlCitations(json.delta);
+            if (cites.length) mergeGroundingSources(usage, cites);
+          }
+          break;
+        case "message_delta":
+          usage.outputTokens = json.usage?.output_tokens ?? usage.outputTokens;
+          break;
+        case "error":
+          throw new UpstreamError(
+            json.error?.type === "overloaded_error" ? 529 : 500,
+            json.error?.message ?? "stream error",
+          );
+      }
     }
+  } catch (e) {
+    if (isAbortError(e) && usage.outputTokens <= 0 && streamedChars > 0) {
+      // 中止時常拿不到 message_delta；用已串流字元低估輸出，至少不要整筆免單
+      usage.outputTokens = Math.max(1, Math.ceil(streamedChars / 4));
+    }
+    if (
+      isAbortError(e) &&
+      (usage.inputTokens > 0 || usage.outputTokens > 0 || usage.cachedInputTokens > 0)
+    ) {
+      yield { type: "usage", usage };
+    }
+    throw e;
   }
   yield { type: "usage", usage };
 }
