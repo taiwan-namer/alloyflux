@@ -701,9 +701,9 @@ export function findModel(id: string): ModelInfo | undefined {
   return (
     MODELS.find((m) => m.id === id) ??
     MODELS.find((m) => m.antigravityId === id) ??
-    // 舊 Claude API 單檔 id → 對應 effort 變體（Opus 預設 deep、Sonnet 預設均衡）
-    (id === "claude-opus-5-5" ? MODELS.find((m) => m.id === "claude-opus-5-5-high") : undefined) ??
-    (id === "claude-sonnet-5-5" ? MODELS.find((m) => m.id === "claude-sonnet-5-5-medium") : undefined) ??
+    // 舊 Claude API 單檔 id → 預設 Low（要 Medium／High 請選對應變體或會議室勾選）
+    (id === "claude-opus-5-5" ? MODELS.find((m) => m.id === "claude-opus-5-5-low") : undefined) ??
+    (id === "claude-sonnet-5-5" ? MODELS.find((m) => m.id === "claude-sonnet-5-5-low") : undefined) ??
     (id === "gemini-4-neon" ? MODELS.find((m) => m.id === "gemini-4-neon-high") : undefined) ??
     (id === "gemini-4-carbon" ? MODELS.find((m) => m.id === "gemini-4-carbon-high") : undefined) ??
     (id === "gemini-4-hydrogen" ? MODELS.find((m) => m.id === "gemini-4-hydrogen-high") : undefined) ??
