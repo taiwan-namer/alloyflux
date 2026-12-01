@@ -1579,11 +1579,24 @@ async function* anthropic(
   }
 
   const upstreamModel = model.id;
-  // Haiku 等輕量模型不強制 extended thinking，避免上游拒收
-  const enableThinking = model.tier !== "light" && !/haiku/i.test(model.id);
+  // Claude 5.x API：必須用 adaptive + output_config.effort；enabled+budget_tokens 會 400
+  // （Sonnet／Opus／Haiku 5.5 皆然；聊天若走 Antigravity 訂閱則不進此路徑）
+  const useAdaptiveThinking = model.category === "claude-api" || /claude-(opus|sonnet|haiku|fable)-5/i.test(upstreamModel);
+  const anthropicEffort =
+    model.effort === "xhigh" || model.effort === "high"
+      ? model.effort === "xhigh"
+        ? "xhigh"
+        : "high"
+      : model.effort === "medium"
+        ? "medium"
+        : model.tier === "top"
+          ? "high"
+          : model.tier === "light"
+            ? "low"
+            : "medium";
   const body: Record<string, unknown> = {
     model: upstreamModel,
-    max_tokens: enableThinking ? maxOutputTokensFor(effort) : Math.min(4096, maxOutputTokensFor(effort)),
+    max_tokens: useAdaptiveThinking ? Math.max(16_000, maxOutputTokensFor(effort)) : maxOutputTokensFor(effort),
     system: [
       {
         type: "text",
@@ -1595,22 +1608,21 @@ async function* anthropic(
     stream: true,
     metadata: { user_id: safetyId },
   };
-  if (enableThinking) {
-    // 正整數 budget；max_tokens 必須大於 budget_tokens
+  if (useAdaptiveThinking) {
+    body.thinking = { type: "adaptive", display: "summarized" };
+    body.output_config = { effort: anthropicEffort };
+  } else {
+    // 舊世代模型仍用 budget_tokens
     body.thinking = { type: "enabled", budget_tokens: budget };
   }
+  const anthropicHeaders = {
+    "x-api-key": c.apiKey!,
+    "anthropic-version": useAdaptiveThinking ? "2026-10-21" : "2023-06-01",
+    "anthropic-beta": "interleaved-thinking-2025-05-14,prompt-caching-2024-07-31",
+  };
   let res: Response;
   try {
-    res = await post(
-      `${BASE_URL.anthropic}/messages`,
-      {
-        "x-api-key": c.apiKey!,
-        "anthropic-version": "2023-06-01",
-        "anthropic-beta": "interleaved-thinking-2025-05-14,prompt-caching-2024-07-31",
-      },
-      body,
-      signal,
-    );
+    res = await post(`${BASE_URL.anthropic}/messages`, anthropicHeaders, body, signal);
   } catch (e) {
     const err = e instanceof UpstreamError ? e : new UpstreamError(0, String(e));
     // 舊帳號／代理不吃 cache_control 時降級重試，避免整輪失敗
@@ -1623,13 +1635,18 @@ async function* anthropic(
       res = await post(
         `${BASE_URL.anthropic}/messages`,
         {
-          "x-api-key": c.apiKey!,
-          "anthropic-version": "2023-06-01",
+          ...anthropicHeaders,
           "anthropic-beta": "interleaved-thinking-2025-05-14",
         },
         body,
         signal,
       );
+    } else if (err.status === 400 && /thinking\.type\.enabled|adaptive/i.test(err.message)) {
+      // 上游已切 adaptive：自動改寫再試一次
+      body.thinking = { type: "adaptive", display: "summarized" };
+      body.output_config = { effort: anthropicEffort };
+      delete (body as { temperature?: unknown }).temperature;
+      res = await post(`${BASE_URL.anthropic}/messages`, anthropicHeaders, body, signal);
     } else {
       throw err;
     }
