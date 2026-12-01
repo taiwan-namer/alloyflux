@@ -1181,26 +1181,51 @@ export async function readSessionLedgerRaw(
 /** Autopilot 單次連續自動推進安全上限（發起人在網頁發訊後歸零） */
 export const AUTOPILOT_MAX_STREAK = 50;
 
-/** 同步不讀整包 meta，只取主持人寫好的摘要問句與 Autopilot 狀態 */
+/** 同步不讀整包 meta，只取摘要問句、Autopilot 與本機執行引擎設定 */
 export async function readSessionSyncMetaExtras(
   userId: string,
   sessionId: string,
-): Promise<{ suggestedAsks: string[]; autopilot: boolean; autopilotStreak: number }> {
+): Promise<{
+  suggestedAsks: string[];
+  autopilot: boolean;
+  autopilotStreak: number;
+  runnerExecutor: string;
+  runnerTargetDir: string;
+  runnerModel: string;
+}> {
   await ensureTables();
+  const empty = {
+    suggestedAsks: [] as string[],
+    autopilot: false,
+    autopilotStreak: 0,
+    runnerExecutor: "cursor",
+    runnerTargetDir: "",
+    runnerModel: "",
+  };
   try {
     const row = (await db()
       .prepare(
         `SELECT
            (meta_json::jsonb -> 'suggestedAsks') AS asks,
            (meta_json::jsonb ->> 'autopilot') AS autopilot,
-           (meta_json::jsonb ->> 'autopilotStreak') AS autopilot_streak
+           (meta_json::jsonb ->> 'autopilotStreak') AS autopilot_streak,
+           (meta_json::jsonb ->> 'runnerExecutor') AS runner_executor,
+           (meta_json::jsonb ->> 'runnerTargetDir') AS runner_target_dir,
+           (meta_json::jsonb ->> 'runnerModel') AS runner_model
          FROM strategy_sessions
          WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
       )
       .get(sessionId, userId)) as
-      | { asks?: unknown; autopilot?: string | null; autopilot_streak?: string | null }
+      | {
+          asks?: unknown;
+          autopilot?: string | null;
+          autopilot_streak?: string | null;
+          runner_executor?: string | null;
+          runner_target_dir?: string | null;
+          runner_model?: string | null;
+        }
       | undefined;
-    if (!row) return { suggestedAsks: [], autopilot: false, autopilotStreak: 0 };
+    if (!row) return empty;
     let asks: unknown = row.asks ?? null;
     if (typeof asks === "string") {
       try {
@@ -1210,13 +1235,17 @@ export async function readSessionSyncMetaExtras(
       }
     }
     const streakNum = Number(row.autopilot_streak ?? 0);
+    const runnerExecutor = String(row.runner_executor ?? "").trim();
     return {
       suggestedAsks: normalizeSuggestedAsks(asks),
       autopilot: row.autopilot === "true",
       autopilotStreak: Number.isFinite(streakNum) && streakNum > 0 ? Math.floor(streakNum) : 0,
+      runnerExecutor: runnerExecutor || "cursor",
+      runnerTargetDir: String(row.runner_target_dir ?? "").trim(),
+      runnerModel: String(row.runner_model ?? "").trim(),
     };
   } catch {
-    return { suggestedAsks: [], autopilot: false, autopilotStreak: 0 };
+    return empty;
   }
 }
 

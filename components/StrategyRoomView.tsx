@@ -1951,6 +1951,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             saving={runnerSaving}
             onStatusLoaded={setRunnerStatus}
             onChangeDir={async (nextDir) => {
+              const prev = runnerDir;
               setRunnerDir(nextDir);
               setRunnerSaving(true);
               try {
@@ -1959,17 +1960,27 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   headers: { "content-type": "application/json" },
                   body: JSON.stringify({ runnerTargetDir: nextDir }),
                 });
-                if (res.ok) {
-                  setToast({
-                    key: Date.now(),
-                    text: nextDir ? `目標資料夾：${nextDir.split(/[\\/]/).pop()}` : "已重設為預設資料夾",
-                  });
+                if (!res.ok) {
+                  setRunnerDir(prev);
+                  const err = (await res.json().catch(() => ({}))) as { error?: string };
+                  setToast({ key: Date.now(), text: err.error || "目標資料夾儲存失敗" });
+                  return;
                 }
+                setToast({
+                  key: Date.now(),
+                  text: nextDir ? `目標資料夾：${nextDir.split(/[\\/]/).pop()}` : "已重設為預設資料夾",
+                });
+                void onStreamCommittedRef.current(detail.session.id);
+              } catch {
+                setRunnerDir(prev);
+                setToast({ key: Date.now(), text: "網路異常，目標資料夾未儲存" });
               } finally {
                 setRunnerSaving(false);
               }
             }}
             onChangeExecutor={async (nextExec) => {
+              const prevExec = runnerExecutor;
+              const prevModel = runnerModel;
               setRunnerExecutor(nextExec);
               setRunnerModel("");
               setRunnerSaving(true);
@@ -1979,14 +1990,26 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   headers: { "content-type": "application/json" },
                   body: JSON.stringify({ runnerExecutor: nextExec, runnerModel: "" }),
                 });
-                if (res.ok) {
-                  setToast({ key: Date.now(), text: `執行引擎已切為 ${executorDisplayName(nextExec)}` });
+                if (!res.ok) {
+                  setRunnerExecutor(prevExec);
+                  setRunnerModel(prevModel);
+                  const err = (await res.json().catch(() => ({}))) as { error?: string };
+                  setToast({ key: Date.now(), text: err.error || "執行引擎儲存失敗，主持人仍用舊設定" });
+                  return;
                 }
+                setToast({ key: Date.now(), text: `執行引擎已切為 ${executorDisplayName(nextExec)}` });
+                // 立刻重讀房間，避免畫面預設 Cursor、資料庫卻仍是 Antigravity
+                void onStreamCommittedRef.current(detail.session.id);
+              } catch {
+                setRunnerExecutor(prevExec);
+                setRunnerModel(prevModel);
+                setToast({ key: Date.now(), text: "網路異常，執行引擎未儲存" });
               } finally {
                 setRunnerSaving(false);
               }
             }}
             onChangeModel={async (nextModel) => {
+              const prev = runnerModel;
               setRunnerModel(nextModel);
               setRunnerSaving(true);
               try {
@@ -1995,12 +2018,20 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   headers: { "content-type": "application/json" },
                   body: JSON.stringify({ runnerModel: nextModel }),
                 });
-                if (res.ok) {
-                  setToast({
-                    key: Date.now(),
-                    text: nextModel ? `本機執行模型已鎖定：${nextModel}` : "本機執行模型已切回預設",
-                  });
+                if (!res.ok) {
+                  setRunnerModel(prev);
+                  const err = (await res.json().catch(() => ({}))) as { error?: string };
+                  setToast({ key: Date.now(), text: err.error || "本機模型儲存失敗" });
+                  return;
                 }
+                setToast({
+                  key: Date.now(),
+                  text: nextModel ? `本機執行模型已鎖定：${nextModel}` : "本機執行模型已切回預設",
+                });
+                void onStreamCommittedRef.current(detail.session.id);
+              } catch {
+                setRunnerModel(prev);
+                setToast({ key: Date.now(), text: "網路異常，本機模型未儲存" });
               } finally {
                 setRunnerSaving(false);
               }
