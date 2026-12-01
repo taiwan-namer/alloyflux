@@ -1710,6 +1710,65 @@ function mapDispatch(row: Record<string, unknown>) {
 
 export type DispatchItem = ReturnType<typeof mapDispatch>;
 
+/** 新派工到來時，舊的 dispatched 視為被取代，避免「執行中」數字一直累積 */
+export async function closeSupersededDispatched(
+  userId: string,
+  sessionId: string,
+  keepIds: string[] = [],
+  note = "superseded by newer dispatch",
+): Promise<number> {
+  await ensureTables();
+  const ts = nowMs();
+  const tag = clip(note.trim() || "superseded by newer dispatch", 500);
+  const keep = [...new Set(keepIds.filter((x) => typeof x === "string" && x.length > 0))];
+  if (keep.length) {
+    const placeholders = keep.map(() => "?").join(", ");
+    const r = await db()
+      .prepare(
+        `UPDATE strategy_dispatch_items
+         SET status = 'done',
+             done_at = ?,
+             note = CASE
+               WHEN COALESCE(note, '') = '' THEN ?
+               ELSE LEFT(note || ' | ' || ?, 2000)
+             END
+         WHERE user_id = ? AND session_id = ? AND status = 'dispatched'
+           AND id NOT IN (${placeholders})`,
+      )
+      .run(ts, tag, tag, userId, sessionId, ...keep);
+    return r.changes ?? 0;
+  }
+  return closeAllDispatched(userId, sessionId, tag);
+}
+
+/** 太久沒回報的 dispatched 自動收掉，避免橫幅永久顯示執行中 */
+export const DISPATCH_STALE_MS = 6 * 60 * 60 * 1000;
+
+export async function sweepStaleDispatched(
+  userId: string,
+  sessionId: string,
+  olderThanMs = DISPATCH_STALE_MS,
+): Promise<number> {
+  await ensureTables();
+  const cutoff = nowMs() - Math.max(60_000, olderThanMs);
+  const ts = nowMs();
+  const tag = "stale auto-close";
+  const r = await db()
+    .prepare(
+      `UPDATE strategy_dispatch_items
+       SET status = 'done',
+           done_at = ?,
+           note = CASE
+             WHEN COALESCE(note, '') = '' THEN ?
+             ELSE LEFT(note || ' | ' || ?, 2000)
+           END
+       WHERE user_id = ? AND session_id = ? AND status = 'dispatched'
+         AND COALESCE(dispatched_at, created_at) < ?`,
+    )
+    .run(ts, tag, tag, userId, sessionId, cutoff);
+  return r.changes ?? 0;
+}
+
 export async function addDispatchItems(input: {
   userId: string;
   sessionId: string;
@@ -1738,6 +1797,7 @@ export async function addDispatchItems(input: {
     ids.push(id);
   }
   if (input.dispatched && ids.length) {
+    await closeSupersededDispatched(input.userId, input.sessionId, ids);
     const { wakeDispatchWaiters } = await import("./strategy-dispatch-wait");
     wakeDispatchWaiters(input.userId);
   }
@@ -1746,6 +1806,7 @@ export async function addDispatchItems(input: {
 
 export async function listSessionDispatch(userId: string, sessionId: string, limit = 50) {
   await ensureTables();
+  await sweepStaleDispatched(userId, sessionId).catch(() => 0);
   const rows = (await db()
     .prepare(
       `SELECT * FROM strategy_dispatch_items WHERE user_id = ? AND session_id = ?
@@ -1838,6 +1899,12 @@ export async function decideDispatchItems(
   }[];
   if (!updated.length) return 0;
   if (action === "dispatch") {
+    await closeSupersededDispatched(
+      userId,
+      sessionId,
+      updated.map((r) => r.id),
+      "superseded by newer approved dispatch",
+    );
     const instructions = updated.map((r) => {
       try {
         return JSON.parse(r.instruction_json) as unknown;

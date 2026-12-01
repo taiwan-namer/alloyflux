@@ -4911,7 +4911,8 @@ th {
 .strategy-local-running-banner {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
   margin: 0 14px 8px;
   padding: 7px 12px;
   border-radius: 8px;
@@ -4922,7 +4923,12 @@ th {
 }
 
 .strategy-local-running-text {
+  flex: 1 1 220px;
   line-height: 1.4;
+}
+
+.strategy-local-running-banner > .ghost {
+  margin-left: auto;
 }
 
 @keyframes strategyThinkSpin {

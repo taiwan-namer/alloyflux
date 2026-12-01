@@ -593,7 +593,8 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const pauseState = detail.session.pauseState ?? "none";
   const paused = pauseState !== "none";
   const pending = detail.dispatch.filter((d) => d.status === "pending");
-  const dispatchedCount = detail.dispatch.filter((d) => d.status === "dispatched").length;
+  const dispatchedItems = detail.dispatch.filter((d) => d.status === "dispatched");
+  const dispatchedCount = dispatchedItems.length;
   const autopilotStreak = detail.session.autopilotStreak ?? 0;
   const autopilotMaxStreak = detail.session.autopilotMaxStreak ?? 50;
   const autopilotHitCap = autopilot && autopilotStreak >= autopilotMaxStreak;
@@ -2300,10 +2301,53 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
               <span className="strategy-live-dot" aria-hidden />
               <span className="strategy-local-running-text">
                 ⚡ <strong>{executorLabel}</strong>
-                {runnerModel ? `（${runnerModel}）` : ""} 正在本機
-                {runnerDir ? `「${runnerDir.split(/[\\/]/).pop()}」` : ""}
-                執行中（{dispatchedCount} 項）… 完成後將自動回報進會議室
+                {runnerModel ? `（${runnerModel}）` : ""} 本機尚有{" "}
+                {dispatchedCount} 項已派送、等待回報
+                {runnerDir ? `（${runnerDir.split(/[\\/]/).pop()}）` : ""}
+                。完成後會自動回報；若已做完卻還掛著，可清除卡住的舊單。
               </span>
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy || runnerSaving}
+                title="把仍顯示執行中、但已不會再跑的舊派工標成完成"
+                onClick={() => {
+                  if (
+                    !confirm(
+                      `確定清除這 ${dispatchedCount} 項未回報的派工？這不會停掉本機正在跑的程式，只是拿掉會議室的「執行中」狀態。`,
+                    )
+                  ) {
+                    return;
+                  }
+                  void (async () => {
+                    setRunnerSaving(true);
+                    try {
+                      const res = await fetch(
+                        `/api/strategy/sessions/${encodeURIComponent(detail.session.id)}/dispatch`,
+                        {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ action: "clear_dispatched" }),
+                        },
+                      );
+                      if (!res.ok) {
+                        const err = (await res.json().catch(() => ({}))) as { error?: string };
+                        setToast({ key: Date.now(), text: err.error || "清除失敗" });
+                        return;
+                      }
+                      setToast({ key: Date.now(), text: "已清除卡住的執行中派工" });
+                      void onStreamCommittedRef.current(detail.session.id);
+                      void syncPullRef.current(true);
+                    } catch {
+                      setToast({ key: Date.now(), text: "網路異常，清除失敗" });
+                    } finally {
+                      setRunnerSaving(false);
+                    }
+                  })();
+                }}
+              >
+                清除卡住的執行中
+              </button>
             </div>
           ) : null}
 

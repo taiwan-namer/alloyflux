@@ -1,6 +1,12 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { authenticateStrategyActorId } from "@/lib/platform-api-auth";
-import { decideDispatchItems, getStrategySession, listSessionDispatch } from "@/lib/strategy-loop";
+import {
+  closeAllDispatched,
+  decideDispatchItems,
+  getStrategySession,
+  listSessionDispatch,
+  touchSessionUpdatedAt,
+} from "@/lib/strategy-loop";
 
 export const dynamic = "force-dynamic";
 
@@ -28,8 +34,19 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     return Response.json({ error: "Not found" }, { status: 404 });
   }
   const body = (await req.json().catch(() => ({}))) as { action?: string; ids?: unknown };
+  if (body.action === "clear_dispatched") {
+    const closed = await closeAllDispatched(auth.userId, id, "cleared stuck dispatched from web");
+    if (closed > 0) await touchSessionUpdatedAt(auth.userId, id);
+    return Response.json({
+      changed: closed,
+      items: await listSessionDispatch(auth.userId, id, 100),
+    });
+  }
   if (body.action !== "dispatch" && body.action !== "reject") {
-    return Response.json({ error: "action must be dispatch or reject" }, { status: 400 });
+    return Response.json(
+      { error: "action must be dispatch, reject, or clear_dispatched" },
+      { status: 400 },
+    );
   }
   if (body.action === "dispatch" && session.pauseState !== "none") {
     return Response.json(
