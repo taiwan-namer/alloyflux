@@ -1578,9 +1578,12 @@ async function* anthropic(
     }
   }
 
+  const upstreamModel = model.id;
+  // Haiku 等輕量模型不強制 extended thinking，避免上游拒收
+  const enableThinking = model.tier !== "light" && !/haiku/i.test(model.id);
   const body: Record<string, unknown> = {
-    model: model.id,
-    max_tokens: maxOutputTokensFor(effort),
+    model: upstreamModel,
+    max_tokens: enableThinking ? maxOutputTokensFor(effort) : Math.min(4096, maxOutputTokensFor(effort)),
     system: [
       {
         type: "text",
@@ -1591,9 +1594,11 @@ async function* anthropic(
     messages: wireMessages,
     stream: true,
     metadata: { user_id: safetyId },
-    // 永遠正整數 budget（與 Antigravity 對齊；max_tokens > budget_tokens）
-    thinking: { type: "enabled", budget_tokens: budget },
   };
+  if (enableThinking) {
+    // 正整數 budget；max_tokens 必須大於 budget_tokens
+    body.thinking = { type: "enabled", budget_tokens: budget };
+  }
   let res: Response;
   try {
     res = await post(
@@ -1630,7 +1635,7 @@ async function* anthropic(
     }
   }
 
-  const usage: Usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, upstreamModelId: model.id };
+  const usage: Usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, upstreamModelId: upstreamModel };
   {
     const b = legacyBundleFromAttach(research);
     if (b) applyResearchBundle(usage, b);

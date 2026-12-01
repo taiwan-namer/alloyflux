@@ -599,17 +599,40 @@ export const MODELS: ModelInfo[] = [
     openrouterId: "x-ai/grok-4",
   },
 
-  // === Claude API Key（真 Anthropic，不是 Antigravity）===
+  // === Claude API Key（真 Anthropic 水庫，不是 Antigravity 訂閱池）===
+  {
+    id: "claude-opus-5-5",
+    label: "Claude Opus 5.5 API",
+    blurb: "API 直連｜最強",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "top",
+    price: { input: 4.0, cachedInput: 0.4, output: 20.0 },
+    openrouterId: "anthropic/claude-opus-5.5",
+  },
   {
     id: "claude-sonnet-5-5",
     label: "Claude Sonnet 5.5 API",
-    blurb: "API 直連",
+    blurb: "API 直連｜均衡",
     provider: "anthropic",
     category: "claude-api",
     quotaPool: "other",
     tier: "main",
     price: { input: 2.0, cachedInput: 0.2, output: 10.0 },
     openrouterId: "anthropic/claude-sonnet-5.5",
+  },
+  {
+    id: "claude-haiku-5-5",
+    label: "Claude Haiku 5.5 API",
+    blurb: "API 直連｜快速",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "light",
+    freeTier: true,
+    price: { input: 0.1, cachedInput: 0.01, output: 0.5 },
+    openrouterId: "anthropic/claude-haiku-5.5",
   },
 ];
 
