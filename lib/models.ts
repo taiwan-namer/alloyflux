@@ -48,7 +48,9 @@ export interface ModelInfo {
   openrouterId: string;
   /** Gemini API Key 路徑的正式 model 名 */
   geminiApiId?: string;
-  /** 思考強度（Antigravity wire 後綴） */
+  /** Anthropic Messages API 正式 model 名（effort 變體共用同一上游 ID） */
+  anthropicId?: string;
+  /** 思考強度（Antigravity wire 後綴／Claude API output_config.effort） */
   effort?: ModelEffort;
   /** 走供給者 Node Agent 時的 providerKey／upstream model */
   nodeProviderKey?: string;
@@ -600,21 +602,62 @@ export const MODELS: ModelInfo[] = [
   },
 
   // === Claude API Key（真 Anthropic 水庫，不是 Antigravity 訂閱池）===
+  // 上游只有一個 Opus／Sonnet／Haiku ID；Low／Medium／High 是 output_config.effort，越低越省、越快
   {
-    id: "claude-opus-5-5",
-    label: "Claude Opus 5.5 API",
-    blurb: "API 直連｜最強",
+    id: "claude-opus-5-5-low",
+    label: "Claude Opus 5.5 API · Low",
+    blurb: "API 直連｜最強推理｜省思考",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "top",
+    effort: "low",
+    price: { input: 4.0, cachedInput: 0.4, output: 20.0 },
+    anthropicId: "claude-opus-5-5",
+    openrouterId: "anthropic/claude-opus-5.5",
+  },
+  {
+    id: "claude-opus-5-5-medium",
+    label: "Claude Opus 5.5 API · Medium",
+    blurb: "API 直連｜最強推理｜均衡",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "top",
+    effort: "medium",
+    price: { input: 4.0, cachedInput: 0.4, output: 20.0 },
+    anthropicId: "claude-opus-5-5",
+    openrouterId: "anthropic/claude-opus-5.5",
+  },
+  {
+    id: "claude-opus-5-5-high",
+    label: "Claude Opus 5.5 API · High",
+    blurb: "API 直連｜最強推理｜深思考",
     provider: "anthropic",
     category: "claude-api",
     quotaPool: "other",
     tier: "top",
     effort: "high",
     price: { input: 4.0, cachedInput: 0.4, output: 20.0 },
+    anthropicId: "claude-opus-5-5",
     openrouterId: "anthropic/claude-opus-5.5",
   },
   {
-    id: "claude-sonnet-5-5",
-    label: "Claude Sonnet 5.5 API",
+    id: "claude-sonnet-5-5-low",
+    label: "Claude Sonnet 5.5 API · Low",
+    blurb: "API 直連｜均衡｜省思考",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "main",
+    effort: "low",
+    price: { input: 2.0, cachedInput: 0.2, output: 10.0 },
+    anthropicId: "claude-sonnet-5-5",
+    openrouterId: "anthropic/claude-sonnet-5.5",
+  },
+  {
+    id: "claude-sonnet-5-5-medium",
+    label: "Claude Sonnet 5.5 API · Medium",
     blurb: "API 直連｜均衡",
     provider: "anthropic",
     category: "claude-api",
@@ -622,6 +665,20 @@ export const MODELS: ModelInfo[] = [
     tier: "main",
     effort: "medium",
     price: { input: 2.0, cachedInput: 0.2, output: 10.0 },
+    anthropicId: "claude-sonnet-5-5",
+    openrouterId: "anthropic/claude-sonnet-5.5",
+  },
+  {
+    id: "claude-sonnet-5-5-high",
+    label: "Claude Sonnet 5.5 API · High",
+    blurb: "API 直連｜均衡｜深思考",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "main",
+    effort: "high",
+    price: { input: 2.0, cachedInput: 0.2, output: 10.0 },
+    anthropicId: "claude-sonnet-5-5",
     openrouterId: "anthropic/claude-sonnet-5.5",
   },
   {
@@ -635,6 +692,7 @@ export const MODELS: ModelInfo[] = [
     freeTier: true,
     effort: "low",
     price: { input: 0.1, cachedInput: 0.01, output: 0.5 },
+    anthropicId: "claude-haiku-5-5",
     openrouterId: "anthropic/claude-haiku-5.5",
   },
 ];
@@ -643,6 +701,9 @@ export function findModel(id: string): ModelInfo | undefined {
   return (
     MODELS.find((m) => m.id === id) ??
     MODELS.find((m) => m.antigravityId === id) ??
+    // 舊 Claude API 單檔 id → 對應 effort 變體（Opus 預設 deep、Sonnet 預設均衡）
+    (id === "claude-opus-5-5" ? MODELS.find((m) => m.id === "claude-opus-5-5-high") : undefined) ??
+    (id === "claude-sonnet-5-5" ? MODELS.find((m) => m.id === "claude-sonnet-5-5-medium") : undefined) ??
     (id === "gemini-4-neon" ? MODELS.find((m) => m.id === "gemini-4-neon-high") : undefined) ??
     (id === "gemini-4-carbon" ? MODELS.find((m) => m.id === "gemini-4-carbon-high") : undefined) ??
     (id === "gemini-4-hydrogen" ? MODELS.find((m) => m.id === "gemini-4-hydrogen-high") : undefined) ??

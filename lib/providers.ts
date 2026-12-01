@@ -1578,22 +1578,28 @@ async function* anthropic(
     }
   }
 
-  const upstreamModel = model.id;
+  // effort 變體（claude-opus-5-5-low 等）上游仍送官方 ID
+  const upstreamModel =
+    model.anthropicId?.trim() ||
+    (model.category === "claude-api" ? model.id.replace(/-(low|medium|high|xhigh)$/i, "") : model.id);
   // Claude 5.x API：必須用 adaptive + output_config.effort；enabled+budget_tokens 會 400
   // （Sonnet／Opus／Haiku 5.5 皆然；聊天若走 Antigravity 訂閱則不進此路徑）
-  const useAdaptiveThinking = model.category === "claude-api" || /claude-(opus|sonnet|haiku|fable)-5/i.test(upstreamModel);
+  const useAdaptiveThinking =
+    model.category === "claude-api" || /claude-(opus|sonnet|haiku|fable)-5/i.test(upstreamModel);
   const anthropicEffort =
-    model.effort === "xhigh" || model.effort === "high"
-      ? model.effort === "xhigh"
-        ? "xhigh"
-        : "high"
-      : model.effort === "medium"
-        ? "medium"
-        : model.tier === "top"
-          ? "high"
-          : model.tier === "light"
+    model.effort === "xhigh"
+      ? "xhigh"
+      : model.effort === "high"
+        ? "high"
+        : model.effort === "medium"
+          ? "medium"
+          : model.effort === "low"
             ? "low"
-            : "medium";
+            : model.tier === "top"
+              ? "high"
+              : model.tier === "light"
+                ? "low"
+                : "medium";
   const body: Record<string, unknown> = {
     model: upstreamModel,
     max_tokens: useAdaptiveThinking ? Math.max(16_000, maxOutputTokensFor(effort)) : maxOutputTokensFor(effort),
