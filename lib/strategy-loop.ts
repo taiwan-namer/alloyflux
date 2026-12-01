@@ -924,9 +924,10 @@ export function validateSessionModels(input: unknown): { ok: true; models: Sessi
     const modelId = String(o.modelId ?? "").trim();
     const role = String(o.role ?? "") as SessionMemberRole;
     if (!MEMBER_ROLES.includes(role)) return { ok: false, error: `invalid role: ${role}` };
-    if (!findModel(modelId)) return { ok: false, error: `unknown modelId: ${modelId}` };
+    const resolved = findModel(modelId);
+    if (!resolved) return { ok: false, error: `unknown modelId: ${modelId}` };
     models.push({
-      modelId,
+      modelId: resolved.id,
       role,
       label: clip(String(o.label ?? role).trim() || role, 80),
     });
@@ -936,12 +937,24 @@ export function validateSessionModels(input: unknown): { ok: true; models: Sessi
   return { ok: true, models };
 }
 
+/** 裸 family id（如 claude-opus-5-5）收斂成目錄正式 id（預設 Low 變體） */
+export function canonicalizeSessionModelId(modelId: string): string {
+  const raw = modelId.trim();
+  if (!raw) return raw;
+  return findModel(raw)?.id ?? raw;
+}
+
 export function resolveSessionMembers(session: {
   models: SessionMember[] | null;
   model: string;
 }): SessionMember[] {
-  if (session.models && session.models.length > 0) return session.models;
-  const modelId = session.model?.trim() || "gemini-4-neon-high";
+  if (session.models && session.models.length > 0) {
+    return session.models.map((m) => ({
+      ...m,
+      modelId: canonicalizeSessionModelId(m.modelId),
+    }));
+  }
+  const modelId = canonicalizeSessionModelId(session.model?.trim() || "gemini-4-neon-low");
   return [{ modelId, role: "lead", label: "主導" }];
 }
 

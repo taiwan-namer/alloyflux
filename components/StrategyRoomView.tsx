@@ -817,12 +817,26 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const modelsKey = JSON.stringify(detail.session.models ?? null);
 
   useEffect(() => {
+    const families = buildModelFamilies(models);
+    const normalizeMemberModelId = (modelId: string) => {
+      const raw = modelId.trim();
+      if (!raw) return raw;
+      if (models.some((m) => m.id === raw)) return raw;
+      // 裸 family id（如 claude-opus-5-5）→ 預設 Low，與聊天介面一致
+      const fam =
+        families.find((f) => f.familyId === raw) ||
+        families.find((f) => f.familyId === stripEffortSuffix(raw));
+      return fam ? resolveFamilyModelId(fam, "low") : raw;
+    };
     const modelsCfg =
       detail.session.models && detail.session.models.length > 0
-        ? detail.session.models.map((m) => ({ ...m }))
+        ? detail.session.models.map((m) => ({
+            ...m,
+            modelId: normalizeMemberModelId(m.modelId),
+          }))
         : [
             {
-              modelId: detail.session.model || "gemini-4-neon-high",
+              modelId: normalizeMemberModelId(detail.session.model || "gemini-4-neon-low"),
               role: "lead" as const,
               label: "主導",
             },
@@ -830,7 +844,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     setMemberDraft(modelsCfg);
     // 以 modelsKey（內容）而非陣列參照為依賴：sync／套用範本重新載入時不會洗掉尚未儲存的成員編輯
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [detail.session.id, modelsKey, detail.session.model]);
+  }, [detail.session.id, modelsKey, detail.session.model, models]);
 
   useEffect(() => {
     const sid = detail.session.id;
