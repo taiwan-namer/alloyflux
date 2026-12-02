@@ -432,14 +432,15 @@ interface Wallet {
   /** 高水位分母（最後一次儲值後峰值，保底 1000） */
   quotaCap: number;
   usage: { messages: number; chargedPoints: number; officialPoints: number };
-  apiKey?: string;
 }
 
 interface AuthUser {
   id: string;
   email: string;
   name: string;
-  apiKey: string;
+  /** 遮罩提示；完整金鑰不由 login／me 下發 */
+  apiKeyHint?: string;
+  hasApiKey?: boolean;
   role: "buyer" | "supplier";
   isAdmin: boolean;
   isSupplier: boolean;
@@ -1885,7 +1886,6 @@ export default function ChatPage() {
           balance: bal,
           quotaCap: normalizeQuotaCap(bal, data.quotaCap),
           usage: data.usage ?? { messages: 0, chargedPoints: 0, officialPoints: 0 },
-          apiKey: data.user.apiKey,
         });
       } else {
         setAuthUser(null);
@@ -3048,7 +3048,6 @@ export default function ChatPage() {
       balance: bal,
       quotaCap: normalizeQuotaCap(bal, data.quotaCap),
       usage: { messages: 0, chargedPoints: 0, officialPoints: 0 },
-      apiKey: data.user.apiKey,
     });
     setAuthModalOpen(false);
     void refreshMe();
@@ -3116,7 +3115,6 @@ export default function ChatPage() {
               balance: bal,
               quotaCap: cap,
               usage: { messages: 0, chargedPoints: 0, officialPoints: 0 },
-              apiKey: authUser?.apiKey,
             },
       );
     }
@@ -3207,8 +3205,13 @@ export default function ChatPage() {
       }
       setApiKeyLabel("");
       setRedeemMsg("已新增金鑰並自動填入下方啟動指令");
-      if (data.apiKey && authUser) {
-        setAuthUser({ ...authUser, apiKey: String(data.apiKey) });
+      if (authUser) {
+        setAuthUser({
+          ...authUser,
+          hasApiKey: true,
+          apiKeyHint:
+            typeof data.key?.keyHint === "string" ? data.key.keyHint : authUser.apiKeyHint,
+        });
       }
     } catch (e) {
       setRedeemMsg(e instanceof Error ? e.message : "新增金鑰失敗");

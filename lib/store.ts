@@ -850,10 +850,11 @@ export interface UserApiKeyPublic {
   apiKey?: string;
 }
 
+/** 列表只回 hint；完整密鑰請走 getUserApiKeySecret（受認證揭示，可重複） */
 export async function listUserApiKeys(userId: string): Promise<UserApiKeyPublic[]> {
   return (await db()
     .prepare(
-      `SELECT id, label, key_hint AS "keyHint", created_at AS "createdAt", api_key AS "apiKey"
+      `SELECT id, label, key_hint AS "keyHint", created_at AS "createdAt"
        FROM user_api_keys WHERE user_id = ? ORDER BY created_at DESC`,
     )
     .all(userId)) as unknown as UserApiKeyPublic[];

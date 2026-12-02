@@ -1,4 +1,4 @@
-import { jsonError, requireUser } from "@/lib/auth";
+import { jsonError, publicUser, requireUser } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { getFreeDailyStatus } from "@/lib/free-tier";
 import { testTopUpKey, testTopUpPoints } from "@/lib/redeem";
@@ -21,6 +21,7 @@ export async function GET(req: Request) {
       bal = await balance(user.id);
     }
 
+    const pub = publicUser(user);
     return Response.json(
       {
         balance: bal,
@@ -28,7 +29,8 @@ export async function GET(req: Request) {
         usage: await usageSummary(user.id),
         hasPaidAccess: user.isAdmin || bal > 0,
         freeQuota: await getFreeDailyStatus({ userId: user.id, isGuest: false }),
-        apiKey: user.apiKey,
+        apiKeyHint: pub.apiKeyHint,
+        hasApiKey: pub.hasApiKey,
         testTopUpEnabled: Boolean(testTopUpKey()),
       },
       {

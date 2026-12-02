@@ -59,7 +59,7 @@ function sse(data: unknown): string {
 
 /**
  * OpenAI 相容出租接口（封測）。
- * Authorization: Bearer sk_...（users.api_key 或 PLATFORM_API_KEYS）
+ * Authorization: Bearer sk_...（users.api_key／user_api_keys；或 PLATFORM_API_KEY_BINDINGS 明確映射）
  * Body: { model, messages, stream? }
  * system／developer 會合併為 customSystemPrompt 透傳上游。
  */
@@ -71,7 +71,7 @@ export async function POST(req: Request) {
     return Response.json(
       {
         error: {
-          message: "Invalid API key. Use your sk_live_… from the dashboard, or PLATFORM_API_KEYS admin key.",
+          message: "Invalid API key. Use your sk_live_… from the dashboard (user API keys).",
           type: "invalid_request_error",
         },
       },

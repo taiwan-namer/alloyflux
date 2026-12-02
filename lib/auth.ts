@@ -251,10 +251,15 @@ export async function requireUser(req: Request): Promise<User> {
   return u;
 }
 
-export async function requireAdmin(req: Request): Promise<User> {
-  const u = await requireUser(req);
+/** 管理員閘（純函式；requireAdmin 與離線授權鏈測試共用） */
+export function assertAdminUser(u: User): User {
   if (!u.isAdmin) throw Object.assign(new Error("需要管理員權限"), { status: 403 });
   return u;
+}
+
+export async function requireAdmin(req: Request): Promise<User> {
+  const u = await requireUser(req);
+  return assertAdminUser(u);
 }
 
 /** 供給者後台（綁訂閱）：supplier 或 admin */
@@ -296,12 +301,27 @@ export async function resolveSupplierForOAuthBind(
   return { user, sessionCookie: sessionCookieHeader(issueSessionToken(user.id)) };
 }
 
-export function publicUser(u: User) {
+/** 對外序列化：不含完整 apiKey；完整密鑰僅建立／揭示 API 一次性回傳 */
+export type PublicUser = {
+  id: string;
+  email: string;
+  name: string;
+  apiKeyHint: string;
+  hasApiKey: boolean;
+  role: UserRole;
+  isAdmin: boolean;
+  isSupplier: boolean;
+  isBuyer: boolean;
+};
+
+export function publicUser(u: User): PublicUser {
+  const hint = (u.apiKeyHint || "").trim() || (u.apiKey ? hintOf(u.apiKey) : "");
   return {
     id: u.id,
     email: u.email,
     name: u.name,
-    apiKey: u.apiKey,
+    apiKeyHint: hint,
+    hasApiKey: Boolean(u.apiKey?.startsWith("sk_")),
     role: u.role,
     isAdmin: u.isAdmin,
     isSupplier: u.isSupplier,
