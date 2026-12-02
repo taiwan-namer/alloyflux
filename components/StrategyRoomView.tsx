@@ -1290,23 +1290,6 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     if (!content || generatingRef.current || committing || detail.session.status === "closed") return;
     generatingRef.current = true;
 
-    // 上一輪可見回覆尚未進歷史：先 sync；若仍未進，暫留氣泡再開新串流，避免吃掉主持人回覆
-      if (handoffPendingRef.current) {
-      try {
-        await syncPullRef.current(true);
-      } catch {
-        /* ignore */
-      }
-      if (sid !== sessionIdRef.current) {
-        generatingRef.current = false;
-        return;
-      }
-      if (handoffPendingRef.current && bubblesRef.current.some((b) => b.content.trim())) {
-        setParkedBubbles(bubblesRef.current.map((b) => ({ ...b, done: true })));
-      }
-      handoffPendingRef.current = false;
-    }
-
     const runId = ++streamRunIdRef.current;
     const isCurrent = () => runId === streamRunIdRef.current && sid === sessionIdRef.current;
 
@@ -1323,11 +1306,29 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     setHoldHint("AI 正在思考中…");
     setDegradedHint(false);
     setNotices([]);
+    // 先畫出使用者訊息，勿等 handoff sync（否則會卡約數秒才出現在會議訊息）
     setPendingUser(content);
     setStreamBubbles([]);
     onDraftChange("");
     setCommitting(false);
     setGenerating(true);
+
+    // 上一輪可見回覆尚未進歷史：背景對齊；若仍未進則暫留上一則氣泡，避免吃掉主持人回覆
+    if (handoffPendingRef.current) {
+      try {
+        await syncPullRef.current(true);
+      } catch {
+        /* ignore */
+      }
+      if (!isCurrent()) {
+        generatingRef.current = false;
+        return;
+      }
+      if (handoffPendingRef.current && bubblesRef.current.some((b) => b.content.trim())) {
+        setParkedBubbles(bubblesRef.current.map((b) => ({ ...b, done: true })));
+      }
+      handoffPendingRef.current = false;
+    }
 
     const controller = new AbortController();
     streamAbortRef.current = controller;
