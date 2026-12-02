@@ -307,21 +307,28 @@ export function validateLedgerInput(
   }
   const ledger = readLedger({ ledger: input }, now);
   if (ledger.items.length !== r.items.length) return { ok: false, error: "ledger.items 有重複 id" };
+  // 清空：允許 items=[]，並丟掉殘留 currentItemId／currentPackage
+  if (ledger.items.length === 0) {
+    const cleared = { ...ledger, currentItemId: null, currentPackage: null };
+    return {
+      ok: true,
+      ledger: {
+        ...cleared,
+        log: [...cleared.log, `${stamp(now)} 帳本已清空（0 項）`].slice(-LEDGER_LIMITS.logMax),
+      },
+    };
+  }
   if (str(r.currentItemId) && !ledger.currentItemId) {
     return { ok: false, error: "currentItemId 不在 items 裡" };
   }
-  // 清空時一併丟掉殘留 currentPackage／currentItemId（UI 通常已清，這裡再保險）
-  const cleared =
-    ledger.items.length === 0
-      ? { ...ledger, currentItemId: null, currentPackage: null }
-      : ledger;
-  const logLine =
-    cleared.items.length === 0
-      ? `${stamp(now)} 帳本已清空（0 項）`
-      : `${stamp(now)} 帳本由外部匯入（${cleared.items.length} 項）`;
   return {
     ok: true,
-    ledger: { ...cleared, log: [...cleared.log, logLine].slice(-LEDGER_LIMITS.logMax) },
+    ledger: {
+      ...ledger,
+      log: [...ledger.log, `${stamp(now)} 帳本由外部匯入（${ledger.items.length} 項）`].slice(
+        -LEDGER_LIMITS.logMax,
+      ),
+    },
   };
 }
 
