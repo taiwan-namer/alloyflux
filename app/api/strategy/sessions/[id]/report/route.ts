@@ -1,6 +1,11 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { authenticatePlatformApiKey } from "@/lib/platform-api-auth";
-import { addSessionReport, getStrategySession, STRATEGY_LIMITS } from "@/lib/strategy-loop";
+import {
+  addSessionReport,
+  assessReportDispatchAffinity,
+  getStrategySession,
+  STRATEGY_LIMITS,
+} from "@/lib/strategy-loop";
 
 export const dynamic = "force-dynamic";
 
@@ -36,6 +41,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     );
   }
 
+  const affinity = await assessReportDispatchAffinity(auth.user.id, sessionId, body.requestId);
+  // 舊件報告仍可留存診斷，但不視為可觸發目前工作包驗收
   const created = await addSessionReport({
     sessionId,
     userId: auth.user.id,
@@ -44,5 +51,11 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     kind: body.kind,
     requestId: body.requestId,
   });
-  return Response.json({ report: created, limits: STRATEGY_LIMITS });
+  return Response.json({
+    report: created,
+    limits: STRATEGY_LIMITS,
+    affectsCurrentPackage: affinity.affectsCurrentPackage,
+    triggers: affinity.triggers,
+    affinityReason: affinity.reason,
+  });
 }

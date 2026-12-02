@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   REPORT_FOCUS_MAX,
+  applyStickyScroll,
   composerUnlockedAfterFailure,
   isComposerDisabled,
   roadmapProgress,
@@ -75,5 +76,15 @@ describe("C9 U1–U4 UX", () => {
     const stick = updateStickToBottom(fx.scrollScrolledUp);
     assert.equal(stick, false);
     assert.equal(shouldAutoScroll(stick), false);
+  });
+
+  it("UX5 applyStickyScroll：上捲 callCount=0；貼底跟到 maxTop", () => {
+    const up = { scrollHeight: 2000, clientHeight: 500, scrollTop: 500 };
+    assert.equal(applyStickyScroll(up, false).callCount, 0);
+    assert.equal(up.scrollTop, 500);
+    const bottom = { scrollHeight: 2200, clientHeight: 500, scrollTop: 1500 };
+    const r = applyStickyScroll(bottom, true);
+    assert.equal(r.callCount, 1);
+    assert.equal(r.scrollTop, 1700);
   });
 });

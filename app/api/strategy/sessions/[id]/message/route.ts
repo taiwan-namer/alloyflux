@@ -59,7 +59,10 @@ import {
   strategyHistorySelectOpts,
   STRATEGY_LIMITS,
   STRATEGY_SESSION_STATUSES,
+  assessRunnerMessageDispatchGate,
+  readDispatchCloseoutWorkPackageId,
   updateStrategySession,
+  withSessionCloseoutStore,
   type InjectedReportRef,
   type SessionMember,
   type StrategyMessageCompletionStatus,
@@ -78,6 +81,13 @@ import {
   type HeldInstruction,
 } from "@/lib/strategy-ledger";
 import { assembleDispatchItems } from "@/lib/gap-fingerprint";
+import { formatRunnerTargetInjectionLine } from "@/lib/runner-path-binding.mjs";
+import {
+  claimCloseoutDelivery,
+  completeCloseoutDelivery,
+  failCloseoutDelivery,
+  resolveCloseoutWorkPackageId,
+} from "@/lib/ux6-closeout-idempotency";
 import { randomUUID } from "crypto";
 
 export const dynamic = "force-dynamic";
@@ -203,9 +213,7 @@ async function buildContextBlock(
   const runnerEnvBlock = [
     `## 本機執行環境（使用者在會議室上方指定，務必遵守）`,
     `- 目前執行引擎：${runnerExecLabel}（在「交付命令」中請稱呼「${runnerExecLabel}：…」，不要誤寫成其他工具）`,
-    runnerTargetDir
-      ? `- 目前本機目標資料夾：${runnerTargetDir}（本機代理會自動在此目錄執行，若使用者說「目前資料夾」即指此路徑）`
-      : "",
+    formatRunnerTargetInjectionLine(runnerTargetDir),
     autopilotNote,
   ]
     .filter(Boolean)
@@ -517,6 +525,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     noReply?: boolean;
     /** 精簡會議室：Cursor 只有 align（對齊有問題）／report（最終報告）才觸發主持人 */
     turnType?: string;
+    /** runner 回報對應的派工 id；用於舊件隔離（不影響網頁使用者訊息） */
+    dispatchId?: string;
   };
   const content = (body.content || "").trim();
   if (!content) return Response.json({ error: "content required" }, { status: 400 });
@@ -540,15 +550,31 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       userId: auth.user.id,
       role: "user",
       content,
-      structured: { source: fromWeb ? "web" : "cursor", kind: "note", ...(gated ? { gated } : {}) },
+      structured: {
+        source: fromWeb ? "web" : "cursor",
+        kind: "note",
+        ...(gated ? { gated } : {}),
+        ...(body.dispatchId ? { dispatchId: String(body.dispatchId) } : {}),
+      },
     });
     return Response.json({
       ok: true,
       noted: true,
       ...(gated ? { gated } : {}),
+      triggers: 0,
+      modelCalls: 0,
       session: await getStrategySession(auth.user.id, sessionId),
     });
   };
+
+  // UX9：runner 舊 dispatch 回報在觸發模型／帳本／WP 之前隔離；網頁訊息不攔截
+  const msgGate = await assessRunnerMessageDispatchGate(auth.user.id, sessionId, {
+    fromWeb,
+    dispatchId: body.dispatchId,
+  });
+  if (msgGate.gate) {
+    return saveNote(`stale_dispatch:${msgGate.reason}`);
+  }
 
   if (body.noReply === true) return saveNote();
 
@@ -557,6 +583,172 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const recent = await listSessionMessages(auth.user.id, sessionId, 60);
     if (countCursorTurnsSinceWeb(recent) >= L.leanCursorTurnsPerTask) return saveNote("turn_budget");
   }
+
+  // UX6：runner report 回報在模型前以交付鍵 claim（session meta 持久化）；
+  // processing 有界租約＋claimGeneration fencing；重送／未過期並發不再進模型。
+  let closeoutKey: string | null = null;
+  let closeoutGeneration: number | null = null;
+  const runnerReportCloseout =
+    !fromWeb && turnType === "report" && typeof body.dispatchId === "string" && body.dispatchId.trim();
+  if (runnerReportCloseout) {
+    const dispatchId = String(body.dispatchId).trim();
+    const fromDispatch = await readDispatchCloseoutWorkPackageId(auth.user.id, sessionId, dispatchId);
+    const workPackageId = resolveCloseoutWorkPackageId({
+      pathBindingWorkPackageId: fromDispatch,
+      ledger: readLedger(session.meta ?? {}),
+    });
+    const reportId =
+      typeof (body as { reportId?: unknown }).reportId === "string"
+        ? String((body as { reportId?: string }).reportId)
+        : null;
+    const claim = await withSessionCloseoutStore(auth.user.id, sessionId, async (api) => {
+      const store = {
+        withLock: async <T,>(fn: () => Promise<T> | T) => fn(),
+        get: (key: string) => api.get(key),
+        set: (rec: Parameters<typeof api.set>[0]) => api.set(rec),
+      };
+      return claimCloseoutDelivery(store, {
+        sessionId,
+        dispatchId,
+        workPackageId,
+        reportId,
+      });
+    });
+    if (claim.action === "skip") {
+      return Response.json({
+        ok: true,
+        closeout: {
+          skipped: true,
+          reason: claim.reason,
+          key: claim.key,
+          status: claim.record?.status ?? null,
+          claimGeneration: claim.record?.claimGeneration ?? null,
+          leaseExpiresAt: claim.record?.leaseExpiresAt ?? null,
+        },
+        modelCalls: 0,
+        triggers: 0,
+        acceptApplied: 0,
+        summaryDelivered: 0,
+        dispatchCount: 0,
+        session: await getStrategySession(auth.user.id, sessionId),
+      });
+    }
+    closeoutKey = claim.key;
+    closeoutGeneration = claim.record.claimGeneration;
+  }
+
+  const markCloseoutFailed = async (error: string) => {
+    if (!closeoutKey || closeoutGeneration == null) return;
+    try {
+      await withSessionCloseoutStore(auth.user.id, sessionId, async (api) => {
+        const store = {
+          withLock: async <T,>(fn: () => Promise<T> | T) => fn(),
+          get: (k: string) => api.get(k),
+          set: (rec: Parameters<typeof api.set>[0]) => api.set(rec),
+        };
+        await failCloseoutDelivery(store, closeoutKey!, error, Date.now(), {
+          expectedGeneration: closeoutGeneration!,
+          keepEffects: true,
+        });
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const markCloseoutSuccess = async (structured: {
+    reply?: string;
+    ledgerEvents?: string[];
+    dispatchIds?: string[];
+  }) => {
+    if (!closeoutKey || closeoutGeneration == null) return;
+    const events = structured.ledgerEvents ?? [];
+    const acceptApplied = events.some((e) => /驗收通過/.test(e)) ? 1 : 0;
+    const hostReplyPersisted = Boolean(String(structured.reply || "").trim());
+    const isLastAllDone = events.some((e) => /全部完成/.test(e));
+    const summaryDelivered = isLastAllDone && hostReplyPersisted ? 1 : 0;
+    const dispatchCount = Array.isArray(structured.dispatchIds) ? structured.dispatchIds.length : 0;
+    const gen = closeoutGeneration;
+    try {
+      await withSessionCloseoutStore(auth.user.id, sessionId, async (api) => {
+        const store = {
+          withLock: async <T,>(fn: () => Promise<T> | T) => fn(),
+          get: (k: string) => api.get(k),
+          set: (rec: Parameters<typeof api.set>[0]) => api.set(rec),
+        };
+        // 最後項但主持回覆未持久化：不得標 success；保留已驗收副作用供同鍵重試
+        if (isLastAllDone && !hostReplyPersisted) {
+          await failCloseoutDelivery(store, closeoutKey!, "host_reply_persist_failed", Date.now(), {
+            expectedGeneration: gen,
+            keepEffects: true,
+            acceptApplied,
+            summaryDelivered: 0,
+            dispatchCount,
+            modelCalls: 1,
+            isLastItem: true,
+            pendingReply: structured.reply ?? null,
+          });
+          return;
+        }
+        const done = await completeCloseoutDelivery(store, closeoutKey!, {
+          acceptApplied,
+          summaryDelivered,
+          dispatchCount,
+          modelCalls: 1,
+          expectedGeneration: gen,
+          isLastItem: isLastAllDone,
+          pendingReply: structured.reply ?? null,
+        });
+        if (!done.ok && done.reason !== "already_success") {
+          await failCloseoutDelivery(
+            store,
+            closeoutKey!,
+            done.reason === "stale_generation" ? "stale_generation" : "complete_rejected",
+            Date.now(),
+            {
+              expectedGeneration: gen,
+              keepEffects: true,
+              acceptApplied,
+              summaryDelivered,
+              dispatchCount,
+              modelCalls: 1,
+              isLastItem: isLastAllDone,
+              pendingReply: structured.reply ?? null,
+            },
+          );
+        }
+      });
+    } catch (e) {
+      // complete 寫入拋錯 → failed_retryable，保留副作用計數
+      try {
+        await withSessionCloseoutStore(auth.user.id, sessionId, async (api) => {
+          const store = {
+            withLock: async <T,>(fn: () => Promise<T> | T) => fn(),
+            get: (k: string) => api.get(k),
+            set: (rec: Parameters<typeof api.set>[0]) => api.set(rec),
+          };
+          await failCloseoutDelivery(
+            store,
+            closeoutKey!,
+            e instanceof Error ? e.message : "delivery_mark_failed",
+            Date.now(),
+            {
+              expectedGeneration: gen,
+              keepEffects: true,
+              acceptApplied,
+              summaryDelivered,
+              dispatchCount,
+              modelCalls: 1,
+              isLastItem: isLastAllDone,
+              pendingReply: structured.reply ?? null,
+            },
+          );
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+  };
 
   const wantStream = body.stream === true;
   const [dupTurn, webRepeat, userBalance, template] = await Promise.all([
@@ -567,6 +759,20 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   ]);
 
   if (dupTurn) {
+    // UX6：content 窗撞到舊回覆時，若已 claim 則標 failed_retryable 以免永久吞掉（可換內容重試走 success 鍵）
+    if (closeoutKey && closeoutGeneration != null) {
+      await withSessionCloseoutStore(auth.user.id, sessionId, async (api) => {
+        const store = {
+          withLock: async <T,>(fn: () => Promise<T> | T) => fn(),
+          get: (key: string) => api.get(key),
+          set: (rec: Parameters<typeof api.set>[0]) => api.set(rec),
+        };
+        await failCloseoutDelivery(store, closeoutKey!, "duplicate_turn_content_window", Date.now(), {
+          expectedGeneration: closeoutGeneration!,
+          keepEffects: true,
+        });
+      }).catch(() => undefined);
+    }
     return Response.json({
       session: await getStrategySession(auth.user.id, sessionId),
       assistant: { ...dupTurn.structured, reply: dupTurn.content, duplicate: true },
@@ -583,6 +789,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   }
 
   if (userBalance <= 0) {
+    await markCloseoutFailed("insufficient_credits");
     return Response.json({ error: "Insufficient credits" }, { status: 402 });
   }
 
@@ -593,6 +800,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   if (!wantStreamEarly) {
     const queued = await waitForRoomTurn(auth.user.id, sessionId, lockToken, req.signal);
     if (!queued) {
+      await markCloseoutFailed("aborted_queue");
       return Response.json({ error: "aborted", aborted: true }, { status: 499 });
     }
     session = (await getStrategySession(auth.user.id, sessionId)) ?? session;
@@ -626,6 +834,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         members,
         lean,
         turnType,
+        onCloseoutSuccess: markCloseoutSuccess,
+        onCloseoutFailed: markCloseoutFailed,
       });
     }
 
@@ -644,6 +854,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       members,
       lean,
       turnType,
+      onCloseoutSuccess: markCloseoutSuccess,
+      onCloseoutFailed: markCloseoutFailed,
       beforeTurn: () => waitForRoomTurn(auth.user.id, sessionId, lockToken, req.signal),
       onSettled: async () => {
         await release();
@@ -703,6 +915,12 @@ async function handleJsonMode(opts: {
   members: SessionMember[];
   lean: boolean;
   turnType: LeanTurnType | null;
+  onCloseoutSuccess?: (structured: {
+    reply?: string;
+    ledgerEvents?: string[];
+    dispatchIds?: string[];
+  }) => Promise<void>;
+  onCloseoutFailed?: (error: string) => Promise<void>;
 }) {
   const { req, authUserId, fromWeb, session, sessionId, content, template, members, lean, turnType } = opts;
   const lead = members.find((m) => m.role === "lead") ?? members[0]!;
@@ -889,6 +1107,7 @@ async function handleJsonMode(opts: {
       queueCheckpoint(shownNow(), true);
       checkpointsClosed = true;
       await drainCheckpoints();
+      await opts.onCloseoutFailed?.(e instanceof Error ? e.message : String(e));
       const status = e instanceof NoSourceError ? 503 : 500;
       return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status });
     }
@@ -922,6 +1141,7 @@ async function handleJsonMode(opts: {
       completionStatus: "aborted",
       idempotent: true,
     });
+    await opts.onCloseoutFailed?.("aborted");
     return Response.json({ error: "aborted", aborted: true }, { status: 499 });
   }
   queueCheckpoint(shownNow(), true);
@@ -964,6 +1184,8 @@ async function handleJsonMode(opts: {
     completionStatus: stalledWithoutJson ? "degraded" : "ok",
     hostDurations,
   });
+
+  await opts.onCloseoutSuccess?.(structured);
 
   const updated = await getStrategySession(authUserId, sessionId);
   return Response.json({ session: updated, assistant: structured, dossier: structured.nextDossier, limits: L });
@@ -1322,6 +1544,12 @@ async function handleStreamMode(opts: {
   members: SessionMember[];
   lean: boolean;
   turnType: LeanTurnType | null;
+  onCloseoutSuccess?: (structured: {
+    reply?: string;
+    ledgerEvents?: string[];
+    dispatchIds?: string[];
+  }) => Promise<void>;
+  onCloseoutFailed?: (error: string) => Promise<void>;
   /** 串流已經送出心跳之後才排隊，避免查資料時連線空等被切斷 */
   beforeTurn?: () => Promise<boolean>;
   /** 串流主體結束（含中斷、錯誤）時呼叫一次 */
@@ -1925,6 +2153,8 @@ async function handleStreamMode(opts: {
           hostDurations,
         });
 
+        await opts.onCloseoutSuccess?.(structured);
+
         send({
           type: "done",
           completionStatus: softTimeout || (visibleStall && skipMemory) ? "degraded" : "ok",
@@ -1943,10 +2173,12 @@ async function handleStreamMode(opts: {
           } catch {
             /* ignore */
           }
+          await opts.onCloseoutFailed?.("aborted");
           await persistPartial("aborted");
           send({ type: "error", message: "aborted", aborted: true });
           send({ type: "done", completionStatus: "failed", aborted: true });
         } else {
+          await opts.onCloseoutFailed?.(e instanceof Error ? e.message : String(e));
           await persistPartial("failed");
           send({ type: "error", message: e instanceof Error ? e.message : String(e) });
           send({ type: "done", completionStatus: "failed" });

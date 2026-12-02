@@ -15,6 +15,19 @@ export function adaptiveTakeCount(backlog: number): number {
   return backlog > 0 ? backlog : 0;
 }
 
+/**
+ * 會議室有界拆吐上限（碼點／幀）。
+ * 依據：約 2～3 行中文可見增量，避免單幀吃光千字 backlog 造成 Markdown 重繪尖峰；
+ * 仍遠大於逐 token；rAF 串接，接收路徑不阻塞。flushDisplay 不受此上限限制。
+ */
+export const ROOM_DRIP_MAX_CODE_POINTS = 120;
+
+/** 會議室：每幀最多 ROOM_DRIP_MAX_CODE_POINTS；聊天請繼續用 adaptiveTakeCount。 */
+export function roomAdaptiveTakeCount(backlog: number): number {
+  if (backlog <= 0) return 0;
+  return Math.min(backlog, ROOM_DRIP_MAX_CODE_POINTS);
+}
+
 /** @deprecated 遠端回覆已改為直接顯示；保留給舊測試。 */
 export function typewriterTakeCount(backlog: number): number {
   return adaptiveTakeCount(backlog);
@@ -70,13 +83,26 @@ export type AdaptiveDripDriver = {
   schedule: (onFrame: (snap: DripBubbleState[]) => void) => void;
 };
 
-export function createAdaptiveDripDriver(
-  raf: (cb: FrameRequestCallback) => number = typeof requestAnimationFrame !== "undefined"
+const defaultRaf: (cb: FrameRequestCallback) => number =
+  typeof requestAnimationFrame !== "undefined"
     ? requestAnimationFrame
-    : (cb) => setTimeout(() => cb(Date.now()), 16) as unknown as number,
-  caf: (id: number) => void = typeof cancelAnimationFrame !== "undefined"
+    : (cb) => setTimeout(() => cb(Date.now()), 16) as unknown as number;
+const defaultCaf: (id: number) => void =
+  typeof cancelAnimationFrame !== "undefined"
     ? cancelAnimationFrame
-    : (id) => clearTimeout(id),
+    : (id) => clearTimeout(id);
+
+/** 會議室產品預設：有界 takeCount；聊天勿用此工廠。 */
+export function createRoomAdaptiveDripDriver(
+  raf: (cb: FrameRequestCallback) => number = defaultRaf,
+  caf: (id: number) => void = defaultCaf,
+): AdaptiveDripDriver {
+  return createAdaptiveDripDriver(raf, caf, roomAdaptiveTakeCount);
+}
+
+export function createAdaptiveDripDriver(
+  raf: (cb: FrameRequestCallback) => number = defaultRaf,
+  caf: (id: number) => void = defaultCaf,
   takeCount: (backlog: number) => number = adaptiveTakeCount,
 ): AdaptiveDripDriver {
   const byKey = new Map<string, DripBubbleState>();

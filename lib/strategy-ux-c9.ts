@@ -105,3 +105,109 @@ export function updateStickToBottom(opts: {
 export function shouldAutoScroll(stickToBottom: boolean): boolean {
   return Boolean(stickToBottom);
 }
+
+/**
+ * UX5：會議室串流／離散事件貼底接點（StrategyRoomView.publishDrip／scrollIfSticky）。
+ * stick=false 時不改 scrollTop（上捲閱讀）；stick=true 時捲到可達底部（scrollHeight-clientHeight）。
+ */
+export function applyStickyScroll(
+  el: { scrollTop: number; scrollHeight: number; clientHeight: number } | null | undefined,
+  stickToBottom: boolean,
+): { applied: boolean; scrollTop: number; callCount: number } {
+  if (!el || !stickToBottom) {
+    return { applied: false, scrollTop: el?.scrollTop ?? 0, callCount: 0 };
+  }
+  const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+  el.scrollTop = maxTop;
+  return { applied: true, scrollTop: el.scrollTop, callCount: 1 };
+}
+
+/* ── UX8：上捲新內容提示／串流生命週期提示（無未讀數、無 online 宣稱）── */
+
+/** 上捲閱讀中內容增長 → 顯示「有新內容／回到底部」（不計未讀數） */
+export function noteContentArrivedWhileReading(
+  stickToBottom: boolean,
+  _hintWasVisible = false,
+): boolean {
+  if (stickToBottom) return false;
+  return true;
+}
+
+/** 貼底幾何變化：回到底部則清提示 */
+export function reconcileNewContentHintWithStick(
+  stickToBottom: boolean,
+  hintWasVisible: boolean,
+): boolean {
+  if (stickToBottom) return false;
+  return hintWasVisible;
+}
+
+/**
+ * 點提示回底：強制 stick、清提示、呼叫既有 applyStickyScroll。
+ * 回傳 jumpCount（實際拉底次數，預期 1）。
+ */
+export function jumpToBottomFromNewContentHint(
+  el: { scrollTop: number; scrollHeight: number; clientHeight: number } | null | undefined,
+): {
+  hintVisible: false;
+  stickToBottom: true;
+  jumpCount: number;
+  scrollTop: number;
+} {
+  const r = applyStickyScroll(el, true);
+  return {
+    hintVisible: false,
+    stickToBottom: true,
+    jumpCount: r.callCount,
+    scrollTop: r.scrollTop,
+  };
+}
+
+/** 串流提示相位：只反映可觀測處理中／正常結束／失敗；正常結束≠斷線 */
+export type StreamHintPhase = "idle" | "live" | "ended_ok" | "ended_fail";
+
+export function reduceStreamHintPhase(
+  phase: StreamHintPhase,
+  event: { type: "start" } | { type: "end_ok" } | { type: "end_fail" } | { type: "reset" | "switch" },
+): StreamHintPhase {
+  switch (event.type) {
+    case "start":
+      return "live";
+    case "end_ok":
+      return "ended_ok";
+    case "end_fail":
+      return "ended_fail";
+    case "reset":
+    case "switch":
+      return "idle";
+    default:
+      return phase;
+  }
+}
+
+/** 失敗／斷線類提示：僅 ended_fail；ended_ok 必須 false */
+export function streamFailureHintVisible(phase: StreamHintPhase): boolean {
+  return phase === "ended_fail";
+}
+
+export function streamDisconnectHintVisible(phase: StreamHintPhase): boolean {
+  return phase === "ended_fail";
+}
+
+/** 成功同步時間標籤；尚無紀錄 →「尚未同步」（不顯示假 online） */
+export function formatLastSuccessLabel(lastSuccessAt: number | null | undefined): string {
+  if (lastSuccessAt == null || !Number.isFinite(lastSuccessAt) || lastSuccessAt <= 0) {
+    return "尚未同步";
+  }
+  try {
+    return `上次同步 ${new Intl.DateTimeFormat("zh-TW", {
+      timeZone: "Asia/Taipei",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(new Date(lastSuccessAt))}`;
+  } catch {
+    return `上次同步 ${lastSuccessAt}`;
+  }
+}

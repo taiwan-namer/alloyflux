@@ -30,8 +30,10 @@ import {
   type ViewMode,
 } from "@/components/strategy-types";
 import {
+  applyLedgerMonotonic,
+  applyStrategyDetailMonotonic,
+  applySyncPatchMonotonic,
   isStrategySnapshotAtLeastAsFresh,
-  mergeStrategyMessages,
 } from "@/lib/strategy-open-cache";
 
 type Effort = "low" | "medium" | "high";
@@ -2602,6 +2604,11 @@ export default function ChatPage() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return null;
       const detail = normalizeStrategyDetail(data as StrategySessionDetail);
+      const cached = getStrategyCache(id, true);
+      // UX4：晚到舊 snapshot 不覆寫較新快取；回傳較新者供 apply 閘門
+      if (cached && !isStrategySnapshotAtLeastAsFresh(detail, cached)) {
+        return cached;
+      }
       putStrategyCache(id, detail);
       return detail;
     })()
@@ -2627,55 +2634,16 @@ export default function ChatPage() {
     opts: { switching: boolean; refreshMemory: boolean; keepOlder?: boolean },
   ) {
     setStrategyDetail((prev) => {
-      const same = prev?.session.id === detail.session.id;
-      let messages = detail.messages ?? [];
-      let hasMore = Boolean(detail.hasMore);
-      let nextCursor = detail.nextCursor ?? null;
-      if (opts.keepOlder && same && prev && prev.messages.length) {
-        messages = mergeStrategyMessages(prev.messages, messages);
-        const incomingOldest = detail.messages[0];
-        const mergedOldest = messages[0];
-        if (
-          incomingOldest &&
-          mergedOldest &&
-          (mergedOldest.createdAt < incomingOldest.createdAt ||
-            (mergedOldest.createdAt === incomingOldest.createdAt &&
-              String(mergedOldest.id) < String(incomingOldest.id)))
-        ) {
-          hasMore = Boolean(prev.hasMore);
-          nextCursor = prev.nextCursor ?? null;
-        }
-      }
-      const keepList = <T,>(incoming: T[] | undefined, previous: T[] | undefined) =>
-        incoming && incoming.length ? incoming : same && previous ? previous : (incoming ?? []);
-      const dossierEmpty =
-        !detail.dossier?.findings?.length &&
-        !detail.dossier?.decisions?.length &&
-        !detail.dossier?.fPlan &&
-        !Object.keys(detail.dossier?.strategies ?? {}).length;
-      const next: StrategySessionDetail = {
-        ...detail,
-        messages,
-        hasMore,
-        nextCursor,
-        dispatch: keepList(detail.dispatch, prev?.dispatch),
-        runs: keepList(detail.runs, prev?.runs),
-        reports: keepList(detail.reports, prev?.reports),
-        dossier: dossierEmpty && same && prev ? prev.dossier : detail.dossier,
-        ledger: detail.ledger != null ? detail.ledger : same ? prev?.ledger ?? null : null,
-        ledgerText:
-          detail.ledgerText !== undefined
-            ? detail.ledgerText
-            : same
-              ? prev?.ledgerText
-              : "",
-        messageTotal:
-          typeof detail.messageTotal === "number"
-            ? Math.max(detail.messageTotal, messages.length, same ? prev?.messageTotal ?? 0 : 0)
-            : Math.max(messages.length, same ? prev?.messageTotal ?? 0 : 0),
-      };
+      const activeSessionId =
+        opts.switching ? detail.session.id : (prev?.session.id ?? detail.session.id);
+      const { next, applied } = applyStrategyDetailMonotonic(prev, detail, {
+        keepOlder: opts.keepOlder,
+        activeSessionId,
+        switching: opts.switching,
+      });
+      if (!applied || !next) return prev ?? null;
       // 快取合併後狀態，勿寫 raw incoming（否則重開會被舊 snapshot 退回）
-      putStrategyCache(detail.session.id, next);
+      putStrategyCache(next.session.id, next);
       return next;
     });
     const ws = strategyWorkspaces.find((w) => w.id === detail.session.workspaceId);
@@ -2699,12 +2667,10 @@ export default function ChatPage() {
       .then((data) => {
         if (!data) return;
         setStrategyDetail((cur) => {
-          if (!cur || cur.session.id !== id) return cur;
-          const next = {
-            ...cur,
-            ledger: data.ledger ?? null,
-            ledgerText: data.ledgerText ?? "",
-          };
+          const { next, applied } = applyLedgerMonotonic(cur, id, data, {
+            activeSessionId: cur?.session.id ?? id,
+          });
+          if (!applied || !next) return cur;
           putStrategyCache(id, next);
           return next;
         });
@@ -2996,48 +2962,12 @@ export default function ChatPage() {
     const nextDispatch = Array.isArray(data.dispatch) ? data.dispatch : strategyDetail.dispatch;
     const pendingIds = new Set(nextDispatch.filter((d) => d.status === "pending").map((d) => d.id));
     setDispatchSelected((sel) => new Set([...sel].filter((id) => pendingIds.has(id))));
-    // 函式型更新：與「載入更早」／開房合併交錯時，不拿舊 render 的列表蓋掉剛補進來的訊息
+    // UX4：單調套用接點（applySyncPatchMonotonic）；舊 watermark 不倒退三欄
     setStrategyDetail((prev) => {
-      if (!prev || prev.session.id !== data.session.id) return prev;
-      // sync 只帶最新一頁：與既有訊息 merge，避免把「載入更早」洗掉
-      let nextMessages = prev.messages;
-      let nextHasMore = typeof data.hasMore === "boolean" ? data.hasMore : prev.hasMore;
-      let nextCursor = data.nextCursor !== undefined ? data.nextCursor : prev.nextCursor;
-      if (Array.isArray(data.messages)) {
-        nextMessages = mergeStrategyMessages(prev.messages, data.messages);
-        const syncOldest = data.messages[0];
-        const mergedOldest = nextMessages[0];
-        // 已載入比 sync 頁更舊的訊息時，保留原本的 hasMore／cursor
-        if (
-          syncOldest &&
-          mergedOldest &&
-          (mergedOldest.createdAt < syncOldest.createdAt ||
-            (mergedOldest.createdAt === syncOldest.createdAt &&
-              String(mergedOldest.id) < String(syncOldest.id)))
-        ) {
-          nextHasMore = prev.hasMore;
-          nextCursor = prev.nextCursor ?? null;
-        }
-      }
-      const next: StrategySessionDetail = {
-        ...prev,
-        session: { ...prev.session, ...data.session },
-        dossier: data.dossier ?? prev.dossier,
-        ledger: data.ledger !== undefined ? data.ledger : prev.ledger,
-        ledgerText: data.ledgerText !== undefined ? data.ledgerText : prev.ledgerText,
-        messages: nextMessages,
-        runs: Array.isArray(data.runs) ? data.runs : prev.runs,
-        reports: Array.isArray(data.reports) ? data.reports : prev.reports,
-        dispatch: nextDispatch,
-        hasMore: nextHasMore,
-        nextCursor,
-        messageTotal:
-          typeof data.messageTotal === "number"
-            ? data.messageTotal
-            : typeof data.messageCount === "number"
-              ? data.messageCount
-              : prev.messageTotal,
-      };
+      const { next, applied } = applySyncPatchMonotonic(prev, data, {
+        activeSessionId: prev?.session.id ?? data.session.id,
+      });
+      if (!applied || !next) return prev;
       putStrategyCache(next.session.id, next);
       return next;
     });

@@ -17,6 +17,7 @@ import {
   STRATEGY_SESSION_STATUSES,
   templateIdExists,
   updateStrategySession,
+  patchRunnerTargetDirAtomic,
   validateSessionModels,
   readRoomMode,
   type PauseAction,
@@ -185,9 +186,16 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     }
     const cur = await getStrategySession(auth.userId, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
-    const nextMeta: Record<string, unknown> = { ...cur.meta };
+    // UX9：選夾變更與 claim 共享 FOR UPDATE 臨界區（patchRunnerTargetDirAtomic）
+    let nextMeta: Record<string, unknown> = { ...cur.meta };
     if (body.runnerTargetDir !== undefined) {
-      nextMeta.runnerTargetDir = String(body.runnerTargetDir).trim().slice(0, 300);
+      const atomic = await patchRunnerTargetDirAtomic(
+        auth.userId,
+        id,
+        String(body.runnerTargetDir),
+      );
+      if (!atomic.ok || !atomic.meta) return Response.json({ error: "Not found" }, { status: 404 });
+      nextMeta = { ...atomic.meta };
     }
     if (body.runnerExecutor !== undefined) {
       nextMeta.runnerExecutor = body.runnerExecutor;
@@ -201,8 +209,16 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
       nextMeta.autopilotStreak = 0;
       if (body.autopilot) patchPatch.autoDispatch = true;
     }
-    const ok = await updateStrategySession(auth.userId, id, patchPatch);
-    if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
+    // 若僅改選夾且無其他 meta／autopilot 欄，atomic 已寫入；其餘欄再走 update
+    const onlyTarget =
+      body.runnerTargetDir !== undefined &&
+      body.runnerExecutor === undefined &&
+      body.runnerModel === undefined &&
+      typeof body.autopilot !== "boolean";
+    if (!onlyTarget) {
+      const ok = await updateStrategySession(auth.userId, id, patchPatch);
+      if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
+    }
     return Response.json({
       session: {
         ...cur,

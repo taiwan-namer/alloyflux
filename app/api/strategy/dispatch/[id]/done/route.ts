@@ -18,5 +18,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     ok: true,
     sessionId: result.sessionId,
     pauseState: result.pauseState,
+    affectsCurrentPackage: Boolean(result.affectsCurrentPackage),
+    triggers: result.triggers ?? 0,
+    affinityReason: result.affinityReason ?? null,
   });
 }

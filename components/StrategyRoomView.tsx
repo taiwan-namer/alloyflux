@@ -38,14 +38,26 @@ import {
   type ViewMode,
 } from "@/components/strategy-types";
 import SafeLightMarkdown from "@/components/SafeLightMarkdown";
-import { createAdaptiveDripDriver } from "@/lib/adaptive-drip";
+import { createRoomAdaptiveDripDriver } from "@/lib/adaptive-drip";
 import { previewUserText, shouldCollapseUserText } from "@/lib/user-message-display";
 import { asksFromSummary, normalizeSuggestedAsks } from "@/lib/strategy-suggested-asks";
 import {
   REPORT_FOCUS_MAX,
+  applyStickyScroll,
+  formatLastSuccessLabel,
+  jumpToBottomFromNewContentHint,
+  noteContentArrivedWhileReading,
+  reconcileNewContentHintWithStick,
+  reduceStreamHintPhase,
+  streamFailureHintVisible,
   toggleReportFocus,
   updateStickToBottom,
+  type StreamHintPhase,
 } from "@/lib/strategy-ux-c9";
+import {
+  createReturnSyncPhase,
+  reduceReturnSyncPhase,
+} from "@/lib/strategy-open-cache";
 import {
   applyServerTemplateId,
   beginTemplateSave,
@@ -549,6 +561,13 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
   const roomScrollRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  /** UX8：上捲時有新內容提示（無未讀數） */
+  const [newContentHint, setNewContentHint] = useState(false);
+  /** UX8：串流生命週期（正常結束≠斷線） */
+  const [streamPhase, setStreamPhase] = useState<StreamHintPhase>("idle");
+  /** UX8：房間隔離 lastSuccessAt */
+  const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
+  const syncClockRef = useRef(createReturnSyncPhase(null));
   /** 補上更早訊息後維持原本視線，避免捲動被拉回頂端 */
   const olderScrollAdjustRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
   const loadingOlderRef = useRef(false);
@@ -572,7 +591,8 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const streamErrorRef = useRef<string | null>(null);
   /** 已接收串流緩衝（權威內容；動畫不得改寫） */
   const bubblesRef = useRef<StreamingMemberBubble[]>([]);
-  const dripDriverRef = useRef(createAdaptiveDripDriver());
+  /** UX5：會議室有界拆吐（roomAdaptiveTakeCount）；聊天仍用吃光 backlog 行為 */
+  const dripDriverRef = useRef(createRoomAdaptiveDripDriver());
   const [hostTail, setHostTail] = useState<{
     id: string;
     content: string;
@@ -585,6 +605,8 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
   const seenSessionIdRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  /** UX5：背景 reconcile 延遲拉 sync 的計時器，卸載／切房必須清掉 */
+  const reconcileTimersRef = useRef<number[]>([]);
   const toastSeqRef = useRef(0);
   const onStreamingChangeRef = useRef(onStreamingChange);
   const lastUpdatedAtRef = useRef(detail.session.updatedAt || 0);
@@ -643,8 +665,13 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     }));
     // 不用 flushSync：每幀強制同步 render＋Markdown 會卡住主執行緒（體感當機）
     setStreamBubbles(mapped);
-    const el = roomScrollRef.current;
-    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    // UX5：產品貼底接點（上捲中 callCount=0）
+    const stick = stickToBottomRef.current;
+    applyStickyScroll(roomScrollRef.current, stick);
+    // UX8：上捲閱讀中內容增長 → 提示（不改 scrollTop）
+    if (!stick) {
+      setNewContentHint((prev) => noteContentArrivedWhileReading(false, prev));
+    }
   }, []);
 
   const syncDripFromReceived = useCallback(() => {
@@ -693,6 +720,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const unlockComposerAfterVisibleRef = useRef(unlockComposerAfterVisible);
   unlockComposerAfterVisibleRef.current = unlockComposerAfterVisible;
 
+  const clearReconcileTimers = useCallback(() => {
+    for (const id of reconcileTimersRef.current) window.clearTimeout(id);
+    reconcileTimersRef.current = [];
+  }, []);
+
   const clearDripAndBubbles = useCallback(() => {
     dripDriverRef.current.stopAndClear();
     bubblesRef.current = [];
@@ -703,6 +735,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     (reason: "user" | "switch") => {
       streamRunIdRef.current += 1;
       abortReasonRef.current = reason;
+      clearReconcileTimers();
       clearDripAndBubbles();
       const reader = streamReaderRef.current;
       streamReaderRef.current = null;
@@ -718,26 +751,36 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       ctrl?.abort();
       streamCommittingRef.current = false;
     },
-    [clearDripAndBubbles],
+    [clearDripAndBubbles, clearReconcileTimers],
   );
 
   const scrollIfSticky = useCallback(() => {
-    const el = roomScrollRef.current;
-    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    const stick = stickToBottomRef.current;
+    applyStickyScroll(roomScrollRef.current, stick);
+    if (!stick) {
+      setNewContentHint((prev) => noteContentArrivedWhileReading(false, prev));
+    }
+  }, []);
+
+  const onJumpToBottomHint = useCallback(() => {
+    const r = jumpToBottomFromNewContentHint(roomScrollRef.current);
+    stickToBottomRef.current = r.stickToBottom;
+    setNewContentHint(r.hintVisible);
   }, []);
 
   useEffect(() => {
     onStreamingChange(streaming);
   }, [streaming, onStreamingChange]);
 
-  // 卸載：失效串流與計時器（不還原草稿）
+  // 卸載：失效串流、drip 排程、reconcile／toast 計時器（不還原草稿）
   useEffect(() => {
     return () => {
       invalidateStream("switch");
+      clearReconcileTimers();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       onStreamingChangeRef.current(false);
     };
-  }, [invalidateStream]);
+  }, [invalidateStream, clearReconcileTimers]);
 
   useEffect(() => {
     const prev = sessionIdRef.current;
@@ -756,6 +799,15 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       setSettingsOpen(false);
       setToast(null);
       templateGateRef.current = null;
+      // UX8：切房清空提示／串流相位／成功同步時間（不沿用前房）
+      setNewContentHint(false);
+      setStreamPhase(reduceStreamHintPhase("idle", { type: "switch" }));
+      syncClockRef.current = reduceReturnSyncPhase(syncClockRef.current, {
+        type: "switch",
+        sessionId: detail.session.id,
+      });
+      setLastSuccessAt(null);
+      onError(null);
     }
     sessionIdRef.current = detail.session.id;
     // 切房重置；同房僅單調遞增，避免 session.updatedAt 覆寫掉較大的 sync watermark
@@ -903,6 +955,9 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       const ac = new AbortController();
       syncAbortRef.current = ac;
       syncInFlightRef.current = true;
+      // UX8：request_start 推進世代；成功時刻用完成時 now，不用開始時間
+      syncClockRef.current = reduceReturnSyncPhase(syncClockRef.current, { type: "request_start" });
+      const responseGeneration = syncClockRef.current.syncGeneration;
       const since = lastUpdatedAtRef.current || 0;
       const count = lastMessageCountRef.current || 0;
       const after = newestCursorRef.current;
@@ -911,9 +966,20 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           `/api/strategy/sessions/${encodeURIComponent(sid)}/sync?since=${encodeURIComponent(String(since))}&count=${encodeURIComponent(String(count))}&limit=5${after ? `&after=${encodeURIComponent(after)}` : ""}`,
           { cache: "no-store", signal: ac.signal },
         );
-        if (!res.ok || cancelled || ac.signal.aborted) return;
+        if (!res.ok || cancelled || ac.signal.aborted) {
+          if (!res.ok && !cancelled && !ac.signal.aborted && sid === sessionIdRef.current) {
+            syncClockRef.current = reduceReturnSyncPhase(syncClockRef.current, {
+              type: "request_error",
+              error: "sync_http_error",
+              responseGeneration,
+            });
+          }
+          return;
+        }
         const data = (await res.json()) as StrategySyncResponse;
         if (!data || typeof data !== "object") return;
+        if (sid !== sessionIdRef.current) return;
+        const successNow = Date.now();
         if (!data.changed) {
           if (typeof data.updatedAt === "number") {
             lastUpdatedAtRef.current = Math.max(lastUpdatedAtRef.current, data.updatedAt);
@@ -921,9 +987,15 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           if (typeof data.messageCount === "number") {
             lastMessageCountRef.current = Math.max(lastMessageCountRef.current, data.messageCount);
           }
+          syncClockRef.current = reduceReturnSyncPhase(syncClockRef.current, {
+            type: "changed_false",
+            updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : undefined,
+            now: successNow,
+            responseGeneration,
+          });
+          setLastSuccessAt(syncClockRef.current.lastSuccessAt);
           return;
         }
-        if (sid !== sessionIdRef.current) return;
         lastUpdatedAtRef.current = Math.max(lastUpdatedAtRef.current, data.updatedAt || 0);
         if (typeof data.messageCount === "number") {
           lastMessageCountRef.current = Math.max(lastMessageCountRef.current, data.messageCount);
@@ -931,8 +1003,25 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           lastMessageCountRef.current = Math.max(lastMessageCountRef.current, data.messages.length);
         }
         onSyncPatchRef.current(data);
+        syncClockRef.current = reduceReturnSyncPhase(syncClockRef.current, {
+          type: "sync_patch",
+          patch: data,
+          now: successNow,
+          responseGeneration,
+        });
+        setLastSuccessAt(syncClockRef.current.lastSuccessAt);
+        if (!stickToBottomRef.current) {
+          setNewContentHint((prev) => noteContentArrivedWhileReading(false, prev));
+        }
       } catch (e) {
         if ((e as Error)?.name === "AbortError") return;
+        if (sid === sessionIdRef.current) {
+          syncClockRef.current = reduceReturnSyncPhase(syncClockRef.current, {
+            type: "request_error",
+            error: e instanceof Error ? e.message : "sync_failed",
+            responseGeneration,
+          });
+        }
       } finally {
         if (syncAbortRef.current === ac) syncInFlightRef.current = false;
       }
@@ -1027,8 +1116,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const historyAfter = remoteIndex >= 0 ? detail.messages.slice(remoteIndex + 1) : [];
 
   useEffect(() => {
-    const el = roomScrollRef.current;
-    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    applyStickyScroll(roomScrollRef.current, stickToBottomRef.current);
   }, [hostTail?.content]);
 
   function onScroll() {
@@ -1040,6 +1128,9 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       scrollTop: el.scrollTop,
       clientHeight: el.clientHeight,
     });
+    setNewContentHint((prev) =>
+      reconcileNewContentHintWithStick(stickToBottomRef.current, prev),
+    );
     const overflows = el.scrollHeight > el.clientHeight + 8;
     if (el.scrollTop > 120) olderArmedRef.current = true;
     // 短內容 scrollTop 會是 0，不能因此把更早訊息一次補進來
@@ -1076,10 +1167,12 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
         // sync 若未帶進新訊息：旗標與氣泡一起留著，等歷史到再清；不要只清旗標，否則會變成兩個對話窗
         // 第一次 sync 若 races 在落庫前，短間隔再拉，避免要重新整理才看得到
         for (const wait of [1000, 3000]) {
-          window.setTimeout(() => {
+          const tid = window.setTimeout(() => {
+            reconcileTimersRef.current = reconcileTimersRef.current.filter((x) => x !== tid);
             if (sid !== sessionIdRef.current || !handoffPendingRef.current) return;
             void syncPullRef.current(true);
           }, wait);
+          reconcileTimersRef.current.push(tid);
         }
       });
   }
@@ -1208,6 +1301,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
     onError(null);
     streamErrorRef.current = null;
+    setStreamPhase(reduceStreamHintPhase("idle", { type: "start" }));
     setHoldHint("AI 正在思考中…");
     setDegradedHint(false);
     setNotices([]);
@@ -1289,6 +1383,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
         setPendingUser(null);
         setHoldHint(null);
         if (abortReasonRef.current !== "user") {
+          setStreamPhase(reduceStreamHintPhase("live", { type: "end_fail" }));
           onError(streamErrorRef.current || "生成失敗或已中斷");
         }
         setGenerating(false);
@@ -1300,22 +1395,27 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
         setApplyingTail(false);
         if (completion.completionStatus === "degraded") setDegradedHint(true);
         setHoldHint(null);
+        // UX8：正常結束 → ended_ok；不得標斷線
+        setStreamPhase(reduceStreamHintPhase("live", { type: "end_ok" }));
+        onError(null);
         // input_ready 多半已解鎖；舊後端無此事件時在此補解鎖
         unlockComposerAfterVisible();
         beginBackgroundReconcile(runId, sid, true);
         return;
       }
 
-      // 連線先斷時，伺服器可能還在查資料。有進行中的回覆就讓畫面接上，不要先喊斷線。
+      // 串流 prematurely 結束：僅在確認無進行中回覆時標失敗（非「網路在線」宣稱）
       setApplyingTail(false);
       setPendingUser(null);
       setGenerating(false);
       beginBackgroundReconcile(runId, sid);
       if (!(await hostReplyVisible(sid)) && isCurrent()) {
         setHoldHint(null);
-        onError("連線中斷，回覆未完成");
+        setStreamPhase(reduceStreamHintPhase("live", { type: "end_fail" }));
+        onError("回覆未完成");
       } else if (isCurrent()) {
         setHoldHint(null);
+        setStreamPhase(reduceStreamHintPhase("live", { type: "end_ok" }));
       }
     } catch (e) {
       if (!isCurrent()) return;
@@ -1328,8 +1428,10 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
         beginBackgroundReconcile(runId, sid);
         if (await hostReplyVisible(sid)) return;
         if (!isCurrent()) return;
-        onError("連線中斷，回覆未完成");
+        setStreamPhase(reduceStreamHintPhase("live", { type: "end_fail" }));
+        onError("回覆未完成");
       } else {
+        setStreamPhase(reduceStreamHintPhase("live", { type: "end_fail" }));
         onError(e instanceof Error ? e.message : String(e));
       }
       onDraftChange(content);
@@ -1367,6 +1469,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     }
     if (ev.type === "error" && ev.message && !ev.aborted) {
       streamErrorRef.current = ev.message;
+      setStreamPhase(reduceStreamHintPhase("live", { type: "end_fail" }));
       onError(ev.message);
       return;
     }
@@ -1762,6 +1865,9 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             {detail.session.topic ? (
               <span className="muted strategy-room-topic">主題：{detail.session.topic}</span>
             ) : null}
+            <span className="muted strategy-last-sync" title="僅反映成功完成的同步往返">
+              {formatLastSuccessLabel(lastSuccessAt)}
+            </span>
           </div>
         </div>
         <div className="strategy-room-topbar-right">
@@ -2291,8 +2397,25 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             ) : null}
           </div>
 
-          {error ? (
-            <div className="strategy-room-error" role="alert">
+          {newContentHint ? (
+            <div className="strategy-new-content-hint-bar">
+              <button
+                type="button"
+                className="strategy-new-content-hint"
+                onClick={onJumpToBottomHint}
+              >
+                有新內容 · 回到底部
+              </button>
+            </div>
+          ) : null}
+
+          {/* UX8：ended_ok 不得顯示斷線／失敗；其他 error（含 ended_fail／非串流）照常 */}
+          {error && streamPhase !== "ended_ok" ? (
+            <div
+              className="strategy-room-error"
+              role="alert"
+              data-stream-fail={streamFailureHintVisible(streamPhase) ? "1" : "0"}
+            >
               {error}
             </div>
           ) : null}
@@ -2922,7 +3045,7 @@ function LocalRunnerBar(props: {
                 title={selectedDir || "選擇本機專案資料夾"}
                 onChange={(e) => onChangeDir(e.target.value)}
               >
-                <option value="">{folders.length ? "自動（代理根目錄）" : "尚未偵測到資料夾"}</option>
+                <option value="">{folders.length ? "自動（代理根目錄／auto）" : "尚未偵測到資料夾"}</option>
                 {!hasSelectedInList && selectedDir ? (
                   <option value={selectedDir}>{selectedDir.split(/[\\/]/).pop() || selectedDir}（已儲存）</option>
                 ) : null}

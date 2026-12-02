@@ -9,6 +9,18 @@ import {
 } from "./strategy-templates";
 import { normalizeSuggestedAsks } from "./strategy-suggested-asks";
 import { summarizeReportForInject } from "./strategy-report-summary";
+import {
+  buildPathBinding,
+  dispatchMayAffectCurrentPackage,
+  embedPathBinding,
+  evaluateClaimTarget,
+  evaluateRunnerMessageGate,
+  pollFieldsFromSnapshot,
+  readPathBinding,
+} from "@/lib/runner-path-binding.mjs";
+import { readLedger } from "./strategy-ledger";
+
+export { evaluateRunnerMessageGate, evaluateClaimTarget };
 
 export type StrategyPlanStatus =
   | "pending_code"
@@ -2189,8 +2201,21 @@ export async function addDispatchItems(input: {
   await ensureTables();
   const ts = nowMs();
   const ids: string[] = [];
+  const session = await getStrategySession(input.userId, input.sessionId);
+  const meta = (session?.meta ?? {}) as Record<string, unknown>;
+  const ledger = readLedger(meta);
+  const verRaw = Number(meta.runnerSettingsVersion);
+  const settingsVersion = Number.isFinite(verRaw) && verRaw > 0 ? Math.floor(verRaw) : 1;
+  const bindingBase = buildPathBinding({
+    runnerTargetDir: typeof meta.runnerTargetDir === "string" ? meta.runnerTargetDir : "",
+    settingsVersion,
+    workPackageId: ledger.currentPackage?.id ?? null,
+    itemId: ledger.currentPackage?.itemId ?? ledger.currentItemId ?? null,
+  });
   for (const item of input.items) {
     const id = `dsp_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const alreadyBound = readPathBinding(item);
+    const stored = alreadyBound ? item : embedPathBinding(item, bindingBase);
     await db()
       .prepare(
         `INSERT INTO strategy_dispatch_items (id, session_id, user_id, instruction_json, status, created_at, dispatched_at)
@@ -2200,7 +2225,7 @@ export async function addDispatchItems(input: {
         id,
         input.sessionId,
         input.userId,
-        JSON.stringify(item ?? null),
+        JSON.stringify(stored ?? null),
         input.dispatched ? "dispatched" : "pending",
         ts,
         input.dispatched ? ts : null,
@@ -2259,24 +2284,31 @@ export async function listDispatchByStatus(
     .all(...params)) as Record<string, unknown>[];
   const ordered = opts.latest ? [...rows].reverse() : rows;
   return ordered.map((row) => {
-    let targetDir = "";
-    let executor = "cursor";
-    let model = "";
+    let meta: Record<string, unknown> = {};
     try {
-      const m = JSON.parse(String(row.session_meta_json || "{}")) as Record<string, unknown>;
-      if (typeof m.runnerTargetDir === "string") targetDir = m.runnerTargetDir;
-      if (typeof m.runnerExecutor === "string" && m.runnerExecutor) executor = m.runnerExecutor;
-      if (typeof m.runnerModel === "string") model = m.runnerModel.trim();
+      meta = JSON.parse(String(row.session_meta_json || "{}")) as Record<string, unknown>;
     } catch {
-      /* ignore */
+      meta = {};
     }
+    const mapped = mapDispatch(row);
+    // UX9：路徑只用派工快照；poll 不得以現行 meta.runnerTargetDir 覆蓋
+    const snap = pollFieldsFromSnapshot(mapped.instruction, {
+      runnerExecutor: meta.runnerExecutor,
+      runnerModel: meta.runnerModel,
+      runnerSettingsVersion: meta.runnerSettingsVersion,
+    });
     return {
-      ...mapDispatch(row),
+      ...mapped,
       sessionName: String(row.session_name ?? ""),
       workspaceId: String(row.session_workspace_id ?? ""),
-      targetDir,
-      executor,
-      model,
+      targetDir: snap.targetDir,
+      targetMode: snap.targetMode,
+      pathBinding: snap.pathBinding,
+      settingsVersion: snap.settingsVersion,
+      currentSettingsVersion: snap.currentSettingsVersion,
+      legacyUnbound: snap.legacyUnbound,
+      executor: snap.executor,
+      model: snap.model,
     };
   });
 }
@@ -2410,12 +2442,256 @@ export async function applySessionPauseAction(
   return { session, closedCount, remainingDispatched };
 }
 
-/** 代理回報開始／進入執行；僅在對應時間欄仍為 null 時寫入 */
+/**
+ * 原子 claim／啟動授權：與選夾版號共用交易臨界區（FOR UPDATE session+dispatch）。
+ * 不得「先讀版號再獨立寫 started」；spawn 僅在本呼叫條件寫入 started_at 成功時為 true。
+ * PATCH 先完成 → 版號不符 → 拒絕且不寫 started_at；
+ * claim 先完成 → 已寫 started_at → 之後選夾變更仍沿用快照；重送 spawn=0。
+ */
+export async function claimDispatchExecution(
+  userId: string,
+  dispatchId: string,
+): Promise<{
+  ok: boolean;
+  sessionId?: string;
+  authorized: boolean;
+  spawn: boolean;
+  code: string;
+  note: string;
+  pathBinding: ReturnType<typeof readPathBinding>;
+  serverStartedAt: number | null;
+  currentSettingsVersion: number;
+  changed?: boolean;
+}> {
+  await ensureTables();
+  return db().transaction(async (tx) => {
+    const existing = (await tx
+      .prepare(
+        `SELECT session_id, instruction_json, started_at, status, note FROM strategy_dispatch_items
+         WHERE id = ? AND user_id = ? FOR UPDATE`,
+      )
+      .get(dispatchId, userId)) as Record<string, unknown> | undefined;
+    if (!existing || String(existing.status) !== "dispatched") {
+      return {
+        ok: false,
+        authorized: false,
+        spawn: false,
+        code: "NOT_FOUND",
+        note: "Not found or not dispatched",
+        pathBinding: null,
+        serverStartedAt: null,
+        currentSettingsVersion: 1,
+      };
+    }
+    const sessionId = String(existing.session_id);
+    const instruction = safeJson(existing.instruction_json, {} as unknown);
+    const binding = readPathBinding(instruction);
+    // 與 PATCH 共享鎖：鎖定 session 列後再讀版號，避免 TOCTOU
+    const sessRow = (await tx
+      .prepare(
+        `SELECT meta_json FROM strategy_sessions
+         WHERE id = ? AND user_id = ? FOR UPDATE`,
+      )
+      .get(sessionId, userId)) as Record<string, unknown> | undefined;
+    const metaRaw = sessRow?.meta_json;
+    const meta = (
+      metaRaw && typeof metaRaw === "object" && !Array.isArray(metaRaw)
+        ? metaRaw
+        : safeJson(metaRaw, {} as Record<string, unknown>)
+    ) as Record<string, unknown>;
+    const verRaw = Number(meta?.runnerSettingsVersion);
+    const currentSettingsVersion = Number.isFinite(verRaw) && verRaw > 0 ? Math.floor(verRaw) : 1;
+    const serverStartedAt =
+      existing.started_at == null ? null : Number(existing.started_at);
+    const claim = evaluateClaimTarget({
+      pathBinding: binding,
+      currentSettingsVersion,
+      serverStartedAt,
+    });
+    if (!claim.ok || !claim.authorized) {
+      return {
+        ok: true,
+        sessionId,
+        authorized: false,
+        spawn: false,
+        code: String(claim.code || "TARGET_CHANGED"),
+        note: String(claim.note || claim.code || "claim_rejected"),
+        pathBinding: binding,
+        serverStartedAt,
+        currentSettingsVersion,
+        changed: false,
+      };
+    }
+    if (serverStartedAt) {
+      // 殘留 started／重送：authorized 沿用快照，但不得再給 spawn
+      return {
+        ok: true,
+        sessionId,
+        authorized: true,
+        spawn: false,
+        code: "OK",
+        note: "claim_already_authorized",
+        pathBinding: binding,
+        serverStartedAt,
+        currentSettingsVersion,
+        changed: false,
+      };
+    }
+    const ts = nowMs();
+    const r = await tx
+      .prepare(
+        `UPDATE strategy_dispatch_items SET started_at = ?
+         WHERE id = ? AND user_id = ? AND status = 'dispatched' AND started_at IS NULL`,
+      )
+      .run(ts, dispatchId, userId);
+    const changed = (r.changes ?? 0) > 0;
+    const again = (await tx
+      .prepare(`SELECT started_at FROM strategy_dispatch_items WHERE id = ? AND user_id = ?`)
+      .get(dispatchId, userId)) as Record<string, unknown> | undefined;
+    const startedAt = again?.started_at == null ? null : Number(again.started_at);
+    if (!startedAt) {
+      return {
+        ok: true,
+        sessionId,
+        authorized: false,
+        spawn: false,
+        code: "CLAIM_RACE",
+        note: "claim_race: started_at 未能寫入",
+        pathBinding: binding,
+        serverStartedAt: null,
+        currentSettingsVersion,
+        changed: false,
+      };
+    }
+    if (!changed) {
+      return {
+        ok: true,
+        sessionId,
+        authorized: true,
+        spawn: false,
+        code: "OK",
+        note: "claim_already_authorized",
+        pathBinding: binding,
+        serverStartedAt: startedAt,
+        currentSettingsVersion,
+        changed: false,
+      };
+    }
+    await tx
+      .prepare(
+        `UPDATE strategy_sessions SET updated_at = GREATEST(updated_at + 1, ?)
+         WHERE id = ? AND user_id = ?`,
+      )
+      .run(ts, sessionId, userId);
+    return {
+      ok: true,
+      sessionId,
+      authorized: true,
+      spawn: true,
+      code: "OK",
+      note: "claim_authorized",
+      pathBinding: binding,
+      serverStartedAt: startedAt,
+      currentSettingsVersion,
+      changed: true,
+    };
+  });
+}
+
+/**
+ * 選夾 PATCH 與 claim 共享 session FOR UPDATE 邊界：遞增 runnerSettingsVersion。
+ * 與 claimDispatchExecution 同一把列鎖，避免「先讀版再獨立寫 started」競態。
+ */
+export async function patchRunnerTargetDirAtomic(
+  userId: string,
+  sessionId: string,
+  nextDirRaw: string,
+): Promise<{
+  ok: boolean;
+  meta?: Record<string, unknown>;
+  bumped?: boolean;
+  runnerSettingsVersion?: number;
+}> {
+  await ensureTables();
+  return db().transaction(async (tx) => {
+    const row = (await tx
+      .prepare(
+        `SELECT meta_json FROM strategy_sessions
+         WHERE id = ? AND user_id = ? AND deleted_at IS NULL FOR UPDATE`,
+      )
+      .get(sessionId, userId)) as Record<string, unknown> | undefined;
+    if (!row) return { ok: false };
+    const metaRaw = row.meta_json;
+    const curMeta = (
+      metaRaw && typeof metaRaw === "object" && !Array.isArray(metaRaw)
+        ? metaRaw
+        : safeJson(metaRaw, {} as Record<string, unknown>)
+    ) as Record<string, unknown>;
+    const nextDir = String(nextDirRaw ?? "").trim().slice(0, 300);
+    const prevDir =
+      typeof curMeta.runnerTargetDir === "string" ? String(curMeta.runnerTargetDir).trim() : "";
+    const nextMeta: Record<string, unknown> = { ...curMeta, runnerTargetDir: nextDir };
+    let bumped = false;
+    if (nextDir !== prevDir) {
+      const prevVer = Number(curMeta.runnerSettingsVersion);
+      nextMeta.runnerSettingsVersion =
+        (Number.isFinite(prevVer) && prevVer > 0 ? Math.floor(prevVer) : 1) + 1;
+      bumped = true;
+    } else if (curMeta.runnerSettingsVersion == null) {
+      nextMeta.runnerSettingsVersion = 1;
+    }
+    const ts = nowMs();
+    await tx
+      .prepare(
+        `UPDATE strategy_sessions
+         SET meta_json = ?, updated_at = GREATEST(updated_at + 1, ?)
+         WHERE id = ? AND user_id = ?`,
+      )
+      .run(JSON.stringify(nextMeta), ts, sessionId, userId);
+    const ver = Number(nextMeta.runnerSettingsVersion);
+    return {
+      ok: true,
+      meta: nextMeta,
+      bumped,
+      runnerSettingsVersion: Number.isFinite(ver) && ver > 0 ? Math.floor(ver) : 1,
+    };
+  });
+}
+
+/** 代理回報開始／進入執行；phase=started 走原子 claim */
 export async function markDispatchStarted(
   userId: string,
   dispatchId: string,
   phase: "started" | "executing",
-): Promise<{ ok: boolean; sessionId?: string; changed?: boolean }> {
+): Promise<{
+  ok: boolean;
+  sessionId?: string;
+  changed?: boolean;
+  authorized?: boolean;
+  spawn?: boolean;
+  code?: string;
+  note?: string;
+  pathBinding?: ReturnType<typeof readPathBinding>;
+  serverStartedAt?: number | null;
+  currentSettingsVersion?: number;
+}> {
+  if (phase === "started") {
+    const claim = await claimDispatchExecution(userId, dispatchId);
+    if (!claim.ok && claim.code === "NOT_FOUND") return { ok: false };
+    return {
+      ok: true,
+      sessionId: claim.sessionId,
+      changed: claim.changed,
+      authorized: claim.authorized,
+      spawn: claim.spawn,
+      code: claim.code,
+      note: claim.note,
+      pathBinding: claim.pathBinding,
+      serverStartedAt: claim.serverStartedAt,
+      currentSettingsVersion: claim.currentSettingsVersion,
+    };
+  }
+
   await ensureTables();
   const existing = (await db()
     .prepare(
@@ -2431,61 +2707,237 @@ export async function markDispatchStarted(
     executingAt: existing.executing_at == null ? null : Number(existing.executing_at),
   };
   const next = nextDispatchPhaseTimestamps(current, phase, nowMs());
-  if (!next.changed) return { ok: true, sessionId, changed: false };
+  if (!next.changed) return { ok: true, sessionId, changed: false, authorized: true, spawn: true };
 
-  if (phase === "started") {
-    await db()
-      .prepare(
-        `UPDATE strategy_dispatch_items SET started_at = ?
-         WHERE id = ? AND user_id = ? AND status = 'dispatched' AND started_at IS NULL`,
-      )
-      .run(next.startedAt, dispatchId, userId);
-  } else {
-    await db()
-      .prepare(
-        `UPDATE strategy_dispatch_items SET executing_at = ?
-         WHERE id = ? AND user_id = ? AND status = 'dispatched' AND executing_at IS NULL`,
-      )
-      .run(next.executingAt, dispatchId, userId);
-  }
+  await db()
+    .prepare(
+      `UPDATE strategy_dispatch_items SET executing_at = ?
+       WHERE id = ? AND user_id = ? AND status = 'dispatched' AND executing_at IS NULL`,
+    )
+    .run(next.executingAt, dispatchId, userId);
   await touchSessionUpdatedAt(userId, sessionId);
-  return { ok: true, sessionId, changed: true };
+  return { ok: true, sessionId, changed: true, authorized: true, spawn: true };
 }
 
 export async function markDispatchDone(
   userId: string,
   dispatchId: string,
   note: string,
-): Promise<{ ok: boolean; sessionId?: string; pauseState?: PauseState }> {
+): Promise<{
+  ok: boolean;
+  sessionId?: string;
+  pauseState?: PauseState;
+  affectsCurrentPackage?: boolean;
+  triggers?: number;
+  affinityReason?: string;
+}> {
   await ensureTables();
-  const existing = await db()
+  const existing = (await db()
     .prepare(
-      `SELECT session_id FROM strategy_dispatch_items
+      `SELECT session_id, instruction_json, started_at FROM strategy_dispatch_items
        WHERE id = ? AND user_id = ? AND status = 'dispatched'`,
     )
-    .get(dispatchId, userId);
+    .get(dispatchId, userId)) as Record<string, unknown> | undefined;
   if (!existing) return { ok: false };
 
   const sessionId = String(existing.session_id);
+  const instruction = safeJson(existing.instruction_json, {} as unknown);
+  const binding = readPathBinding(instruction);
+  const sess = await getStrategySession(userId, sessionId);
+  const ledger = readLedger(sess?.meta ?? {});
+  const affinity = dispatchMayAffectCurrentPackage({
+    pathBinding: binding,
+    currentPackage: ledger.currentPackage
+      ? { id: ledger.currentPackage.id, itemId: ledger.currentPackage.itemId }
+      : null,
+  });
+
   const ts = nowMs();
+  const noteOut = affinity.allow
+    ? clip(note.trim(), 2000)
+    : clip(
+        `${note.trim() ? `${note.trim()} | ` : ""}stale_dispatch:${affinity.reason}; snapshot kept; no ledger/wp mutate`,
+        2000,
+      );
   const r = await db()
     .prepare(
       `UPDATE strategy_dispatch_items
        SET status = 'done', done_at = ?, reported_at = COALESCE(reported_at, ?), note = ?
        WHERE id = ? AND user_id = ? AND status = 'dispatched'`,
     )
-    .run(ts, ts, clip(note.trim(), 2000), dispatchId, userId);
+    .run(ts, ts, noteOut, dispatchId, userId);
   if ((r.changes ?? 0) <= 0) return { ok: false };
 
-  const sess = await getStrategySession(userId, sessionId);
-  const remaining = await countDispatchedItems(userId, sessionId);
-  if (sess?.pauseState === "pausing" && remaining === 0) {
-    await updateStrategySession(userId, sessionId, { pauseState: "paused" });
+  // 舊件／不相屬：可留存 done 診斷，但不改 pause／帳本／工作包
+  if (affinity.allow) {
+    const remaining = await countDispatchedItems(userId, sessionId);
+    if (sess?.pauseState === "pausing" && remaining === 0) {
+      await updateStrategySession(userId, sessionId, { pauseState: "paused" });
+    } else {
+      await touchSessionUpdatedAt(userId, sessionId);
+    }
   } else {
     await touchSessionUpdatedAt(userId, sessionId);
   }
   const updated = await getStrategySession(userId, sessionId);
-  return { ok: true, sessionId, pauseState: updated?.pauseState ?? "none" };
+  return {
+    ok: true,
+    sessionId,
+    pauseState: updated?.pauseState ?? "none",
+    affectsCurrentPackage: affinity.allow,
+    triggers: affinity.triggers,
+    affinityReason: affinity.reason,
+  };
+}
+
+/** 報告入口：依 requestId（dsp_）判斷是否可影響目前工作包 */
+export async function assessReportDispatchAffinity(
+  userId: string,
+  sessionId: string,
+  requestId: string | undefined,
+): Promise<{ affectsCurrentPackage: boolean; triggers: number; reason: string }> {
+  const rid = typeof requestId === "string" ? requestId.trim() : "";
+  if (!rid.startsWith("dsp_")) {
+    return { affectsCurrentPackage: false, triggers: 0, reason: "no_dispatch_request_id" };
+  }
+  const row = (await db()
+    .prepare(
+      `SELECT instruction_json FROM strategy_dispatch_items
+       WHERE id = ? AND user_id = ? AND session_id = ?`,
+    )
+    .get(rid, userId, sessionId)) as Record<string, unknown> | undefined;
+  if (!row) {
+    return { affectsCurrentPackage: false, triggers: 0, reason: "dispatch_not_found" };
+  }
+  const sess = await getStrategySession(userId, sessionId);
+  const ledger = readLedger(sess?.meta ?? {});
+  const affinity = dispatchMayAffectCurrentPackage({
+    pathBinding: readPathBinding(safeJson(row.instruction_json, {} as unknown)),
+    currentPackage: ledger.currentPackage
+      ? { id: ledger.currentPackage.id, itemId: ledger.currentPackage.itemId }
+      : null,
+  });
+  return {
+    affectsCurrentPackage: affinity.allow,
+    triggers: affinity.triggers,
+    reason: affinity.reason,
+  };
+}
+
+/**
+ * /message 生產入口用：依 dispatchId 隔離舊件（模型／帳本／WP 之前）。
+ * 網頁使用者訊息永不 gate。
+ */
+export async function assessRunnerMessageDispatchGate(
+  userId: string,
+  sessionId: string,
+  opts: { fromWeb: boolean; dispatchId?: string | null },
+): Promise<{
+  gate: boolean;
+  reason: string;
+  triggers: number;
+  saveDiagnosticOnly: boolean;
+  ledgerBefore?: ReturnType<typeof readLedger>;
+}> {
+  const sess = await getStrategySession(userId, sessionId);
+  const ledgerBefore = readLedger(sess?.meta ?? {});
+  const did = typeof opts.dispatchId === "string" ? opts.dispatchId.trim() : "";
+  let binding = null as ReturnType<typeof readPathBinding>;
+  if (did) {
+    const row = (await db()
+      .prepare(
+        `SELECT instruction_json FROM strategy_dispatch_items
+         WHERE id = ? AND user_id = ? AND session_id = ?`,
+      )
+      .get(did, userId, sessionId)) as Record<string, unknown> | undefined;
+    if (row) binding = readPathBinding(safeJson(row.instruction_json, {} as unknown));
+  }
+  const gate = evaluateRunnerMessageGate({
+    fromWeb: opts.fromWeb,
+    dispatchId: did || null,
+    pathBinding: binding,
+    currentPackage: ledgerBefore.currentPackage
+      ? { id: ledgerBefore.currentPackage.id, itemId: ledgerBefore.currentPackage.itemId }
+      : null,
+  });
+  return { ...gate, ledgerBefore };
+}
+
+/**
+ * UX6：以既有 meta_json.closeoutDeliveries 做交付鍵持久化（無新 schema）。
+ * 記錄可含 claimGeneration／leaseExpiresAt／pendingReply 等恢復欄位（仍寫入 meta_json）。
+ * FOR UPDATE session 列，與 claim／PATCH 同樣臨界區語意。
+ */
+export async function withSessionCloseoutStore<T>(
+  userId: string,
+  sessionId: string,
+  fn: (api: {
+    get: (key: string) => import("./ux6-closeout-idempotency").CloseoutDeliveryRecord | null;
+    set: (rec: import("./ux6-closeout-idempotency").CloseoutDeliveryRecord) => void;
+  }) => Promise<T> | T,
+): Promise<T> {
+  const {
+    readCloseoutDeliveriesFromMeta,
+    writeCloseoutDeliveriesToMeta,
+  } = await import("./ux6-closeout-idempotency");
+  await ensureTables();
+  return db().transaction(async (tx) => {
+    const row = (await tx
+      .prepare(
+        `SELECT meta_json FROM strategy_sessions
+         WHERE id = ? AND user_id = ? AND deleted_at IS NULL FOR UPDATE`,
+      )
+      .get(sessionId, userId)) as Record<string, unknown> | undefined;
+    if (!row) throw new Error("session_not_found");
+    const metaRaw = row.meta_json;
+    const meta = (
+      metaRaw && typeof metaRaw === "object" && !Array.isArray(metaRaw)
+        ? metaRaw
+        : safeJson(metaRaw, {} as Record<string, unknown>)
+    ) as Record<string, unknown>;
+    const map = readCloseoutDeliveriesFromMeta(meta);
+    let dirty = false;
+    const api = {
+      get: (key: string) => map[key] ?? null,
+      set: (rec: import("./ux6-closeout-idempotency").CloseoutDeliveryRecord) => {
+        // 完整寫回含租約／世代／副作用檢查點；舊持有者覆寫由 claimGeneration fencing 在 idempotency 層拒絕
+        map[rec.key] = rec;
+        dirty = true;
+      },
+    };
+    const out = await fn(api);
+    if (dirty) {
+      const nextMeta = writeCloseoutDeliveriesToMeta(meta, map);
+      const ts = nowMs();
+      await tx
+        .prepare(
+          `UPDATE strategy_sessions
+           SET meta_json = ?, updated_at = GREATEST(updated_at + 1, ?)
+           WHERE id = ? AND user_id = ?`,
+        )
+        .run(JSON.stringify(nextMeta), ts, sessionId, userId);
+    }
+    return out;
+  });
+}
+
+/** 讀取 dispatch 的 pathBinding.workPackageId（closeout 交付鍵） */
+export async function readDispatchCloseoutWorkPackageId(
+  userId: string,
+  sessionId: string,
+  dispatchId: string,
+): Promise<string | null> {
+  await ensureTables();
+  const row = (await db()
+    .prepare(
+      `SELECT instruction_json FROM strategy_dispatch_items
+       WHERE id = ? AND user_id = ? AND session_id = ?`,
+    )
+    .get(dispatchId, userId, sessionId)) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  const binding = readPathBinding(safeJson(row.instruction_json, {} as unknown));
+  const wp = binding?.workPackageId;
+  return typeof wp === "string" && wp.trim() ? wp.trim() : null;
 }
 
 /** 主持人回合鎖閒置逾時：沒有心跳就失效。活著的回合會持續刷新，中斷的約一分鐘可再送 */

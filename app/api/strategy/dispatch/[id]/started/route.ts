@@ -4,7 +4,7 @@ import { markDispatchStarted } from "@/lib/strategy-loop";
 
 export const dynamic = "force-dynamic";
 
-/** Cursor／本機代理回報開始：body { phase?: "started" | "executing" }（預設 started） */
+/** Cursor／本機代理回報開始：body { phase?: "started" | "executing" }（預設 started＝原子 claim） */
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
@@ -20,5 +20,12 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     sessionId: result.sessionId,
     changed: result.changed ?? false,
     phase,
+    authorized: result.authorized ?? true,
+    spawn: result.spawn ?? true,
+    code: result.code ?? "OK",
+    note: result.note ?? null,
+    pathBinding: result.pathBinding ?? null,
+    serverStartedAt: result.serverStartedAt ?? null,
+    currentSettingsVersion: result.currentSettingsVersion ?? null,
   });
 }

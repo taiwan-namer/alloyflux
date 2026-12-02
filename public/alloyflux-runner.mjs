@@ -19,6 +19,193 @@ import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+/**
+ * UX9 closeout：路徑綁定／claim 邏輯真正內嵌於單檔，不再要求伴隨或 inline 模組檔。
+ * （與 lib/runner-path-binding.mjs／runner-claim-client 語意對齊）
+ */
+export const PATH_BIND_CODES = Object.freeze({
+  OK: "OK",
+  TARGET_CHANGED: "TARGET_CHANGED",
+  LEGACY_TARGET_UNBOUND: "LEGACY_TARGET_UNBOUND",
+  TARGET_INVALID: "TARGET_INVALID",
+  AUTO_ROOT_UNAVAILABLE: "AUTO_ROOT_UNAVAILABLE",
+});
+
+export function readPathBinding(instruction) {
+  if (!instruction || typeof instruction !== "object") return null;
+  const b = instruction.pathBinding;
+  if (!b || typeof b !== "object") return null;
+  const mode = b.mode === "auto" || b.mode === "explicit" ? b.mode : null;
+  if (!mode) return null;
+  const ver = Number(b.settingsVersion);
+  return {
+    mode,
+    path: typeof b.path === "string" ? b.path : "",
+    settingsVersion: Number.isFinite(ver) && ver > 0 ? Math.floor(ver) : 1,
+    workPackageId: typeof b.workPackageId === "string" && b.workPackageId.trim() ? b.workPackageId.trim() : null,
+    itemId: typeof b.itemId === "string" && b.itemId.trim() ? b.itemId.trim() : null,
+  };
+}
+
+export function evaluateClaimTarget(opts) {
+  const binding = opts.pathBinding;
+  if (!binding) {
+    return {
+      ok: false,
+      authorized: false,
+      code: PATH_BIND_CODES.LEGACY_TARGET_UNBOUND,
+      spawn: false,
+      cwd: null,
+      note: "LEGACY_TARGET_UNBOUND: 歷史派工無路徑快照，不得靜默重綁",
+    };
+  }
+  const alreadyStarted =
+    opts.serverStartedAt != null &&
+    Number.isFinite(Number(opts.serverStartedAt)) &&
+    Number(opts.serverStartedAt) > 0;
+  if (alreadyStarted) {
+    return {
+      ok: true,
+      authorized: true,
+      alreadyStarted: true,
+      code: PATH_BIND_CODES.OK,
+      spawn: false,
+      binding,
+      note: "claim_already_authorized: 沿用已授權快照；spawn=0",
+    };
+  }
+  const cur = Number(opts.currentSettingsVersion);
+  const curVer = Number.isFinite(cur) && cur > 0 ? Math.floor(cur) : 1;
+  if (binding.settingsVersion !== curVer) {
+    return {
+      ok: false,
+      authorized: false,
+      code: PATH_BIND_CODES.TARGET_CHANGED,
+      spawn: false,
+      cwd: null,
+      note: `TARGET_CHANGED: 快照 v${binding.settingsVersion} ≠ 現行 v${curVer}`,
+      snapshot: binding,
+    };
+  }
+  return { ok: true, authorized: true, alreadyStarted: false, code: PATH_BIND_CODES.OK, spawn: true, binding };
+}
+
+export function resolveRunnerCwd(opts) {
+  const claim =
+    opts.claimAuthorized === true
+      ? { ok: true, authorized: true, code: PATH_BIND_CODES.OK, binding: opts.pathBinding }
+      : evaluateClaimTarget({
+          pathBinding: opts.pathBinding,
+          currentSettingsVersion: opts.currentSettingsVersion,
+          serverStartedAt: opts.serverStartedAt,
+        });
+  if (!claim.ok || !claim.authorized) {
+    return {
+      ok: false,
+      code: claim.code,
+      spawn: false,
+      cwd: null,
+      note: claim.note,
+      snapshot: opts.pathBinding,
+    };
+  }
+  const binding = opts.pathBinding;
+  if (!binding) {
+    return {
+      ok: false,
+      code: PATH_BIND_CODES.LEGACY_TARGET_UNBOUND,
+      spawn: false,
+      cwd: null,
+      note: "LEGACY_TARGET_UNBOUND",
+      snapshot: null,
+    };
+  }
+  const resolvePath = opts.resolvePath || ((p) => p);
+  if (binding.mode === "auto") {
+    const root = typeof opts.defaultRoot === "string" ? opts.defaultRoot.trim() : "";
+    if (!root) {
+      return {
+        ok: false,
+        code: PATH_BIND_CODES.AUTO_ROOT_UNAVAILABLE,
+        spawn: false,
+        cwd: null,
+        note: "AUTO_ROOT_UNAVAILABLE",
+        snapshot: binding,
+      };
+    }
+    const cwd = resolvePath(root);
+    if (!opts.isAllowedDir(cwd) || !opts.existsSync(cwd)) {
+      return {
+        ok: false,
+        code: PATH_BIND_CODES.AUTO_ROOT_UNAVAILABLE,
+        spawn: false,
+        cwd: null,
+        note: `AUTO_ROOT_UNAVAILABLE: ${cwd}`,
+        snapshot: binding,
+      };
+    }
+    return { ok: true, code: PATH_BIND_CODES.OK, spawn: true, cwd, mode: "auto", snapshot: binding };
+  }
+  const raw = typeof binding.path === "string" ? binding.path.trim() : "";
+  if (!raw) {
+    return {
+      ok: false,
+      code: PATH_BIND_CODES.TARGET_INVALID,
+      spawn: false,
+      cwd: null,
+      note: "TARGET_INVALID: explicit 路徑為空",
+      snapshot: binding,
+    };
+  }
+  const cwd = resolvePath(raw);
+  if (!opts.isAllowedDir(cwd) || !opts.existsSync(cwd)) {
+    return {
+      ok: false,
+      code: PATH_BIND_CODES.TARGET_INVALID,
+      spawn: false,
+      cwd: null,
+      note: `TARGET_INVALID: ${cwd}`,
+      snapshot: binding,
+    };
+  }
+  return { ok: true, code: PATH_BIND_CODES.OK, spawn: true, cwd, mode: "explicit", snapshot: binding };
+}
+
+export async function claimAndResolveCwd(opts) {
+  const claim = await opts.claimFetch(opts.item.id);
+  if (!claim || claim.authorized !== true || claim.spawn === false) {
+    return {
+      ok: false,
+      spawn: false,
+      code: claim?.code || PATH_BIND_CODES.TARGET_CHANGED,
+      note: claim?.note || "claim_rejected",
+      cwd: null,
+      claim,
+    };
+  }
+  const binding =
+    claim.pathBinding && typeof claim.pathBinding === "object"
+      ? claim.pathBinding
+      : opts.item.pathBinding && typeof opts.item.pathBinding === "object"
+        ? opts.item.pathBinding
+        : readPathBinding(opts.item.instruction);
+  const curVer = Number(claim.currentSettingsVersion);
+  return {
+    ...resolveRunnerCwd({
+      pathBinding: binding,
+      currentSettingsVersion: Number.isFinite(curVer) && curVer > 0 ? curVer : 1,
+      claimAuthorized: true,
+      serverStartedAt: claim.serverStartedAt,
+      defaultRoot: opts.defaultRoot,
+      existsSync: opts.existsSync,
+      isAllowedDir: opts.isAllowedDir,
+      resolvePath: opts.resolvePath,
+    }),
+    claim,
+  };
+}
 
 function readArg(name) {
   const prefix = `--${name}=`;
@@ -481,11 +668,15 @@ async function runCursorWithResume(item, cwd, model, text) {
   return res;
 }
 
-async function markDoneAndReport(item, executor, cwd, result) {
+async function markDoneAndReport(item, executor, cwd, result, failNote = "") {
+  const note =
+    typeof failNote === "string" && failNote.trim()
+      ? `path_bind_fail:${failNote.trim()}`.slice(0, 500)
+      : `${executor} exit=${result.code}`;
   const donePromise = fetch(`${BASE}/api/strategy/dispatch/${encodeURIComponent(item.id)}/done`, {
     method: "POST",
     headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-    body: JSON.stringify({ note: `${executor} exit=${result.code}` }),
+    body: JSON.stringify({ note }),
   }).catch(() => undefined);
 
   if (!item.sessionId) {
@@ -541,7 +732,12 @@ async function markDoneAndReport(item, executor, cwd, result) {
     await fetch(`${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/message`, {
       method: "POST",
       headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({ content: summary, turnType: "report", executor }),
+      body: JSON.stringify({
+        content: summary,
+        turnType: "report",
+        executor,
+        dispatchId: item.id,
+      }),
     });
   } catch {
     /* ignore */
@@ -984,9 +1180,37 @@ async function runBuiltinAgent(instruction, cwd, preferredModel = "") {
   return { code: 1, out: `已達最大步驟數（12 步）尚未收尾。\n${trace.slice(-5).join("\n")}` };
 }
 
+async function claimFetch(dispatchId) {
+  try {
+    const res = await fetch(`${BASE}/api/strategy/dispatch/${encodeURIComponent(dispatchId)}/started`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ phase: "started" }),
+    });
+    if (!res.ok) return { authorized: false, spawn: false, code: `HTTP_${res.status}` };
+    return await res.json();
+  } catch {
+    return { authorized: false, spawn: false, code: "CLAIM_FETCH_ERROR" };
+  }
+}
+
 async function handleInstruction(item, executors) {
-  const cwd = item.targetDir && isAllowedDir(item.targetDir) && existsSync(item.targetDir) ? path.resolve(item.targetDir) : ROOTS[0];
   const executor = item.executor || "cursor";
+  const pathDecision = await claimAndResolveCwd({
+    item,
+    claimFetch,
+    defaultRoot: ROOTS[0] || null,
+    existsSync,
+    isAllowedDir,
+    resolvePath: (p) => path.resolve(p),
+  });
+  if (!pathDecision.ok || !pathDecision.spawn) {
+    const note = pathDecision.note || pathDecision.code || "TARGET_INVALID";
+    log(`[${executor}] claim/path ${pathDecision.code} spawn=0`);
+    await markDoneAndReport(item, executor, "", { code: 1, out: `【path_bind】${note}` }, note);
+    return;
+  }
+  const cwd = pathDecision.cwd;
   const text = instructionText(item.instruction);
   const mailbox = path.join(cwd, "alloyflux-dispatch-mailbox.jsonl");
 
@@ -1172,4 +1396,13 @@ async function main() {
   }
 }
 
-await main();
+/** 直接執行時才進主迴圈；隔離測試以 import 載入單檔時不啟動網路／spawn */
+const __runnerEntry = process.argv[1] ? path.resolve(process.argv[1]) : "";
+const __runnerSelf = path.resolve(fileURLToPath(import.meta.url));
+const __isDirectRun =
+  Boolean(__runnerEntry) &&
+  (__runnerEntry === __runnerSelf ||
+    (process.platform === "win32" && __runnerEntry.toLowerCase() === __runnerSelf.toLowerCase()));
+if (__isDirectRun && process.env.ALLOYFLUX_RUNNER_TEST !== "1") {
+  await main();
+}
