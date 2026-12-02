@@ -123,6 +123,8 @@ function loadConvSessionMap(): Record<string, ConvOpenCache> {
 
 /** 單次開對話請求上限；逾時就放棄，避免閒置後的死連線把「載入對話…」掛死 */
 const CONV_FETCH_TIMEOUT_MS = 12_000;
+/** 會議室開房可較慢（大房／冷啟）；前端逾時須高於常見尖峰，並允許一次重試 */
+const STRATEGY_OPEN_TIMEOUT_MS = 30_000;
 
 type InflightJob<T> = {
   promise: Promise<T>;
@@ -1546,6 +1548,9 @@ export default function ChatPage() {
   const [strategyBusy, setStrategyBusy] = useState(false);
   const [strategyDetail, setStrategyDetail] = useState<StrategySessionDetail | null>(null);
   const [strategyError, setStrategyError] = useState<string | null>(null);
+  /** 開房失敗時仍記住目標房，讓錯誤畫面可「再試一次」 */
+  const [strategyOpenTargetId, setStrategyOpenTargetId] = useState<string | null>(null);
+  const strategyOpenFailRef = useRef<"timeout" | "http" | "error" | null>(null);
   const [strategyDraft, setStrategyDraft] = useState("");
   const [strategySending, setStrategySending] = useState(false);
   const [dispatchSelected, setDispatchSelected] = useState<Set<string>>(() => new Set());
@@ -2577,9 +2582,12 @@ export default function ChatPage() {
 
   function ensureStrategyFetch(
     id: string,
-    opts?: { priority?: "high" | "low" },
+    opts?: { priority?: "high" | "low"; timeoutMs?: number; attempts?: number },
   ): Promise<StrategySessionDetail | null> {
     const priority = opts?.priority ?? "high";
+    const timeoutMs = opts?.timeoutMs ?? STRATEGY_OPEN_TIMEOUT_MS;
+    // 高優先（使用者點開）預設 2 次；背景預取 1 次
+    const attempts = Math.max(1, opts?.attempts ?? (priority === "high" ? 2 : 1));
     const existing = strategyInflightRef.current.get(id);
     if (existing) {
       const stale = Date.now() - existing.startedAt > 8_000;
@@ -2588,35 +2596,60 @@ export default function ChatPage() {
       existing.abort();
       strategyInflightRef.current.delete(id);
     }
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), CONV_FETCH_TIMEOUT_MS);
+    let activeAbort: AbortController | null = null;
+    let cancelled = false;
     const job: InflightJob<StrategySessionDetail | null> = {
       promise: Promise.resolve(null),
-      abort: () => controller.abort(),
+      abort: () => {
+        cancelled = true;
+        activeAbort?.abort();
+      },
       startedAt: Date.now(),
       priority,
     };
     const promise = (async () => {
-      const res = await fetch(
-        `/api/strategy/sessions/${encodeURIComponent(id)}?limit=${STRATEGY_OPEN_MESSAGE_LIMIT}&lite=1&part=thread`,
-        { cache: "no-store", priority, signal: controller.signal } as RequestInit,
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) return null;
-      const detail = normalizeStrategyDetail(data as StrategySessionDetail);
-      const cached = getStrategyCache(id, true);
-      // UX4：晚到舊 snapshot 不覆寫較新快取；回傳較新者供 apply 閘門
-      if (cached && !isStrategySnapshotAtLeastAsFresh(detail, cached)) {
-        return cached;
+      strategyOpenFailRef.current = null;
+      let lastFail: "timeout" | "http" | "error" | null = null;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        if (cancelled) return null;
+        const controller = new AbortController();
+        activeAbort = controller;
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const res = await fetch(
+            `/api/strategy/sessions/${encodeURIComponent(id)}?limit=${STRATEGY_OPEN_MESSAGE_LIMIT}&lite=1&part=thread`,
+            { cache: "no-store", priority, signal: controller.signal } as RequestInit,
+          );
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            lastFail = "http";
+            if (attempt < attempts) continue;
+            break;
+          }
+          const detail = normalizeStrategyDetail(data as StrategySessionDetail);
+          const cached = getStrategyCache(id, true);
+          // UX4：晚到舊 snapshot 不覆寫較新快取；回傳較新者供 apply 閘門
+          if (cached && !isStrategySnapshotAtLeastAsFresh(detail, cached)) {
+            return cached;
+          }
+          putStrategyCache(id, detail);
+          strategyOpenFailRef.current = null;
+          return detail;
+        } catch {
+          if (cancelled) return null;
+          lastFail = controller.signal.aborted ? "timeout" : "error";
+          if (attempt < attempts) continue;
+          break;
+        } finally {
+          window.clearTimeout(timer);
+          if (activeAbort === controller) activeAbort = null;
+        }
       }
-      putStrategyCache(id, detail);
-      return detail;
-    })()
-      .catch(() => null)
-      .finally(() => {
-        window.clearTimeout(timer);
-        if (strategyInflightRef.current.get(id) === job) strategyInflightRef.current.delete(id);
-      });
+      strategyOpenFailRef.current = lastFail ?? "error";
+      return null;
+    })().finally(() => {
+      if (strategyInflightRef.current.get(id) === job) strategyInflightRef.current.delete(id);
+    });
     job.promise = promise;
     strategyInflightRef.current.set(id, job);
     return promise;
@@ -2685,6 +2718,7 @@ export default function ChatPage() {
     openStrategyAbortRef.current = ac;
 
     setStrategyError(null);
+    setStrategyOpenTargetId(id);
     abortBackgroundPrefetch();
     setViewMode((m) => (m === "split" && canSplit ? "split" : "strategy"));
     if (!canSplit) setSidebarOpen(false);
@@ -2702,7 +2736,7 @@ export default function ChatPage() {
       refreshStrategyLedger(id);
       setStrategyBusy(false);
       // 一律背景重抓校正（勿因 20 秒短路讓手機重開停在過期快取）
-      void ensureStrategyFetch(id).then((fresh) => {
+      void ensureStrategyFetch(id, { priority: "high", attempts: 1 }).then((fresh) => {
         if (reqId !== openStrategyReqRef.current || ac.signal.aborted || !fresh) return;
         applyStrategyDetail(fresh, {
           switching: false,
@@ -2736,19 +2770,31 @@ export default function ChatPage() {
     }
 
     try {
-      const detail = await ensureStrategyFetch(id);
+      const detail = await ensureStrategyFetch(id, {
+        priority: "high",
+        timeoutMs: STRATEGY_OPEN_TIMEOUT_MS,
+        attempts: 2,
+      });
       if (reqId !== openStrategyReqRef.current || ac.signal.aborted) return;
       if (!detail) {
         setStrategyDetail(null);
-        setStrategyError("無法載入會議室");
+        const reason = strategyOpenFailRef.current;
+        setStrategyError(
+          reason === "timeout"
+            ? "會議室載入逾時（房較大或伺服器忙碌）。請再試一次。"
+            : reason === "http"
+              ? "無法載入會議室（伺服器回應失敗）。請再試一次。"
+              : "無法載入會議室。請再試一次。",
+        );
         return;
       }
       applyStrategyDetail(detail, { switching, refreshMemory: true });
       refreshStrategyLedger(id);
+      setStrategyError(null);
     } catch (e) {
       if (ac.signal.aborted || reqId !== openStrategyReqRef.current) return;
       setStrategyDetail(null);
-      setStrategyError(e instanceof Error ? e.message : "無法載入會議室");
+      setStrategyError(e instanceof Error ? e.message : "無法載入會議室。請再試一次。");
     } finally {
       if (reqId === openStrategyReqRef.current) setStrategyBusy(false);
     }
@@ -4870,11 +4916,45 @@ export default function ChatPage() {
           <div className="strategy-room-body">
             <div className="strategy-room-main">
               <div className="strategy-room-msg-list">
-                <p className="muted strategy-room-loading-copy">正在載入訊息，請稍候</p>
+                <p className="muted strategy-room-loading-copy">正在載入訊息，請稍候（大房可能需十餘秒）</p>
                 <div className="strategy-room-loading-bars" aria-hidden>
                   <span />
                   <span />
                   <span />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : viewMode !== "chat" && strategyError && strategyOpenTargetId ? (
+        <div className="strategy-room-view strategy-room-loading" aria-live="assertive">
+          <div className="strategy-room-topbar">
+            <div className="strategy-room-topbar-left">
+              <strong className="strategy-room-title">無法開啟會議室</strong>
+            </div>
+          </div>
+          <div className="strategy-room-body">
+            <div className="strategy-room-main">
+              <div className="strategy-room-msg-list" style={{ gap: 12, padding: 24 }}>
+                <p className="muted strategy-room-loading-copy">{strategyError}</p>
+                <div className="row" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => void openStrategySession(strategyOpenTargetId, { force: true })}
+                  >
+                    再試一次
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => {
+                      setStrategyError(null);
+                      setViewMode("chat");
+                    }}
+                  >
+                    返回對話
+                  </button>
                 </div>
               </div>
             </div>

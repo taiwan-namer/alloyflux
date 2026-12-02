@@ -673,11 +673,32 @@ async function markDoneAndReport(item, executor, cwd, result, failNote = "") {
     typeof failNote === "string" && failNote.trim()
       ? `path_bind_fail:${failNote.trim()}`.slice(0, 500)
       : `${executor} exit=${result.code}`;
-  const donePromise = fetch(`${BASE}/api/strategy/dispatch/${encodeURIComponent(item.id)}/done`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-    body: JSON.stringify({ note }),
-  }).catch(() => undefined);
+  const postDone = async () => {
+    try {
+      const res = await fetch(`${BASE}/api/strategy/dispatch/${encodeURIComponent(item.id)}/done`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+        body: JSON.stringify({ note }),
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        log(`[${executor}] mark done failed HTTP ${res.status} id=${item.id} ${body.slice(0, 160)}`);
+        const retry = await fetch(`${BASE}/api/strategy/dispatch/${encodeURIComponent(item.id)}/done`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({ note: `${note}|done_retry` }),
+        }).catch(() => null);
+        if (!retry?.ok) {
+          log(`[${executor}] mark done retry failed id=${item.id} status=${retry?.status ?? "net"}`);
+        }
+      }
+    } catch (e) {
+      log(
+        `[${executor}] mark done error id=${item.id} ${e instanceof Error ? e.message.slice(0, 120) : "net"}`,
+      );
+    }
+  };
+  const donePromise = postDone();
 
   if (!item.sessionId) {
     await donePromise;
