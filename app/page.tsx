@@ -1821,19 +1821,19 @@ export default function ChatPage() {
       if (!res.ok) return;
       const list = (await res.json()) as ModelOption[];
       if (!Array.isArray(list) || !list.length) return;
-      setModels(list);
+    setModels(list);
       try {
         window.localStorage.setItem("af_models_cache_v1", JSON.stringify(list));
       } catch {
         /* ignore storage quota */
       }
-      setFamilyId((cur) => {
-        if (cur === AUTO_FAMILY_ID) return cur;
-        const families = [...new Set(list.map((m) => m.familyId))];
-        if (families.includes(cur) && list.some((m) => m.familyId === cur && m.available)) return cur;
-        const first = list.find((m) => m.available);
-        return first?.familyId ?? cur;
-      });
+    setFamilyId((cur) => {
+      if (cur === AUTO_FAMILY_ID) return cur;
+      const families = [...new Set(list.map((m) => m.familyId))];
+      if (families.includes(cur) && list.some((m) => m.familyId === cur && m.available)) return cur;
+      const first = list.find((m) => m.available);
+      return first?.familyId ?? cur;
+    });
     } catch {
       /* ignore */
     }
@@ -4819,6 +4819,22 @@ export default function ChatPage() {
           onSyncPatch={handleSyncPatch}
           onOlderMessages={handleOlderMessages}
           onPatchSessionMeta={patchStrategySessionMeta}
+          onApplyLedger={(payload) => {
+            const sid = strategyDetail?.session.id;
+            if (!sid) return;
+            setStrategyDetail((cur) => {
+              if (!cur || cur.session.id !== sid) return cur;
+              const { next, applied } = applyLedgerMonotonic(
+                cur,
+                sid,
+                { ledger: payload.ledger, ledgerText: payload.ledgerText },
+                { activeSessionId: sid },
+              );
+              if (!applied || !next) return cur;
+              putStrategyCache(sid, next);
+              return next;
+            });
+          }}
           onOpenApiConnect={() => {
             setAccountOpen(true);
             setTimeout(() => {
@@ -5226,9 +5242,9 @@ export default function ChatPage() {
                     const isSelected = selectedApiKeyId === k.id && Boolean(freshApiKey);
                     const isLoading = loadingApiKeyId === k.id;
                     return (
-                      <li
-                        key={k.id}
-                        className="row"
+                    <li
+                      key={k.id}
+                      className="row"
                         role="button"
                         tabIndex={0}
                         onClick={() => void selectApiKeyForRunner(k)}
@@ -5239,18 +5255,18 @@ export default function ChatPage() {
                           }
                         }}
                         title="點擊自動載入此金鑰至下方本機啟動指令"
-                        style={{
-                          justifyContent: "space-between",
-                          gap: 8,
-                          padding: "8px 10px",
+                      style={{
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "8px 10px",
                           border: isSelected ? "1px solid rgba(52, 211, 153, 0.75)" : "1px solid var(--border)",
-                          borderRadius: 8,
+                        borderRadius: 8,
                           background: isSelected ? "rgba(16, 185, 129, 0.1)" : "var(--panel-2)",
-                          flexWrap: "wrap",
+                        flexWrap: "wrap",
                           cursor: "pointer",
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
                           <div style={{ fontSize: 13, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
                             <span>{k.label || "未命名"}</span>
                             {isLoading ? (
@@ -5261,22 +5277,22 @@ export default function ChatPage() {
                               <span className="muted" style={{ fontSize: 11, fontWeight: 400 }}>點此載入</span>
                             )}
                           </div>
-                          <div className="muted" style={{ fontSize: 12 }}>
-                            {k.keyHint} · {new Date(k.createdAt).toLocaleString("zh-TW")}
-                          </div>
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {k.keyHint} · {new Date(k.createdAt).toLocaleString("zh-TW")}
                         </div>
-                        <button
-                          type="button"
-                          disabled={apiKeysBusy}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={apiKeysBusy}
                           onClick={(e) => {
                             e.stopPropagation();
                             void revokeApiKey(k.id, k.keyHint);
                           }}
-                          title="刪除後立即失效"
-                        >
-                          🗑 刪除
-                        </button>
-                      </li>
+                        title="刪除後立即失效"
+                      >
+                        🗑 刪除
+                      </button>
+                    </li>
                     );
                   })}
                 </ul>

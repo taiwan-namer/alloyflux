@@ -145,6 +145,16 @@ export function strategyWorkPackageId(
   return typeof id === "string" && id.trim() ? id.trim() : null;
 }
 
+/** 有項目 → 空項目：視為主動清空，不得被 ledgerVersion 單調規則擋成「舊空帳本」。 */
+export function isLedgerClearTransition(
+  prev: StrategySessionDetail["ledger"] | null | undefined,
+  incoming: StrategySessionDetail["ledger"] | null | undefined,
+): boolean {
+  const prevN = prev?.items?.length ?? 0;
+  const nextN = incoming?.items?.length ?? 0;
+  return prevN > 0 && nextN === 0;
+}
+
 /**
  * 同房是否接受 incoming snapshot（回頁／poll／open）。
  * 以服務端 updatedAt 單調為準；相等時再比訊息 freshness。
@@ -239,14 +249,15 @@ export function applyStrategyDetailMonotonic(
       : same
         ? prev?.ledgerText
         : "";
-  // 同房：帳本／工作包不得被較舊 ledger 倒退
+  // 同房：帳本／工作包不得被較舊 ledger 倒退（主動清空 items=[] 例外）
   if (same && prev?.ledger && ledger) {
+    const clearing = isLedgerClearTransition(prev.ledger, ledger);
     const prevLv = strategyLedgerVersion(prev.ledger);
     const nextLv = strategyLedgerVersion(ledger);
-    if (nextLv < prevLv) {
+    if (!clearing && nextLv < prevLv) {
       ledger = prev.ledger;
       ledgerText = prev.ledgerText ?? ledgerText;
-    } else if (nextLv === prevLv) {
+    } else if (!clearing && nextLv === prevLv) {
       const prevWp = strategyWorkPackageId(prev.ledger);
       const nextWp = strategyWorkPackageId(ledger);
       // 同版但工作包被清空／換成舊包：保留較完整 prev
@@ -372,9 +383,10 @@ export function applySyncPatchMonotonic(
   let ledger = patch.ledger !== undefined ? patch.ledger : prev.ledger;
   let ledgerText = patch.ledgerText !== undefined ? patch.ledgerText : prev.ledgerText;
   if (patch.ledger !== undefined && patch.ledger && prev.ledger) {
+    const clearing = isLedgerClearTransition(prev.ledger, patch.ledger);
     const prevLv = strategyLedgerVersion(prev.ledger);
     const nextLv = strategyLedgerVersion(patch.ledger);
-    if (nextLv < prevLv) {
+    if (!clearing && nextLv < prevLv) {
       ledger = prev.ledger;
       ledgerText = prev.ledgerText;
     }
@@ -425,9 +437,10 @@ export function applyLedgerMonotonic(
   }
   const incomingLedger = data.ledger ?? null;
   if (prev.ledger && incomingLedger) {
+    const clearing = isLedgerClearTransition(prev.ledger, incomingLedger);
     const prevLv = strategyLedgerVersion(prev.ledger);
     const nextLv = strategyLedgerVersion(incomingLedger);
-    if (nextLv < prevLv) {
+    if (!clearing && nextLv < prevLv) {
       return { next: prev, applied: false, reason: "stale_ledger" };
     }
   }

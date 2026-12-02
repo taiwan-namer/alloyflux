@@ -359,4 +359,20 @@ describe("UX4 return-sync 六案固定亂序（實際套用接點）", () => {
     assert.equal(r.applied, false);
     assert.equal(strategyWorkPackageId(r.next?.ledger), "wp-12");
   });
+
+  it("清空路線圖 items=[] 不被當成舊帳本擋下", () => {
+    const cur = detail(m12, 12, { ledger: ledgerAt(12, "wp-12") });
+    const empty = {
+      brief: cur.ledger!.brief,
+      items: [] as StrategyLedger["items"],
+      currentItemId: null,
+      currentPackage: null,
+      lastHostTurn: null,
+      log: ["cleared"],
+    };
+    const r = applyLedgerMonotonic(cur, "s1", { ledger: empty, ledgerText: "" });
+    assert.equal(r.applied, true);
+    assert.equal(r.next?.ledger?.items.length, 0);
+    assert.equal(r.next?.ledger?.currentPackage, null);
+  });
 });

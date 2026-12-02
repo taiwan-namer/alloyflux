@@ -119,6 +119,11 @@ export type StrategyRoomViewProps = {
     models?: StrategyMemberConfig[];
     templateId?: string;
   }) => Promise<boolean>;
+  /** 路線圖 PATCH／清空：立刻套用本機 ledger（不等背景 sync） */
+  onApplyLedger?: (payload: {
+    ledger: StrategyLedger | null;
+    ledgerText?: string;
+  }) => void;
   onOpenApiConnect?: () => void;
   wsMemorySaving?: boolean;
 };
@@ -417,6 +422,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     onSyncPatch,
     onOlderMessages,
     onPatchSessionMeta,
+    onApplyLedger,
     onOpenApiConnect,
     wsMemorySaving,
   } = props;
@@ -447,6 +453,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const executorLabel = executorDisplayName(runnerExecutor);
 
   async function mutateLedger(nextLedger: StrategyLedger, doneMsg: string) {
+    const prevLedger = detail.ledger ?? null;
+    const prevText = detail.ledgerText ?? "";
+    // 先畫清空／刪除結果，PATCH 放背景；失敗再回滾
+    onApplyLedger?.({ ledger: nextLedger, ledgerText: "" });
+    setToast({ key: Date.now(), text: doneMsg });
     setRunnerSaving(true);
     try {
       const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(detail.session.id)}`, {
@@ -454,15 +465,23 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ ledger: nextLedger }),
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        ledger?: StrategyLedger | null;
+        ledgerText?: string;
+      };
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setToast({ key: Date.now(), text: err.error || "更新路線圖失敗" });
+        onApplyLedger?.({ ledger: prevLedger, ledgerText: prevText });
+        setToast({ key: Date.now(), text: data.error || "更新路線圖失敗" });
         return;
       }
-      setToast({ key: Date.now(), text: doneMsg });
+      if (data.ledger !== undefined) {
+        onApplyLedger?.({ ledger: data.ledger, ledgerText: data.ledgerText ?? "" });
+      }
       void onStreamCommittedRef.current(detail.session.id);
       void syncPullRef.current(true);
     } catch {
+      onApplyLedger?.({ ledger: prevLedger, ledgerText: prevText });
       setToast({ key: Date.now(), text: "網路異常，更新路線圖失敗" });
     } finally {
       setRunnerSaving(false);
