@@ -1,4 +1,4 @@
-import { jsonError, requireAdmin } from "@/lib/auth";
+import { jsonError, requireUser } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
 import {
   latestModelCatalogSnapshot,
@@ -11,9 +11,10 @@ export async function GET(req: Request) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
   try {
-    await requireAdmin(req);
+    const user = await requireUser(req);
+    // 最新站級快照對所有已登入者可見；實際探測仍依各自水庫權限
     const latest = await latestModelCatalogSnapshot();
-    return Response.json({ ok: true, latest });
+    return Response.json({ ok: true, latest, viewerIsAdmin: user.isAdmin });
   } catch (e) {
     return jsonError(e);
   }
@@ -23,9 +24,12 @@ export async function POST(req: Request) {
   const proxied = await cloudDbProxy(req);
   if (proxied) return proxied;
   try {
-    await requireAdmin(req);
-    const report = await refreshAllModelCatalogs();
-    return Response.json({ ok: true, report });
+    const user = await requireUser(req);
+    const report = await refreshAllModelCatalogs({
+      id: user.id,
+      isAdmin: user.isAdmin,
+    });
+    return Response.json({ ok: true, report, viewerIsAdmin: user.isAdmin });
   } catch (e) {
     return jsonError(e);
   }

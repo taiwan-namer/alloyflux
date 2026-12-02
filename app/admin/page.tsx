@@ -712,10 +712,11 @@ export default function AdminPage() {
       const report = data.report as NonNullable<typeof catalogReport>;
       setCatalogReport(report);
       const newN = report.summary.newUpstream;
+      const scope = data.viewerIsAdmin ? "全站水庫" : "自己的水庫";
       setMsg(
         newN > 0
-          ? `已探測四大訂閱池：發現 ${newN} 個上游新模型（尚未寫入平台 MODELS，見下方清單）`
-          : `已探測四大訂閱池：與平台清單對齊（發現 ${report.summary.discovered}、匹配 ${report.summary.matched}）`,
+          ? `已探測四大訂閱池（${scope}）：發現 ${newN} 個上游新模型（尚未寫入平台 MODELS，見下方清單）`
+          : `已探測四大訂閱池（${scope}）：與平台清單對齊（發現 ${report.summary.discovered}、匹配 ${report.summary.matched}）`,
       );
     } catch {
       setMsg("模型目錄更新失敗：網路錯誤");
@@ -1039,7 +1040,11 @@ export default function AdminPage() {
             className="adm-btn adm-btn-primary"
             onClick={() => void refreshModelCatalog()}
             disabled={refreshingModels}
-            title="探測 Gemini／ChatGPT／Grok／Claude（Antigravity）上游目錄並與平台 MODELS 對照"
+            title={
+              isAdminSession
+                ? "管理員：探測全站 Gemini／ChatGPT／Grok／Claude 上游目錄並與平台 MODELS 對照"
+                : "已登入即可。非管理員只探測自己綁定的訂閱水庫，並與平台 MODELS 對照"
+            }
           >
             {refreshingModels ? "探測中…" : "一鍵更新模型（四大）"}
           </button>
@@ -1063,7 +1068,9 @@ export default function AdminPage() {
             <p className="adm-note" style={{ marginBottom: 12 }}>
               發現 {catalogReport.summary.discovered}｜匹配 {catalogReport.summary.matched}｜上游新模型{" "}
               {catalogReport.summary.newUpstream}｜平台有但上游未見 {catalogReport.summary.missing}
-              。「一鍵更新」會寫入探測快照；要把新 id 上架到買家選單仍需把 MODELS 寫進程式碼再部署。
+              。已登入即可探測（非管理員僅自己的水庫）；管理員才會寫入站級快照。要把新 id
+              上架到買家選單仍需把 MODELS 寫進程式碼再部署。Grok 官方無公開 models
+              list，該欄只能確認帳號可用並對照既有清單，無法自動發現全新 id。
             </p>
             <div className="adm-table-wrap">
               <table className="adm-table">

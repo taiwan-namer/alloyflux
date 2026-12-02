@@ -8,9 +8,15 @@ import {
   refreshOAuthCredentials,
   type OAuthCredentials,
 } from "./oauth";
-import { listSources, readOAuthCreds, saveUpdatedOAuthCreds } from "./sources";
+import { listSourcesForUser, readOAuthCreds, saveUpdatedOAuthCreds, type SourceStatus } from "./sources";
 
 export type CatalogFamily = "gemini" | "chatgpt" | "grok" | "claude";
+
+/** 探測用身份：管理員看全站水庫；一般使用者只碰自己的 OAuth 貨源 */
+export type CatalogRefreshActor = {
+  id: string;
+  isAdmin: boolean;
+};
 
 export interface DiscoveredModel {
   id: string;
@@ -130,13 +136,20 @@ function diffFamily(
   };
 }
 
-async function refreshAntigravityFamilies(): Promise<{
+async function oauthSourcesFor(
+  actor: CatalogRefreshActor,
+  provider: "gemini" | "openai" | "xai",
+): Promise<SourceStatus[]> {
+  return (await listSourcesForUser(actor)).filter(
+    (s) => s.enabled && s.authType === "oauth_sub" && s.provider === provider && !s.removedAt,
+  );
+}
+
+async function refreshAntigravityFamilies(actor: CatalogRefreshActor): Promise<{
   gemini: FamilyRefreshResult;
   claude: FamilyRefreshResult;
 }> {
-  const sources = (await listSources()).filter(
-    (s) => s.enabled && s.authType === "oauth_sub" && s.provider === "gemini" && !s.removedAt,
-  );
+  const sources = await oauthSourcesFor(actor, "gemini");
   if (!sources.length) {
     const empty = diffFamily("gemini", [], false, "沒有啟用中的 Google／Antigravity OAuth 水庫");
     const emptyClaude = diffFamily("claude", [], false, "沒有啟用中的 Google／Antigravity OAuth 水庫");
@@ -195,10 +208,8 @@ async function refreshAntigravityFamilies(): Promise<{
   };
 }
 
-async function refreshChatGptFamily(): Promise<FamilyRefreshResult> {
-  const sources = (await listSources()).filter(
-    (s) => s.enabled && s.authType === "oauth_sub" && s.provider === "openai" && !s.removedAt,
-  );
+async function refreshChatGptFamily(actor: CatalogRefreshActor): Promise<FamilyRefreshResult> {
+  const sources = await oauthSourcesFor(actor, "openai");
   if (!sources.length) {
     return diffFamily("chatgpt", [], false, "沒有啟用中的 ChatGPT OAuth 水庫");
   }
@@ -269,10 +280,8 @@ async function refreshChatGptFamily(): Promise<FamilyRefreshResult> {
   );
 }
 
-async function refreshGrokFamily(): Promise<FamilyRefreshResult> {
-  const sources = (await listSources()).filter(
-    (s) => s.enabled && s.authType === "oauth_sub" && s.provider === "xai" && !s.removedAt,
-  );
+async function refreshGrokFamily(actor: CatalogRefreshActor): Promise<FamilyRefreshResult> {
+  const sources = await oauthSourcesFor(actor, "xai");
   if (!sources.length) {
     return diffFamily("grok", [], false, "沒有啟用中的 Grok OAuth 水庫");
   }
@@ -325,12 +334,14 @@ async function refreshGrokFamily(): Promise<FamilyRefreshResult> {
   );
 }
 
-/** 一鍵探測四大訂閱池上游目錄，與平台 MODELS 對照 */
-export async function refreshAllModelCatalogs(): Promise<ModelCatalogRefreshReport> {
+/** 一鍵探測四大訂閱池上游目錄，與平台 MODELS 對照（需已登入；非管理員僅用自己的水庫） */
+export async function refreshAllModelCatalogs(
+  actor: CatalogRefreshActor,
+): Promise<ModelCatalogRefreshReport> {
   const [agy, chatgpt, grok] = await Promise.all([
-    refreshAntigravityFamilies(),
-    refreshChatGptFamily(),
-    refreshGrokFamily(),
+    refreshAntigravityFamilies(actor),
+    refreshChatGptFamily(actor),
+    refreshGrokFamily(actor),
   ]);
   const families = [agy.gemini, chatgpt, grok, agy.claude];
   const report: ModelCatalogRefreshReport = {
@@ -343,10 +354,13 @@ export async function refreshAllModelCatalogs(): Promise<ModelCatalogRefreshRepo
       missing: families.reduce((n, f) => n + f.missingUpstreamIds.length, 0),
     },
   };
-  try {
-    await saveModelCatalogSnapshot(report);
-  } catch {
-    // 探測結果仍回傳；寫庫失敗不擋 admin
+  // 全站快照僅管理員寫入，避免一般使用者的局部水庫覆寫站級探測結果
+  if (actor.isAdmin) {
+    try {
+      await saveModelCatalogSnapshot(report);
+    } catch {
+      // 探測結果仍回傳；寫庫失敗不擋
+    }
   }
   return report;
 }
