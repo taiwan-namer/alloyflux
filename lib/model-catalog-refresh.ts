@@ -225,7 +225,10 @@ async function refreshChatGptFamily(actor: CatalogRefreshActor): Promise<FamilyR
         continue;
       }
       creds = await freshCreds(s.id, creds);
-      const url = `${CHATGPT_OAUTH.codexBaseUrl}/codex/models`;
+      // Codex 目錄現在強制要 query client_version；與 User-Agent 的 codex_cli_rs/x.y.z 對齊
+      const clientVersion =
+        (CHATGPT_OAUTH.userAgent.match(/codex_cli_rs\/(\d+\.\d+\.\d+)/)?.[1] || "0.159.0");
+      const url = `${CHATGPT_OAUTH.codexBaseUrl}/codex/models?client_version=${encodeURIComponent(clientVersion)}`;
       const res = await fetch(url, {
         headers: {
           Authorization: `Bearer ${creds.accessToken}`,
