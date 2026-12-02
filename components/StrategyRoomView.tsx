@@ -855,21 +855,20 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     const freshUserTexts = new Set(
       fresh.filter((m) => m.role === "user").map((m) => m.content.trim()),
     );
-    // 本輪串流氣泡還在時，等歷史裡的 AI 回覆到了再只留那一份，避免兩個對話窗
+    // B1：歷史已見主持人且不在串流中 → 結束 handoff 並清 live／parked，避免雙顯
+    const handoffActive =
+      handoffPendingRef.current || liveBubbles || parkedBubbles.length > 0 || streamingRef.current;
+    if (handoffActive && freshHasAssistant && !streamingRef.current) {
+      handoffPendingRef.current = false;
+      setParkedBubbles([]);
+      setStreamBubbles([]);
+      clearDripAndBubbles();
+      setPendingUser((p) => (p && freshUserTexts.has(p.trim()) ? null : p));
+      return;
+    }
+    // 仍在串流：只清已對上的 pending user，保留本則氣泡
     if (streamingRef.current || handoffPendingRef.current || liveBubbles || parkedBubbles.length) {
-      if (freshHasAssistant) {
-        handoffPendingRef.current = false;
-        setParkedBubbles([]);
-        // 新回合已在飛：不可因「上一則」assistant 進歷史而清掉本則 pending／氣泡
-        if (!generatingRef.current) {
-          setPendingUser(null);
-          setStreamBubbles([]);
-          clearDripAndBubbles();
-        } else {
-          setPendingUser((p) => (p && freshUserTexts.has(p.trim()) ? null : p));
-        }
-      } else if (freshUserTexts.size) {
-        // 僅 user 先落庫：對得上才清 pending，避免重複氣泡
+      if (freshUserTexts.size) {
         setPendingUser((p) => (p && freshUserTexts.has(p.trim()) ? null : p));
       }
       return;

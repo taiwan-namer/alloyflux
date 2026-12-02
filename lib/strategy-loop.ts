@@ -2192,18 +2192,25 @@ export async function sweepStaleDispatched(
   return r.changes ?? 0;
 }
 
+/** pathBinding 用帳本：有 ledgerForBinding 時優先（避免 finalize 尚未寫回 DB 的錯一位）。 */
+export function selectLedgerForDispatchBinding<T>(dbLedger: T, ledgerForBinding?: T | null): T {
+  return ledgerForBinding != null ? ledgerForBinding : dbLedger;
+}
+
 export async function addDispatchItems(input: {
   userId: string;
   sessionId: string;
   items: unknown[];
   dispatched: boolean;
+  /** 本回合 applyLedgerTurn 後的帳本；有則用來組 pathBinding */
+  ledgerForBinding?: ReturnType<typeof readLedger> | null;
 }): Promise<string[]> {
   await ensureTables();
   const ts = nowMs();
   const ids: string[] = [];
   const session = await getStrategySession(input.userId, input.sessionId);
   const meta = (session?.meta ?? {}) as Record<string, unknown>;
-  const ledger = readLedger(meta);
+  const ledger = selectLedgerForDispatchBinding(readLedger(meta), input.ledgerForBinding);
   const verRaw = Number(meta.runnerSettingsVersion);
   const settingsVersion = Number.isFinite(verRaw) && verRaw > 0 ? Math.floor(verRaw) : 1;
   const bindingBase = buildPathBinding({

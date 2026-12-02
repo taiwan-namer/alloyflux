@@ -349,6 +349,7 @@ export async function absorbStrategyRoomMemory(input: {
 
   const latestUser = pickLatestUserForAbsorb(page.messages, windowStartAt);
   if (latestUser) {
+    // D4b：硬約束／待確認排除 Cursor 回報與非 web 派工來源（見 extractStatePatchesFromMessages）
     note = mergeStateNote(note, extractStatePatchesFromMessages([toPatchMessage(latestUser)]));
   }
   if (!note.goal.trim()) {
@@ -418,6 +419,20 @@ function toPatchMessage(m: StrategySessionMessageRow): {
   role: string;
   content: string;
   createdAt: number;
+  source?: string | null;
+  turnType?: string | null;
+  kind?: string | null;
+  executor?: string | null;
 } {
-  return { id: m.id, role: m.role, content: m.content, createdAt: m.createdAt };
+  const st = m.structured ?? null;
+  return {
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    createdAt: m.createdAt,
+    source: typeof st?.source === "string" ? st.source : null,
+    turnType: typeof st?.turnType === "string" ? st.turnType : null,
+    kind: typeof st?.kind === "string" ? st.kind : null,
+    executor: typeof st?.executor === "string" ? st.executor : null,
+  };
 }

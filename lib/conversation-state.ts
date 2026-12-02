@@ -482,12 +482,72 @@ export function planStateAbsorbBatch(
 
 const GOAL_RE =
   /(?:^|\n)\s*(?:目標|目前目標|本次任務|我們要)\s*[：:]\s*([^\n。！？]{4,120})/i;
+/** 硬約束關鍵詞；匹配本體不含句末標點（完整句由後文邊界判定） */
 const CONSTRAINT_RE =
-  /(?:不可|禁止|不要|不得|必須|一定要|硬性|約束|預算|上限|不能改|尚未獲准|不准部署|不部署)[^\n。！？]{0,100}/gi;
+  /(?:不可|禁止|不要|不得|必須|一定要|硬性|約束|預算|上限|不能改|尚未獲准|不准部署|不部署)[^\n。！？*]{0,100}/gi;
 const DECISION_RE =
   /(?:決定|採用|選定|確認|就用|改成|定案)\s*[：:]?\s*([^\n。！？]{4,120})/gi;
 const OPEN_RE =
   /(?:待確認|尚未決定|還在評估|待釐清|不確定)\s*[：:]?\s*([^\n。！？]{0,120})/gi;
+
+/** 單次／本回合限定用語 → 禁止進硬約束 */
+const EPHEMERAL_CONSTRAINT_RE =
+  /不要一次|本次只|本包只|本回合|這一[次回合包]|這次就|單次|只跑\s*\d+\s*次|跑\s*\d+\s*次/;
+
+const HARD_CONSTRAINT_MIN_CODE_POINTS = 16;
+
+function codePointLen(text: string): number {
+  return [...text].length;
+}
+
+/** 未配對 *／**／反引號 → Markdown 殘片 */
+export function hasUnbalancedMarkdownMarkers(text: string): boolean {
+  const bold = text.match(/\*\*/g)?.length ?? 0;
+  if (bold % 2 !== 0) return true;
+  const withoutBold = text.replace(/\*\*/g, "");
+  const ital = withoutBold.match(/\*/g)?.length ?? 0;
+  if (ital % 2 !== 0) return true;
+  const ticks = text.match(/`/g)?.length ?? 0;
+  return ticks % 2 !== 0;
+}
+
+/** Cursor 回報／非 web 派工來源 → 不吸收硬約束／待確認 */
+export function isExcludedMemoryConstraintSource(m: {
+  role?: string;
+  content?: string;
+  source?: string | null;
+  turnType?: string | null;
+  kind?: string | null;
+  executor?: string | null;
+}): boolean {
+  const c = m.content ?? "";
+  if (/本機自動執行回報|已自動上傳報告|詳見報告\s+srep_/i.test(c)) return true;
+  if (m.turnType === "report" || m.kind === "report") return true;
+  if (typeof m.executor === "string" && m.executor.trim()) return true;
+  if (m.source != null && String(m.source).trim() && String(m.source).trim() !== "web") return true;
+  if (/^Cursor\s*[：:]/i.test(c.trim()) || /^【\s*Cursor/i.test(c.trim())) return true;
+  return false;
+}
+
+/** 「不要一次跑 282 次」等回合限定 → 不進硬約束 */
+export function isEphemeralTurnConstraint(text: string): boolean {
+  return EPHEMERAL_CONSTRAINT_RE.test(text);
+}
+
+/** 硬約束完整句：句末邊界；不得截進未完成 Markdown */
+export function isCompleteHardConstraintClause(match: string, fullText: string): boolean {
+  const cleaned = match.trim();
+  if (!cleaned) return false;
+  if (hasUnbalancedMarkdownMarkers(cleaned)) return false;
+  const idx = fullText.indexOf(match);
+  const after = idx >= 0 ? fullText.slice(idx + match.length).replace(/^\s+/, "") : "";
+  // 半句被截進 *／` 等標記
+  if (/^[*`]/.test(after)) return false;
+  if (/^[。！？.!?；;\n]/.test(after) || after === "") return true;
+  // 無句末：需夠長且後續不是殘片延續
+  if (codePointLen(cleaned) < HARD_CONSTRAINT_MIN_CODE_POINTS) return false;
+  return !hasUnbalancedMarkdownMarkers(`${cleaned}${after.slice(0, 8)}`);
+}
 
 function cleanStateFragment(raw: string): string | null {
   let text = normalizeText(raw)
@@ -497,7 +557,10 @@ function cleanStateFragment(raw: string): string | null {
   if (text.length < 6) return null;
   // 排除 Markdown 表格碎片、殘缺括號結尾、純標點或過短半句
   if (text.includes("|")) return null;
+  if (hasUnbalancedMarkdownMarkers(text)) return null;
   if (/^[）)】」』\]\)]/.test(text) || /^的[^\s]{1,8}$/.test(text)) return null;
+  // 行尾半句：以 ** 或未完成連接收尾
+  if (/\*\*\s*$/.test(text) || /[，,、]\s*$/.test(text)) return null;
   const openParens = (text.match(/[（(「『【\[]/g) || []).length;
   const closeParens = (text.match(/[）)」』】\]]/g) || []).length;
   if (openParens !== closeParens && text.length < 18) return null;
@@ -522,8 +585,19 @@ function makeEntry(
   };
 }
 
+export type StatePatchMessage = {
+  id: string;
+  role: string;
+  content: string;
+  createdAt?: number;
+  source?: string | null;
+  turnType?: string | null;
+  kind?: string | null;
+  executor?: string | null;
+};
+
 export function extractStatePatchesFromMessages(
-  messages: { id: string; role: string; content: string }[],
+  messages: StatePatchMessage[],
 ): Partial<
   Pick<
     ConversationStateNote,
@@ -546,17 +620,23 @@ export function extractStatePatchesFromMessages(
     sourceMessageIds.push(m.id);
     const provenance: MemoryProvenance = m.role === "user" ? "user" : "assistant_inferred";
     const status: MemoryStatus = m.role === "user" ? "confirmed" : "pending";
+    const excludeConstraintSource = isExcludedMemoryConstraintSource(m);
 
     const g = text.match(GOAL_RE);
-    if (g?.[1] && m.role === "user") {
+    if (g?.[1] && m.role === "user" && !excludeConstraintSource) {
       const cg = cleanStateFragment(g[1]);
       if (cg) goal = cg.slice(0, LINE_MAX);
     }
 
-    const constraints = text.match(CONSTRAINT_RE) || [];
-    for (const c of constraints) {
-      const entry = makeEntry(c, provenance, status === "confirmed" ? "confirmed" : "pending", m.id);
-      if (entry) hardConstraints.push(entry);
+    if (!excludeConstraintSource) {
+      CONSTRAINT_RE.lastIndex = 0;
+      const constraints = text.match(CONSTRAINT_RE) || [];
+      for (const c of constraints) {
+        if (!isCompleteHardConstraintClause(c, text)) continue;
+        if (isEphemeralTurnConstraint(c)) continue;
+        const entry = makeEntry(c, provenance, status === "confirmed" ? "confirmed" : "pending", m.id);
+        if (entry) hardConstraints.push(entry);
+      }
     }
 
     DECISION_RE.lastIndex = 0;
@@ -566,14 +646,16 @@ export function extractStatePatchesFromMessages(
       if (entry) decisions.push(entry);
     }
 
-    OPEN_RE.lastIndex = 0;
-    for (const q of text.matchAll(OPEN_RE)) {
-      const line = (q[1] || q[0] || "").trim();
-      const entry = makeEntry(line, provenance, "pending", m.id);
-      if (entry) openQuestions.push(entry);
+    if (!excludeConstraintSource) {
+      OPEN_RE.lastIndex = 0;
+      for (const q of text.matchAll(OPEN_RE)) {
+        const line = (q[1] || q[0] || "").trim();
+        const entry = makeEntry(line, provenance, "pending", m.id);
+        if (entry) openQuestions.push(entry);
+      }
     }
 
-    if (m.role === "user" && text.length >= 24) {
+    if (m.role === "user" && text.length >= 24 && !excludeConstraintSource) {
       const first = text.split(/[。！？\n]/)[0]?.trim() ?? "";
       const entry = makeEntry(first, "user", "confirmed", m.id);
       if (entry && entry.text.length >= 8 && entry.text.length <= LINE_MAX) {

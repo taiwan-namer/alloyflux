@@ -1300,6 +1300,7 @@ async function finalizeTurn(input: {
         sessionId: input.sessionId,
         items: toDispatch,
         dispatched: shouldAutoDispatch,
+        ledgerForBinding: ledgerResult?.ledger,
       })
     : [];
   const heldDispatchIds = held.length
@@ -1308,6 +1309,7 @@ async function finalizeTurn(input: {
         sessionId: input.sessionId,
         items: held.map((h) => ({ text: h.text, itemId: h.itemId, heldReason: h.reason })),
         dispatched: false,
+        ledgerForBinding: ledgerResult?.ledger,
       })
     : [];
 
