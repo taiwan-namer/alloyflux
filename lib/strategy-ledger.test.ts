@@ -46,8 +46,15 @@ const pkgInput = {
 };
 
 describe("strategy ledger", () => {
-  it("validateLedgerInput 擋掉壞資料與重複 id", () => {
-    assert.equal(validateLedgerInput({ items: [] }).ok, false);
+  it("validateLedgerInput 擋掉壞資料與重複 id；允許清空 items=[]", () => {
+    const empty = validateLedgerInput({ items: [], currentItemId: "A", currentPackage: { id: "wp", itemId: "A" } });
+    assert.equal(empty.ok, true);
+    if (empty.ok) {
+      assert.equal(empty.ledger.items.length, 0);
+      assert.equal(empty.ledger.currentItemId, null);
+      assert.equal(empty.ledger.currentPackage, null);
+    }
+    assert.equal(validateLedgerInput({ items: "nope" }).ok, false);
     assert.equal(validateLedgerInput({ items: [{ id: "a", title: "x" }, { id: "a", title: "y" }] }).ok, false);
     assert.equal(validateLedgerInput({ items: [{ id: "a", title: "x" }], currentItemId: "zzz" }).ok, false);
   });

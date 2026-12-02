@@ -289,14 +289,14 @@ export function readLedger(meta: Record<string, unknown> | null | undefined, now
   };
 }
 
-/** 外部（API key／CLI）整份寫入帳本時的驗證；回傳正規化結果 */
+/** 外部（網頁清空／API key／CLI）整份寫入帳本時的驗證；回傳正規化結果。允許 items=[] 以支援「清空路線圖」。 */
 export function validateLedgerInput(
   input: unknown,
   now = Date.now(),
 ): { ok: true; ledger: StrategyLedger } | { ok: false; error: string } {
   if (!input || typeof input !== "object") return { ok: false, error: "ledger 必須是物件" };
   const r = input as Record<string, unknown>;
-  if (!Array.isArray(r.items) || r.items.length === 0) return { ok: false, error: "ledger.items 至少一項" };
+  if (!Array.isArray(r.items)) return { ok: false, error: "ledger.items 必須是陣列" };
   if (r.items.length > LEDGER_LIMITS.maxItems) {
     return { ok: false, error: `ledger.items 最多 ${LEDGER_LIMITS.maxItems} 項` };
   }
@@ -310,7 +310,19 @@ export function validateLedgerInput(
   if (str(r.currentItemId) && !ledger.currentItemId) {
     return { ok: false, error: "currentItemId 不在 items 裡" };
   }
-  return { ok: true, ledger: { ...ledger, log: [...ledger.log, `${stamp(now)} 帳本由外部匯入（${ledger.items.length} 項）`].slice(-LEDGER_LIMITS.logMax) } };
+  // 清空時一併丟掉殘留 currentPackage／currentItemId（UI 通常已清，這裡再保險）
+  const cleared =
+    ledger.items.length === 0
+      ? { ...ledger, currentItemId: null, currentPackage: null }
+      : ledger;
+  const logLine =
+    cleared.items.length === 0
+      ? `${stamp(now)} 帳本已清空（0 項）`
+      : `${stamp(now)} 帳本由外部匯入（${cleared.items.length} 項）`;
+  return {
+    ok: true,
+    ledger: { ...cleared, log: [...cleared.log, logLine].slice(-LEDGER_LIMITS.logMax) },
+  };
 }
 
 function stamp(ts: number): string {
@@ -345,6 +357,11 @@ export type LedgerTurnInput = {
   reportRequests: unknown[];
   /** 發起人於網頁本輪明確授權部署／push，放行不可逆動作 */
   allowIrreversible?: boolean;
+  /**
+   * 發起人意圖為撤銷派送時為 true：ledgerOps 的 clear／clearItems 不套用
+   *（不得以清路線圖替代刪派送；其餘 ops 照常）
+   */
+  suppressClearForRevokeDispatch?: boolean;
 };
 
 export type LedgerTurnResult = {
@@ -359,6 +376,67 @@ export type LedgerTurnResult = {
   /** 路線圖批次驗證失敗時的錯誤（ok 時為空陣列） */
   batchErrors: LedgerBatchError[];
 };
+
+/** 可見回覆宣稱與同回合動作是否對齊（僅 telemetry，不改文、不補動作） */
+export type ClaimAudit = {
+  mismatch: boolean;
+  reasons: string[];
+};
+
+const CLAIM_CLEAR_RE = /已清空|已清除|清空(?:了)?(?:右側|全部)?(?:路線圖|項目)?|送出清空|提交清空/;
+const CLAIM_REVOKE_RE = /已撤銷|撤銷(?:了|完成)/;
+const CLAIM_DISPATCH_RE = /已派工|已送出|已提交/;
+const CLAIM_CLOSE_RE = /已結案/;
+
+function ledgerOpKinds(opsRaw: unknown): Set<string> {
+  const kinds = new Set<string>();
+  if (!Array.isArray(opsRaw)) return kinds;
+  for (const raw of opsRaw) {
+    if (!raw || typeof raw !== "object") continue;
+    const kind = str((raw as Record<string, unknown>).op);
+    if (kind) kinds.add(kind);
+  }
+  return kinds;
+}
+
+/**
+ * 判定文字宣稱「已清／已撤銷／已派工／已結案」時，檢查同回合是否有對應 ledgerOps／instructions。
+ * 不阻擋、不改寫 reply、不自動補動作；僅回傳 claimAudit。
+ */
+export function flagClaimWithoutEffect(
+  reply: string,
+  opts: {
+    ledgerOps?: unknown;
+    instructions?: unknown[];
+    verdict?: unknown;
+  } = {},
+): ClaimAudit {
+  const text = (reply ?? "").trim();
+  if (!text) return { mismatch: false, reasons: [] };
+
+  const kinds = ledgerOpKinds(opts.ledgerOps);
+  const hasClear = kinds.has("clear") || kinds.has("clearItems");
+  const hasRemove = kinds.has("remove") || kinds.has("delete");
+  const hasComplete = kinds.has("complete");
+  const hasInstructions = (opts.instructions ?? []).some((x) => instructionText(x).length > 0);
+  const verdictAccept = str(opts.verdict) === "accept";
+
+  const reasons: string[] = [];
+  if (CLAIM_CLEAR_RE.test(text) && !hasClear) {
+    reasons.push("claimed_clear_without_clear_op");
+  }
+  if (CLAIM_REVOKE_RE.test(text) && !hasRemove && !hasClear) {
+    reasons.push("claimed_revoke_without_remove_or_clear_op");
+  }
+  if (CLAIM_DISPATCH_RE.test(text) && !hasInstructions) {
+    reasons.push("claimed_dispatch_without_instructions");
+  }
+  if (CLAIM_CLOSE_RE.test(text) && !hasComplete && !verdictAccept) {
+    reasons.push("claimed_close_without_complete_or_accept");
+  }
+
+  return { mismatch: reasons.length > 0, reasons };
+}
 
 function instructionText(x: unknown): string {
   if (typeof x === "string") return x.trim();
@@ -513,6 +591,54 @@ export function pickNextItem(ledger: StrategyLedger): LedgerItem | null {
   return candidates.find((i) => i.status === "in_progress") ?? candidates.find((i) => i.status === "todo") ?? null;
 }
 
+/**
+ * 路線圖為 0 項時丟棄 clear／clearItems，避免對空清單再清。
+ * 同批若另有 add 等 ops，僅剝除 clear，其餘照常套用。
+ */
+export function stripClearOpsWhenLedgerEmpty(
+  itemCount: number,
+  opsRaw: unknown,
+): { ops: unknown; suppressed: boolean } {
+  if (itemCount > 0 || !Array.isArray(opsRaw)) {
+    return { ops: opsRaw, suppressed: false };
+  }
+  let suppressed = false;
+  const ops = opsRaw.filter((raw) => {
+    if (!raw || typeof raw !== "object") return true;
+    const kind = str((raw as Record<string, unknown>).op);
+    if (kind === "clear" || kind === "clearItems") {
+      suppressed = true;
+      return false;
+    }
+    return true;
+  });
+  return { ops, suppressed };
+}
+
+/**
+ * 撤銷派送意圖時丟棄 clear／clearItems（不得以清路線圖替代刪派送）。
+ * 同批 add／setCurrent 等其餘 ops 保留。
+ */
+export function stripClearOpsOnRevokeDispatch(
+  enabled: boolean,
+  opsRaw: unknown,
+): { ops: unknown; suppressed: boolean } {
+  if (!enabled || !Array.isArray(opsRaw)) {
+    return { ops: opsRaw, suppressed: false };
+  }
+  let suppressed = false;
+  const ops = opsRaw.filter((raw) => {
+    if (!raw || typeof raw !== "object") return true;
+    const kind = str((raw as Record<string, unknown>).op);
+    if (kind === "clear" || kind === "clearItems") {
+      suppressed = true;
+      return false;
+    }
+    return true;
+  });
+  return { ops, suppressed };
+}
+
 function applyOps(ledger: StrategyLedger, opsRaw: unknown, now: number, events: string[]): void {
   if (!Array.isArray(opsRaw)) return;
   for (const raw of opsRaw.slice(0, LEDGER_LIMITS.opsPerTurnMax)) {
@@ -658,8 +784,23 @@ export function applyLedgerTurn(
   const wasEscalated = ledger.currentPackage?.status === "escalated";
   let batchErrors: LedgerBatchError[] = [];
 
+  // 方案 C：撤銷派送意圖時先擋 clear（不得以清路線圖替代）；其餘 ops 照常
+  const revokeClearGate = stripClearOpsOnRevokeDispatch(
+    Boolean(turn.suppressClearForRevokeDispatch),
+    turn.ledgerOps,
+  );
+  if (revokeClearGate.suppressed) {
+    events.push("clear_on_revoke_dispatch_suppressed");
+  }
+
+  // 空路線圖：ledgerOps 內 clear 不套用，其餘 ops 照常（同批 clear＋add 只抑制 clear）
+  const clearGate = stripClearOpsWhenLedgerEmpty(ledger.items.length, revokeClearGate.ops);
+  if (clearGate.suppressed) {
+    events.push("clear_on_empty_suppressed");
+  }
+
   // 路線圖整批驗證：失敗則不套用任何 op（不截斷、不部分套用）
-  const batch = validateLedgerBatch(ledger, turn.ledgerOps);
+  const batch = validateLedgerBatch(ledger, clearGate.ops);
   if (!batch.ok) {
     batchErrors = batch.errors;
     const codes = [...new Set(batch.errors.map((e) => e.code))].join(",");
