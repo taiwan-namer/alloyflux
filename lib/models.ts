@@ -695,6 +695,46 @@ export const MODELS: ModelInfo[] = [
     anthropicId: "claude-haiku-5-5",
     openrouterId: "anthropic/claude-haiku-5.5",
   },
+  // Claude Fable 5.2：官方 API id = claude-fable-5-2（$8／$40 per MTok）
+  {
+    id: "claude-fable-5-2-low",
+    label: "Claude Fable 5.2 API · Low",
+    blurb: "API 直連｜長程代理／深推理｜省思考",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "top",
+    effort: "low",
+    price: { input: 8.0, cachedInput: 0.8, output: 40.0 },
+    anthropicId: "claude-fable-5-2",
+    openrouterId: "anthropic/claude-fable-5.2",
+  },
+  {
+    id: "claude-fable-5-2-medium",
+    label: "Claude Fable 5.2 API · Medium",
+    blurb: "API 直連｜長程代理／深推理｜均衡",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "top",
+    effort: "medium",
+    price: { input: 8.0, cachedInput: 0.8, output: 40.0 },
+    anthropicId: "claude-fable-5-2",
+    openrouterId: "anthropic/claude-fable-5.2",
+  },
+  {
+    id: "claude-fable-5-2-high",
+    label: "Claude Fable 5.2 API · High",
+    blurb: "API 直連｜長程代理／深推理｜深思考",
+    provider: "anthropic",
+    category: "claude-api",
+    quotaPool: "other",
+    tier: "top",
+    effort: "high",
+    price: { input: 8.0, cachedInput: 0.8, output: 40.0 },
+    anthropicId: "claude-fable-5-2",
+    openrouterId: "anthropic/claude-fable-5.2",
+  },
 ];
 
 export function findModel(id: string): ModelInfo | undefined {
@@ -704,6 +744,7 @@ export function findModel(id: string): ModelInfo | undefined {
     // 舊 Claude API 單檔 id → 預設 Low（要 Medium／High 請選對應變體或會議室勾選）
     (id === "claude-opus-5-5" ? MODELS.find((m) => m.id === "claude-opus-5-5-low") : undefined) ??
     (id === "claude-sonnet-5-5" ? MODELS.find((m) => m.id === "claude-sonnet-5-5-low") : undefined) ??
+    (id === "claude-fable-5-2" ? MODELS.find((m) => m.id === "claude-fable-5-2-low") : undefined) ??
     (id === "gemini-4-neon" ? MODELS.find((m) => m.id === "gemini-4-neon-high") : undefined) ??
     (id === "gemini-4-carbon" ? MODELS.find((m) => m.id === "gemini-4-carbon-high") : undefined) ??
     (id === "gemini-4-hydrogen" ? MODELS.find((m) => m.id === "gemini-4-hydrogen-high") : undefined) ??
