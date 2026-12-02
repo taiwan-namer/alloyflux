@@ -534,6 +534,28 @@ export function isEphemeralTurnConstraint(text: string): boolean {
   return EPHEMERAL_CONSTRAINT_RE.test(text);
 }
 
+/** 網頁使用者本輪意圖（高置信關鍵詞；供方案 C 擋 clear 替代撤銷派送） */
+export type UserIntentKind = "clear_ledger" | "revoke_dispatch" | "other";
+
+/** 刪除／撤銷派送指令（非清路線圖） */
+const REVOKE_DISPATCH_INTENT_RE =
+  /刪除派送|撤銷派送|取消派送|刪掉派送|刪除.{0,16}(?:派送)?(?:給\s*)?(?:cursor|Cursor)?.{0,8}指令|撤銷.{0,16}指令/;
+
+/** 明確要求清空路線圖／帳本 */
+const CLEAR_LEDGER_INTENT_RE =
+  /清空(?:右側|全部)*(?:的)?(?:路線圖|帳本|項目)|清除路線圖|刪除全部(?:路線圖|項目)/;
+
+/**
+ * 辨識使用者意圖。revoke_dispatch 優先於 clear_ledger（「刪除…指令」≠清帳本）。
+ */
+export function detectUserIntentKind(text: string): UserIntentKind {
+  const t = (text ?? "").trim();
+  if (!t) return "other";
+  if (REVOKE_DISPATCH_INTENT_RE.test(t)) return "revoke_dispatch";
+  if (CLEAR_LEDGER_INTENT_RE.test(t)) return "clear_ledger";
+  return "other";
+}
+
 /** 硬約束完整句：句末邊界；不得截進未完成 Markdown */
 export function isCompleteHardConstraintClause(match: string, fullText: string): boolean {
   const cleaned = match.trim();

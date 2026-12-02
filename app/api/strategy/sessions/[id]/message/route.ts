@@ -9,7 +9,7 @@ import {
   createConversation,
   settleAssistantMessage,
 } from "@/lib/store";
-import { buildInThreadRecallContext } from "@/lib/conversation-state";
+import { buildInThreadRecallContext, detectUserIntentKind } from "@/lib/conversation-state";
 import { absorbStrategyRoomMemory, formatStrategyRoomMemory } from "@/lib/strategy-room-memory";
 import {
   STRATEGY_STREAM_HEADERS,
@@ -73,10 +73,13 @@ import { normalizeSuggestedAsks } from "@/lib/strategy-suggested-asks";
 import {
   applyLedgerTurn,
   fillInstructionsFromDelivery,
+  flagClaimWithoutEffect,
   preferHostReply,
   readLedger,
   renderLedgerAnchor,
   renderLedgerForHost,
+  stripClearOpsOnRevokeDispatch,
+  stripClearOpsWhenLedgerEmpty,
   userAuthorizedIrreversible,
   type HeldInstruction,
 } from "@/lib/strategy-ledger";
@@ -188,6 +191,7 @@ async function buildContextBlock(
   session: StrategySession,
   fromWeb: boolean,
   lean = false,
+  userContent = "",
 ): Promise<{
   contextBlock: string;
   dossier: ReturnType<typeof readDossier>;
@@ -219,6 +223,10 @@ async function buildContextBlock(
     .filter(Boolean)
     .join("\n");
 
+  const revokeDispatchGuard =
+    fromWeb && detectUserIntentKind(userContent) === "revoke_dispatch"
+      ? `## 意圖約束（撤銷派送）\n使用者要刪除／撤銷派送指令，不是清空路線圖。禁止輸出 clear／clearItems ledgerOps；請用 instructions 處理撤銷／清除 pending 派送（或明寫平台能力缺口）。不得以清路線圖替代刪派送。`
+      : "";
   const sourceBlock = fromWeb
     ? `## 發言來源\n本回合訊息來自：使用者（網頁）。請直接回答使用者問題（結論、取捨、風險或選項，排版清楚）；若使用者已明確給定專案目標／需求且尚未排路線圖，請在同一回合透過 ledgerOps 產出 setBrief ＋ 完整路線圖（多個 add）＋ setCurrent 第一項，並視需要附交付命令與 instructions 給 ${runnerExecLabel} 開始施工；若資訊不足就先問清楚，不要急著派工。`
     : `## 發言來源\n本回合訊息來自：${runnerExecLabel}。可見回覆只能是短「判定」（最多 5 行）加「交付命令」。交付命令必須完整（路徑／要跑的指令或「僅用訊息回覆」／不做的事／驗收），並全文寫進 instructions。若 instructions 留空或過短，平台會用交付命令補派。禁止只給結語、方向，或「請依下列／接續／先補證據」。通過且有下一項就接 workPackage 與完整命令；結案且無下一項則判定段寫結論即可，不要派 hold／停止派工。還差就寫「還差」加一條修正命令，phase 填 reviewing；禁止寫「不通過」或 phase=await_code。訊息交付≠停會；禁止停止派工／中斷會議／等使用者恢復。`;
@@ -240,6 +248,7 @@ async function buildContextBlock(
       memoryBlock,
       bodies ? `## 上一回合之後／本工作包期間 ${runnerExecLabel} 上傳的報告${bodies}` : "",
       sourceBlock,
+      revokeDispatchGuard,
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -305,6 +314,7 @@ async function buildContextBlock(
     reportBodies ? `## 上一回合之後的新報告／本工作包期間的交付／指名報告${reportBodies}` : "",
     runBodies ? `## 已掛載 run${runBodies}` : "",
     sourceBlock,
+    revokeDispatchGuard,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -942,7 +952,7 @@ async function handleJsonMode(opts: {
       turnId,
       idempotent: true,
     }),
-    buildContextBlock(authUserId, session, fromWeb, lean),
+    buildContextBlock(authUserId, session, fromWeb, lean, content),
     createConversation(authUserId, `strategy-session ${session.name}`, model.id, {
       hidden: true,
     }),
@@ -1252,9 +1262,26 @@ async function finalizeTurn(input: {
   const baseMeta = freshSession?.meta ?? input.session.meta;
   const allowIrreversible = input.fromWeb && userAuthorizedIrreversible(input.content);
   const ledgerStarted = Date.now();
+  const ledgerBefore = readLedger(baseMeta);
+  const suppressClearForRevokeDispatch =
+    input.fromWeb && detectUserIntentKind(input.content) === "revoke_dispatch";
+  // 方案 C：撤銷派送意圖擋 clear；方案 A：空路線圖 clear 由 applyLedgerTurn 抑制；此處留 log
+  const revokeClearGate = stripClearOpsOnRevokeDispatch(
+    suppressClearForRevokeDispatch,
+    parsedPack.parsed.ledgerOps,
+  );
+  if (revokeClearGate.suppressed) {
+    console.info("[strategy-ledger] clear_on_revoke_dispatch_suppressed", {
+      sessionId: input.sessionId,
+    });
+  }
+  const clearGate = stripClearOpsWhenLedgerEmpty(ledgerBefore.items.length, revokeClearGate.ops);
+  if (clearGate.suppressed) {
+    console.info("[strategy-ledger] clear_on_empty_suppressed", { sessionId: input.sessionId });
+  }
   const ledgerResult = skipLedger
     ? null
-    : applyLedgerTurn(readLedger(baseMeta), {
+    : applyLedgerTurn(ledgerBefore, {
         ledgerOps: parsedPack.parsed.ledgerOps,
         workPackage: parsedPack.parsed.workPackage,
         verdict: parsedPack.parsed.verdict,
@@ -1264,6 +1291,7 @@ async function finalizeTurn(input: {
         instructions,
         reportRequests,
         allowIrreversible,
+        suppressClearForRevokeDispatch,
       });
   hostDurations.writeLedgerMs = Math.max(0, Date.now() - ledgerStarted);
   const allowedInstructions = (ledgerResult?.allowedInstructions ?? []).filter(
@@ -1346,6 +1374,25 @@ async function finalizeTurn(input: {
     idx += 1;
   }
 
+  // 方案 B：宣稱與動作對齊稽核（只記 telemetry，不改 reply、不補動作、不擋回合）
+  const claimAudit = skipLedger
+    ? { mismatch: false, reasons: [] as string[] }
+    : flagClaimWithoutEffect(reply, {
+        ledgerOps: parsedPack.parsed.ledgerOps,
+        instructions: allowedInstructions,
+        verdict: parsedPack.parsed.verdict,
+      });
+  const ledgerEvents = [...(ledgerResult?.events ?? [])];
+  if (claimAudit.mismatch) {
+    for (const reason of claimAudit.reasons) {
+      ledgerEvents.push(`claim_audit_mismatch:${reason}`);
+    }
+    console.info("[strategy-ledger] claim_audit_mismatch", {
+      sessionId: input.sessionId,
+      reasons: claimAudit.reasons,
+    });
+  }
+
   const structured = {
     reply,
     phase: nextStatus,
@@ -1353,8 +1400,9 @@ async function finalizeTurn(input: {
     reportRequests: allowedReportRequests,
     heldInstructions: held,
     heldDispatchIds,
-    ledgerEvents: ledgerResult?.events ?? [],
+    ledgerEvents,
     ledgerEscalated: ledgerResult?.escalated ?? false,
+    claimAudit,
     openQuestions,
     canStartRun: nextStatus === "ready_to_run" || nextStatus === "ready_next_run",
     fPlan: skipLedger ? input.dossier.fPlan : nextDossier.fPlan,
@@ -1622,7 +1670,7 @@ async function handleStreamMode(opts: {
       let upstreamBase: ChatMessage[];
       const assembleStarted = Date.now();
       try {
-        const built = await buildContextBlock(authUserId, session, fromWeb, lean);
+        const built = await buildContextBlock(authUserId, session, fromWeb, lean, content);
         contextBlock = built.contextBlock;
         dossier = built.dossier;
         if (req.signal.aborted) {
