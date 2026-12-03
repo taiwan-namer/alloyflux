@@ -6,6 +6,7 @@ import {
   hmacSign,
   hmacVerify,
   isHashedApiKey,
+  listApiKeyHashLookupCandidates,
   randomToken,
   verifyPassword,
 } from "./crypto";
@@ -100,34 +101,29 @@ export async function findUserByEmail(
 
 export async function findUserByApiKey(apiKey: string): Promise<User | null> {
   if (!apiKey?.startsWith("sk_")) return null;
-  const hashed = hashApiKey(apiKey);
+  // 候選：目前密鑰雜湊＋（有界窗口內）前一密鑰雜湊；新建仍只寫目前密鑰
+  const hashCandidates = listApiKeyHashLookupCandidates(apiKey);
   const allowPlain = isPlaintextCompatEnabled();
   await ensureUserApiKeysSchema();
+
+  const keyParams = allowPlain ? [...hashCandidates, apiKey] : [...hashCandidates];
+  const keyPlaceholders = keyParams.map(() => "?").join(", ");
 
   // 優先：user_api_keys（雜湊；可選明文相容窗）；排除已撤銷
   const viaKeys = (await db()
     .prepare(
-      allowPlain
-        ? `SELECT u.* FROM user_api_keys k
+      `SELECT u.* FROM user_api_keys k
            JOIN users u ON u.id = k.user_id
            WHERE COALESCE(k.status, 'active') = 'active'
-             AND (k.api_key = ? OR k.api_key = ?)`
-        : `SELECT u.* FROM user_api_keys k
-           JOIN users u ON u.id = k.user_id
-           WHERE COALESCE(k.status, 'active') = 'active'
-             AND k.api_key = ?`,
+             AND k.api_key IN (${keyPlaceholders})`,
     )
-    .get(...(allowPlain ? [hashed, apiKey] : [hashed]))) as UserRow | undefined;
+    .get(...keyParams)) as UserRow | undefined;
   if (viaKeys) return rowToUser(viaKeys);
 
   // 相容：users.api_key（雜湊或明文窗）
   const row = (await db()
-    .prepare(
-      allowPlain
-        ? "SELECT * FROM users WHERE api_key = ? OR api_key = ?"
-        : "SELECT * FROM users WHERE api_key = ?",
-    )
-    .get(...(allowPlain ? [hashed, apiKey] : [hashed]))) as UserRow | undefined;
+    .prepare(`SELECT * FROM users WHERE api_key IN (${keyPlaceholders})`)
+    .get(...keyParams)) as UserRow | undefined;
   return row ? rowToUser(row) : null;
 }
 

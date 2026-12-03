@@ -12,6 +12,7 @@ import {
   isHashedApiKey,
   isPlaintextApiKey,
   randomToken,
+  type ApiKeyHmacConfig,
 } from "@/lib/crypto";
 
 export type UserApiKeyStatus = "active" | "revoked";
@@ -160,18 +161,25 @@ export type VerifyApiKeyResult =
   | { ok: true; userId: string; keyId: string }
   | { ok: false; reason: "invalid" | "revoked" | "not_found" };
 
-/** 驗證 Bearer；含撤銷／錯誤；可掃合成 store 全表 */
+/** 驗證 Bearer；含撤銷／錯誤；可掃合成 store 全表；可注入 HMAC 雙密設定／時鐘 */
 export async function verifyPresentedUserApiKey(
   store: UserApiKeyStore,
   presented: string,
-  opts?: { allowPlaintext?: boolean },
+  opts?: { allowPlaintext?: boolean; hmacConfig?: ApiKeyHmacConfig },
 ): Promise<VerifyApiKeyResult> {
   if (!presented?.startsWith("sk_")) return { ok: false, reason: "invalid" };
   const allowPlaintext = opts?.allowPlaintext ?? isPlaintextCompatEnabled();
   const records = await store.listAll();
   let sawRevoked = false;
   for (const r of records) {
-    if (!apiKeyMaterialMatches(presented, r.secretMaterial, { allowPlaintext })) continue;
+    if (
+      !apiKeyMaterialMatches(presented, r.secretMaterial, {
+        allowPlaintext,
+        hmacConfig: opts?.hmacConfig,
+      })
+    ) {
+      continue;
+    }
     if (r.status === "revoked") {
       sawRevoked = true;
       continue;
