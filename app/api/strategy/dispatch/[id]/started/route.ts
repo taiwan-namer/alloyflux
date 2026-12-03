@@ -17,31 +17,37 @@ export async function handleDispatchStartedPost(
   ctx: { params: Promise<{ id: string }> },
   deps: DispatchStartedDeps = {},
 ): Promise<Response> {
-  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
-  const proxied = await proxy(req);
-  if (proxied) return proxied;
-  const authenticate = deps.authenticate ?? authenticateStrategyActor;
-  const auth = await authenticate(req);
-  if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
-  const { id } = await ctx.params;
-  const body = (await req.json().catch(() => ({}))) as { phase?: unknown };
-  const phase = body.phase === "executing" ? "executing" : "started";
-  const mark = deps.markDispatchStarted ?? markDispatchStarted;
-  const result = await mark(auth.user.id, id, phase);
-  if (!result.ok) return Response.json({ error: "Not found or not dispatched" }, { status: 404 });
-  return Response.json({
-    ok: true,
-    sessionId: result.sessionId,
-    changed: result.changed ?? false,
-    phase,
-    authorized: result.authorized ?? true,
-    spawn: result.spawn ?? true,
-    code: result.code ?? "OK",
-    note: result.note ?? null,
-    pathBinding: result.pathBinding ?? null,
-    serverStartedAt: result.serverStartedAt ?? null,
-    currentSettingsVersion: result.currentSettingsVersion ?? null,
-  });
+  try {
+    const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+    const proxied = await proxy(req);
+    if (proxied) return proxied;
+    const authenticate = deps.authenticate ?? authenticateStrategyActor;
+    const auth = await authenticate(req);
+    if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
+    const { id } = await ctx.params;
+    const body = (await req.json().catch(() => ({}))) as { phase?: unknown };
+    const phase = body.phase === "executing" ? "executing" : "started";
+    const mark = deps.markDispatchStarted ?? markDispatchStarted;
+    const result = await mark(auth.user.id, id, phase);
+    if (!result.ok) return Response.json({ error: "Not found or not dispatched" }, { status: 404 });
+    return Response.json({
+      ok: true,
+      sessionId: result.sessionId,
+      changed: result.changed ?? false,
+      phase,
+      authorized: result.authorized ?? true,
+      spawn: result.spawn ?? true,
+      code: result.code ?? "OK",
+      note: result.note ?? null,
+      pathBinding: result.pathBinding ?? null,
+      serverStartedAt: result.serverStartedAt ?? null,
+      currentSettingsVersion: result.currentSettingsVersion ?? null,
+    });
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    console.error("[dispatch/started]", message);
+    return Response.json({ error: message.slice(0, 300) }, { status: 500 });
+  }
 }
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {

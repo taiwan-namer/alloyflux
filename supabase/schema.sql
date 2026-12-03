@@ -372,8 +372,14 @@ CREATE TABLE IF NOT EXISTS strategy_dispatch_items (
   note TEXT NOT NULL DEFAULT '',
   created_at BIGINT NOT NULL,
   dispatched_at BIGINT,
-  done_at BIGINT
+  done_at BIGINT,
+  started_at BIGINT,
+  executing_at BIGINT,
+  reported_at BIGINT
 );
+ALTER TABLE strategy_dispatch_items ADD COLUMN IF NOT EXISTS started_at BIGINT;
+ALTER TABLE strategy_dispatch_items ADD COLUMN IF NOT EXISTS executing_at BIGINT;
+ALTER TABLE strategy_dispatch_items ADD COLUMN IF NOT EXISTS reported_at BIGINT;
 CREATE INDEX IF NOT EXISTS idx_strategy_dispatch_session
   ON strategy_dispatch_items(session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_strategy_dispatch_user_status

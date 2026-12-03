@@ -17,25 +17,31 @@ export async function handleDispatchDonePost(
   ctx: { params: Promise<{ id: string }> },
   deps: DispatchDoneDeps = {},
 ): Promise<Response> {
-  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
-  const proxied = await proxy(req);
-  if (proxied) return proxied;
-  const authenticate = deps.authenticate ?? authenticateStrategyActor;
-  const auth = await authenticate(req);
-  if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
-  const { id } = await ctx.params;
-  const body = (await req.json().catch(() => ({}))) as { note?: unknown };
-  const mark = deps.markDispatchDone ?? markDispatchDone;
-  const result = await mark(auth.user.id, id, typeof body.note === "string" ? body.note : "");
-  if (!result.ok) return Response.json({ error: "Not found or not dispatched" }, { status: 404 });
-  return Response.json({
-    ok: true,
-    sessionId: result.sessionId,
-    pauseState: result.pauseState,
-    affectsCurrentPackage: Boolean(result.affectsCurrentPackage),
-    triggers: result.triggers ?? 0,
-    affinityReason: result.affinityReason ?? null,
-  });
+  try {
+    const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+    const proxied = await proxy(req);
+    if (proxied) return proxied;
+    const authenticate = deps.authenticate ?? authenticateStrategyActor;
+    const auth = await authenticate(req);
+    if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
+    const { id } = await ctx.params;
+    const body = (await req.json().catch(() => ({}))) as { note?: unknown };
+    const mark = deps.markDispatchDone ?? markDispatchDone;
+    const result = await mark(auth.user.id, id, typeof body.note === "string" ? body.note : "");
+    if (!result.ok) return Response.json({ error: "Not found or not dispatched" }, { status: 404 });
+    return Response.json({
+      ok: true,
+      sessionId: result.sessionId,
+      pauseState: result.pauseState,
+      affectsCurrentPackage: Boolean(result.affectsCurrentPackage),
+      triggers: result.triggers ?? 0,
+      affinityReason: result.affinityReason ?? null,
+    });
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    console.error("[dispatch/done]", message);
+    return Response.json({ error: message.slice(0, 300) }, { status: 500 });
+  }
 }
 
 export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {

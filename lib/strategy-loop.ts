@@ -693,20 +693,25 @@ function ensureTables(): Promise<void> {
   return tablesReady;
 }
 
-async function prepareTables(): Promise<void> {
-  // 熱路徑：單一唯讀 probe 確認所有必要表與最新欄位存在（0 個 ALTER TABLE / 0 個鎖表 / 不塞爆 max:1 連線）
-  try {
-    await db()
-      .prepare(
-        `SELECT
+/**
+ * 熱路徑 schema probe：缺任一欄位就讓 prepareTables 走 createTables／ALTER。
+ * 必須含 B2 派送遙測欄（started_at／executing_at／reported_at），否則 claim／done 會 500。
+ */
+export const STRATEGY_SCHEMA_PROBE_SQL = `SELECT
            (SELECT deleted_at FROM strategy_sessions LIMIT 1) AS _a,
            (SELECT turn_lock FROM strategy_sessions LIMIT 1) AS _b,
            (SELECT turn_id FROM strategy_session_messages LIMIT 1) AS _c,
            (SELECT id FROM strategy_templates LIMIT 1) AS _d,
            (SELECT id FROM strategy_dispatch_items LIMIT 1) AS _e,
-           (SELECT id FROM strategy_workspaces LIMIT 1) AS _f`,
-      )
-      .get();
+           (SELECT started_at FROM strategy_dispatch_items LIMIT 1) AS _e_started,
+           (SELECT executing_at FROM strategy_dispatch_items LIMIT 1) AS _e_executing,
+           (SELECT reported_at FROM strategy_dispatch_items LIMIT 1) AS _e_reported,
+           (SELECT id FROM strategy_workspaces LIMIT 1) AS _f`;
+
+async function prepareTables(): Promise<void> {
+  // 熱路徑：單一唯讀 probe 確認所有必要表與最新欄位存在（0 個 ALTER TABLE / 0 個鎖表 / 不塞爆 max:1 連線）
+  try {
+    await db().prepare(STRATEGY_SCHEMA_PROBE_SQL).get();
     schemaMigrated = true;
     return;
   } catch {
@@ -820,7 +825,10 @@ async function createTables(): Promise<void> {
       note TEXT NOT NULL DEFAULT '',
       created_at BIGINT NOT NULL,
       dispatched_at BIGINT,
-      done_at BIGINT
+      done_at BIGINT,
+      started_at BIGINT,
+      executing_at BIGINT,
+      reported_at BIGINT
     )`,
     `CREATE TABLE IF NOT EXISTS strategy_templates (
       id TEXT PRIMARY KEY,
