@@ -1782,6 +1782,48 @@ export async function sweepStaleDispatched(
   return r.changes ?? 0;
 }
 
+/**
+ * 收掉「平台調閱／不新增 Cursor」這類不應存在的 dispatched，
+ * 避免驗收鏈空等數小時才靠 stale auto-close。
+ */
+export async function closeNoOpDispatched(userId: string, sessionId: string): Promise<number> {
+  await ensureTables();
+  const { isNoOpDispatchInstruction } = await import("./strategy-dispatch-filter");
+  const rows = (await db()
+    .prepare(
+      `SELECT id, instruction_json FROM strategy_dispatch_items
+       WHERE user_id = ? AND session_id = ? AND status = 'dispatched'`,
+    )
+    .all(userId, sessionId)) as { id: string; instruction_json: string }[];
+  const ids = rows
+    .filter((row) => {
+      try {
+        return isNoOpDispatchInstruction(JSON.parse(row.instruction_json));
+      } catch {
+        return isNoOpDispatchInstruction(row.instruction_json);
+      }
+    })
+    .map((row) => row.id);
+  if (!ids.length) return 0;
+  const ts = nowMs();
+  const tag = "noop platform-read auto-close";
+  const placeholders = ids.map(() => "?").join(", ");
+  const r = await db()
+    .prepare(
+      `UPDATE strategy_dispatch_items
+       SET status = 'done',
+           done_at = ?,
+           note = CASE
+             WHEN COALESCE(note, '') = '' THEN ?
+             ELSE LEFT(note || ' | ' || ?, 2000)
+           END
+       WHERE user_id = ? AND session_id = ? AND status = 'dispatched'
+         AND id IN (${placeholders})`,
+    )
+    .run(ts, tag, tag, userId, sessionId, ...ids);
+  return r.changes ?? 0;
+}
+
 export async function addDispatchItems(input: {
   userId: string;
   sessionId: string;
@@ -1820,6 +1862,7 @@ export async function addDispatchItems(input: {
 export async function listSessionDispatch(userId: string, sessionId: string, limit = 50) {
   await ensureTables();
   await sweepStaleDispatched(userId, sessionId).catch(() => 0);
+  await closeNoOpDispatched(userId, sessionId).catch(() => 0);
   const rows = (await db()
     .prepare(
       `SELECT * FROM strategy_dispatch_items WHERE user_id = ? AND session_id = ?
@@ -1835,6 +1878,21 @@ export async function listDispatchByStatus(
   opts: { sessionId?: string; workspaceId?: string; limit?: number; since?: number; latest?: boolean } = {},
 ) {
   await ensureTables();
+  if (status === "dispatched") {
+    if (opts.sessionId) await closeNoOpDispatched(userId, opts.sessionId).catch(() => 0);
+    else {
+      // 掃描使用者目前 dispatched，清掉平台自讀幽靈單
+      const open = (await db()
+        .prepare(
+          `SELECT DISTINCT session_id FROM strategy_dispatch_items
+           WHERE user_id = ? AND status = 'dispatched' LIMIT 50`,
+        )
+        .all(userId)) as { session_id: string }[];
+      for (const row of open) {
+        await closeNoOpDispatched(userId, row.session_id).catch(() => 0);
+      }
+    }
+  }
   const where = ["d.user_id = ?", "d.status = ?"];
   const params: unknown[] = [userId, status];
   if (opts.sessionId) {

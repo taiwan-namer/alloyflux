@@ -29,6 +29,7 @@ import {
   refreshTurnLock,
   releaseTurnLock,
   addDispatchItems,
+  closeNoOpDispatched,
   addSessionMessage,
   buildReportInjection,
   buildWorkspaceBrief,
@@ -72,6 +73,13 @@ import {
   userAuthorizedIrreversible,
   type HeldInstruction,
 } from "@/lib/strategy-ledger";
+import {
+  dispatchInstructionText,
+  extractReportFocusIdsFromText,
+  isNoOpDispatchInstruction,
+  isPlatformSelfReadInstruction,
+  mergeReportFocusIds,
+} from "@/lib/strategy-dispatch-filter";
 import { randomUUID } from "crypto";
 
 export const dynamic = "force-dynamic";
@@ -107,22 +115,6 @@ function readRoomQueryResults(meta: Record<string, unknown>): RoomQueryResult[] 
   );
 }
 
-/** 過濾主導在「僅彙總／達上限不派工」時誤填入 instructions 的無效說明句，避免汙染待派送清單 */
-function isNoOpDispatchInstruction(item: unknown): boolean {
-  const raw =
-    typeof item === "string"
-      ? item.trim()
-      : item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string"
-        ? String((item as { text: string }).text).trim()
-        : "";
-  if (!raw) return true;
-  if (raw.length > 140) return false;
-  if (/(?:^|\s)(?:npm|pnpm|yarn|node|npx|vitest|git|mkdir|cd|powershell|python)\b/i.test(raw)) return false;
-  return /(?:無新增|不新增|沒有新增|無需新增|暫無新增|暫不新增|不再新增|不再自動)(?:任何)?(?:自動)?(?:派工|派送|工作包|執行命令|指令|任務)|僅(?:向發起人)?(?:彙總|總結)[^。]*[，,、]?(?:不|無)(?:再)?(?:自動)?(?:派工|新增)|^(?:無|無指令|無需派工|none|n\/a)[。.\s]*$/i.test(
-    raw,
-  );
-}
-
 function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
   const raw = typeof meta?.runnerExecutor === "string" ? meta.runnerExecutor : "cursor";
   const map: Record<string, string> = {
@@ -138,7 +130,8 @@ function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
 function limitsBlock(execLabel = "Cursor"): string {
   return `## 資料量限制（很重要）
 - 平台每回合只看得到：主線帳本、dossier（≤${L.dossierMaxChars} 字）、你上一回合之後新上傳的報告正文（同系列 _p1/_p2 自動合併，合計 ≤${L.reportsInjectMaxChars} 字）、最近幾則對話。
-- 舊報告只有索引；需要再看時在 JSON 填 "reportFocus": ["srep_…"]（最多 ${L.reportFocusMax} 份），下一回合注入正文。
+- 舊報告只有索引；需要再看時**只能**在 JSON 填 "reportFocus": ["srep_…"]（最多 ${L.reportFocusMax} 份），下一回合注入正文。
+- 禁止把「平台調閱／平台讀報告／不新增 Cursor 本機工作」寫進交付命令或 instructions——那會變成無人收尾的假派工，會議會卡住。要重讀就填 reportFocus，同回合照常驗收或派下一包。
 - ${execLabel} 單則訊息 ≤${L.messageMaxChars} 字；單份報告 ≤${L.reportMaxChars} 字。
 - 不要要求貼原始 K 線／完整 fills／decision_trace；只要本機彙總。
 - 重要結論寫進 memoryUpdates；summary ≤${L.summaryMaxChars} 字；roomQueries 每回合最多 ${L.roomQueriesPerTurn} 個。`;
@@ -924,7 +917,7 @@ async function handleJsonMode(opts: {
 
   const jsonRaw = tail.getJsonRaw();
   const stalledWithoutJson = Boolean(cutoff) && !extractJsonObject(jsonRaw || answer);
-  const structured = await finalizeTurn({
+  let structured = await finalizeTurn({
     authUserId,
     session,
     sessionId,
@@ -942,8 +935,166 @@ async function handleJsonMode(opts: {
     completionStatus: stalledWithoutJson ? "degraded" : "ok",
   });
 
+  if (structured.platformReportContinuation && !req.signal.aborted && !stalledWithoutJson) {
+    structured =
+      (await continueAfterPlatformReportFocus({
+        req,
+        authUserId,
+        sessionId,
+        template,
+        members,
+        lean,
+        fromWeb,
+        leadModelId: model.id,
+        reportIds: structured.reportFocus ?? [],
+      })) ?? structured;
+  }
+
   const updated = await getStrategySession(authUserId, sessionId);
   return Response.json({ session: updated, assistant: structured, dossier: structured.nextDossier, limits: L });
+}
+
+/** 主持人誤開「平台調閱」假派工時：同請求注入 reportFocus 後立刻再跑一回合驗收／派下一包 */
+async function continueAfterPlatformReportFocus(opts: {
+  req: Request;
+  authUserId: string;
+  sessionId: string;
+  template: StrategyTemplate;
+  members: SessionMember[];
+  lean: boolean;
+  fromWeb: boolean;
+  leadModelId: string;
+  reportIds: string[];
+}) {
+  const {
+    req,
+    authUserId,
+    sessionId,
+    template,
+    members,
+    lean,
+    fromWeb,
+    leadModelId,
+    reportIds,
+  } = opts;
+  const session = await getStrategySession(authUserId, sessionId);
+  if (!session) return null;
+  const lead = members.find((m) => m.role === "lead") ?? members[0]!;
+  const model = findModel(leadModelId) || findModel(lead.modelId) || findModel("gemini-4-neon-low");
+  if (!model) return null;
+
+  const focusNote = reportIds.length ? reportIds.join("、") : "指名報告";
+  const content =
+    `[平台] 已依 reportFocus 注入報告正文（${focusNote}）。請依正文完成驗收判定；若通過且有下一項，直接給可執行交付命令與 instructions，禁止再寫「平台調閱／不新增 Cursor」。`;
+  const startedAt = Date.now();
+  const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const { contextBlock, dossier } = await buildContextBlock(authUserId, session, fromWeb, lean);
+  await addSessionMessage({
+    sessionId,
+    userId: authUserId,
+    role: "user",
+    content,
+    structured: { source: "platform", turnId, turnType: "report", kind: "platform_report_focus" },
+    createdAt: startedAt,
+    turnId,
+    idempotent: true,
+  });
+
+  const convId = await createConversation(authUserId, `strategy-session ${session.name}`, model.id, {
+    hidden: true,
+  });
+  await addUserMessage(convId, content, model.id);
+  const upstream = await buildUpstream(
+    authUserId,
+    sessionId,
+    contextBlock,
+    content,
+    true,
+    readLedger(session.meta).lastHostTurn?.at ?? 0,
+    lean,
+  );
+
+  let answer = "";
+  let doneEv: DoneBill | null = null;
+  const tail = new StrategyJsonTailBuffer(STRATEGY_STATE_DELIMITER);
+  const upstreamAbort = new AbortController();
+  const relayClientAbort = () => upstreamAbort.abort();
+  if (req.signal.aborted) upstreamAbort.abort();
+  else req.signal.addEventListener("abort", relayClientAbort, { once: true });
+  try {
+    for await (const ev of routeChat(
+      model,
+      upstream,
+      authUserId,
+      upstreamAbort.signal,
+      undefined,
+      jsonOnlySystem(template, lean, getExecutorLabel(session.meta)),
+      undefined,
+      { researchQuery: "", cacheAffinityId: sessionId },
+    )) {
+      if (ev.type === "text") {
+        answer += ev.text;
+        tail.push(ev.text);
+        if (tail.getMode() === "after_delim" && extractJsonObject(tail.getJsonRaw())) {
+          upstreamAbort.abort();
+          break;
+        }
+      }
+      if (ev.type === "done") {
+        doneEv = {
+          usage: ev.usage,
+          officialCostPoints: ev.officialCostPoints,
+          chargedPoints: ev.chargedPoints,
+          sourceId: ev.sourceId,
+          jobId: ev.jobId,
+        };
+      }
+    }
+  } catch (e) {
+    if (!(isAbortError(e) || req.signal.aborted)) {
+      console.warn(
+        "[strategy] platform reportFocus continuation failed",
+        e instanceof Error ? e.message : e,
+      );
+      return null;
+    }
+  } finally {
+    req.signal.removeEventListener("abort", relayClientAbort);
+  }
+
+  if (doneEv) {
+    await settleAssistantMessage({
+      userId: authUserId,
+      conversationId: convId,
+      content: answer,
+      model: model.id,
+      sourceId: doneEv.sourceId,
+      inputTokens: doneEv.usage.inputTokens,
+      cachedInputTokens: doneEv.usage.cachedInputTokens,
+      outputTokens: doneEv.usage.outputTokens,
+      officialCostPoints: doneEv.officialCostPoints,
+      chargedPoints: doneEv.chargedPoints,
+      jobId: doneEv.jobId,
+    });
+  }
+
+  return finalizeTurn({
+    authUserId,
+    session,
+    sessionId,
+    dossier,
+    contextChars: contextBlock.length,
+    answer: tail.getJsonRaw() || answer,
+    leadModelId: model.id,
+    writeUser: false,
+    content,
+    fromWeb,
+    advisorTexts: [],
+    visibleText: tail.getVisibleText() || answer,
+    turnId,
+    skipPlatformReportContinuation: true,
+    completionStatus: "ok",
+  });
 }
 
 async function finalizeTurn(input: {
@@ -960,6 +1111,8 @@ async function finalizeTurn(input: {
   advisorTexts: { member: SessionMember; text: string }[];
   baseTs?: number;
   skipMemoryAndDispatch?: boolean;
+  /** 已在同請求做過平台報告續跑，避免無限迴圈 */
+  skipPlatformReportContinuation?: boolean;
   /** stream 分隔線前可見正文；優先於 JSON reply 落庫 */
   visibleText?: string;
   turnId?: string | null;
@@ -1014,14 +1167,27 @@ async function finalizeTurn(input: {
         reportRequests,
         allowIrreversible,
       });
-  const allowedInstructions = (ledgerResult?.allowedInstructions ?? []).filter(
-    (item) => !isNoOpDispatchInstruction(item),
-  );
+  const rawAllowed = ledgerResult?.allowedInstructions ?? [];
+  const platformReadFocus = rawAllowed
+    .filter((item) => isPlatformSelfReadInstruction(item))
+    .flatMap((item) => extractReportFocusIdsFromText(dispatchInstructionText(item)));
+  const allowedInstructions = rawAllowed.filter((item) => !isNoOpDispatchInstruction(item));
   const allowedReportRequests = ledgerResult?.allowedReportRequests ?? [];
   const held: HeldInstruction[] = (ledgerResult?.held ?? []).filter(
     (h) => !isNoOpDispatchInstruction(h.text),
   );
   const toDispatch = [...allowedInstructions, ...allowedReportRequests];
+  const mergedReportFocus = mergeReportFocusIds(
+    readReportFocus({ reportFocus: parsedPack.parsed.reportFocus }),
+    platformReadFocus,
+    extractReportFocusIdsFromText(reply),
+  );
+  const filteredPlatformReadOnly =
+    !skipLedger &&
+    rawAllowed.length > 0 &&
+    allowedInstructions.length === 0 &&
+    allowedReportRequests.length === 0 &&
+    rawAllowed.every((item) => isNoOpDispatchInstruction(item));
   const autopilotEnabled = Boolean(baseMeta?.autopilot);
   const prevAutopilotStreak = Number(baseMeta?.autopilotStreak || 0);
   const autopilotHitCap = !input.fromWeb && autopilotEnabled && prevAutopilotStreak >= AUTOPILOT_MAX_STREAK;
@@ -1036,6 +1202,11 @@ async function finalizeTurn(input: {
     !autopilotHitCap &&
     (freshSession?.pauseState ?? "none") === "none" &&
     Boolean(freshSession?.autoDispatch);
+
+  // 先清掉歷史幽靈派工，再寫入本回合真派工
+  if (!skipLedger) {
+    await closeNoOpDispatched(input.authUserId, input.sessionId).catch(() => 0);
+  }
 
   const dispatchIds = toDispatch.length
     ? await addDispatchItems({
@@ -1087,6 +1258,11 @@ async function finalizeTurn(input: {
     idx += 1;
   }
 
+  const platformReportContinuation =
+    !input.skipPlatformReportContinuation &&
+    filteredPlatformReadOnly &&
+    mergedReportFocus.length > 0;
+
   const structured = {
     reply,
     phase: nextStatus,
@@ -1112,6 +1288,8 @@ async function finalizeTurn(input: {
     nextDossier: skipLedger ? input.dossier : nextDossier,
     completionStatus,
     turnId: input.turnId ?? undefined,
+    platformReportContinuation,
+    reportFocus: mergedReportFocus,
   };
 
   await addSessionMessage({
@@ -1134,7 +1312,7 @@ async function finalizeTurn(input: {
       ...baseMeta,
       dossier: nextDossier,
       roomQueryResults: nextQueryResults,
-      reportFocus: readReportFocus({ reportFocus: parsedPack.parsed.reportFocus }),
+      reportFocus: mergedReportFocus,
       autopilotStreak: nextAutopilotStreak,
       ...(ledgerResult ? { ledger: ledgerResult.ledger } : {}),
     };
@@ -1856,7 +2034,7 @@ async function handleStreamMode(opts: {
           });
         }
 
-        const structured = await finalizeTurn({
+        let structured = await finalizeTurn({
           authUserId,
           session,
           sessionId,
@@ -1874,6 +2052,30 @@ async function handleStreamMode(opts: {
           turnId,
           completionStatus: softTimeout || (visibleStall && skipMemory) ? "degraded" : "ok",
         });
+
+        if (structured.platformReportContinuation && !skipMemory && !req.signal.aborted) {
+          send({
+            type: "notice",
+            message: "平台已注入指名報告正文，續跑驗收（不派假 Cursor 工作）",
+          });
+          const cont = await continueAfterPlatformReportFocus({
+            req,
+            authUserId,
+            sessionId,
+            template,
+            members,
+            lean,
+            fromWeb,
+            leadModelId: leadModel.id,
+            reportIds: structured.reportFocus ?? [],
+          });
+          if (cont) {
+            structured = cont;
+            if (cont.reply?.trim()) {
+              send({ type: "text", text: cont.reply, modelId: leadModel.id, role: "lead" });
+            }
+          }
+        }
 
         send({
           type: "done",
