@@ -1111,6 +1111,106 @@ a {
   cursor: not-allowed;
 }
 
+.strategy-decision-sheet {
+  flex-shrink: 0;
+  margin: 0 12px 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--panel) 92%, var(--accent, #2563eb) 8%);
+  box-shadow: 0 -6px 24px color-mix(in srgb, #000 8%, transparent);
+}
+
+.strategy-decision-sheet-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.strategy-decision-sheet-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.strategy-decision-sheet-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.strategy-decision-sheet-dismiss {
+  flex-shrink: 0;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.strategy-decision-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.strategy-decision-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.strategy-decision-option:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 45%, var(--border));
+}
+
+.strategy-decision-option.is-other.is-active,
+.strategy-decision-option:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent, #2563eb) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.strategy-decision-option:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.strategy-decision-option-letter {
+  flex: 0 0 auto;
+  min-width: 1.5rem;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent, #2563eb);
+}
+
+.strategy-decision-option-text {
+  flex: 1 1 auto;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.strategy-decision-other {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.strategy-decision-other textarea {
+  width: 100%;
+  resize: none;
+  min-height: 72px;
+  max-height: 180px;
+}
+
 .strategy-stop-btn {
   background: #b91c1c;
   color: #fff;

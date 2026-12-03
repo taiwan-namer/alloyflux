@@ -653,13 +653,21 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const serverTemplateRaw = detail.session.templateId ?? null;
   const activeTemplateId = displayTemplateId(templateDraft, serverTemplateRaw, fallbackTemplateId);
   const activeTemplate = templates.find((t) => t.id === activeTemplateId) ?? templates[0];
-  const quickChips = useMemo(() => {
-    const fromHost = normalizeSuggestedAsks(detail.session.suggestedAsks);
-    if (fromHost.length) return fromHost;
+  const hostAsks = useMemo(
+    () => normalizeSuggestedAsks(detail.session.suggestedAsks),
+    [detail.session.suggestedAsks],
+  );
+  const hostAsksFingerprint = useMemo(() => hostAsks.join("\n"), [hostAsks]);
+  const fallbackChips = useMemo(() => {
+    if (hostAsks.length) return [];
     const fromSummary = asksFromSummary(detail.session.summary || "");
     if (fromSummary.length) return fromSummary;
     return activeTemplate?.quickPrompts ?? [];
-  }, [detail.session.suggestedAsks, detail.session.summary, activeTemplate?.quickPrompts]);
+  }, [hostAsks.length, detail.session.summary, activeTemplate?.quickPrompts]);
+  const [decisionOpen, setDecisionOpen] = useState(false);
+  const [decisionOtherMode, setDecisionOtherMode] = useState(false);
+  const [decisionOtherText, setDecisionOtherText] = useState("");
+  const dismissedAsksFpRef = useRef("");
 
   streamingRef.current = streaming;
   const generatingRef = useRef(false);
@@ -1565,23 +1573,56 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     setOutbound(outboundRef.current);
   }
 
-  function submit(e?: FormEvent) {
-    e?.preventDefault();
-    const text = draft.trim();
-    if (!text || detail.session.status === "closed") return;
+  function closeDecisionSheet(markDismissed: boolean) {
+    if (markDismissed && hostAsksFingerprint) {
+      dismissedAsksFpRef.current = hostAsksFingerprint;
+    }
+    setDecisionOpen(false);
+    setDecisionOtherMode(false);
+    setDecisionOtherText("");
+  }
+
+  function sendOrQueue(text: string) {
+    const trimmed = text.trim();
+    if (!trimmed || detail.session.status === "closed") return;
     onDraftChange("");
+    closeDecisionSheet(true);
     if (generatingRef.current || outboundRef.current.length > 0) {
-      queueOutbound(text);
+      queueOutbound(trimmed);
       return;
     }
-    void sendStream(text);
+    void sendStream(trimmed);
+  }
+
+  function submit(e?: FormEvent) {
+    e?.preventDefault();
+    sendOrQueue(draft);
   }
 
   useEffect(() => {
     outboundRef.current = [];
     setOutbound([]);
     setApplyingTail(false);
+    dismissedAsksFpRef.current = "";
+    setDecisionOpen(false);
+    setDecisionOtherMode(false);
+    setDecisionOtherText("");
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!hostAsksFingerprint) {
+      setDecisionOpen(false);
+      setDecisionOtherMode(false);
+      setDecisionOtherText("");
+      return;
+    }
+    if (detail.session.status === "closed") return;
+    if (streaming) return;
+    if (hostAsksFingerprint === dismissedAsksFpRef.current) return;
+    setDecisionOpen(true);
+    setDecisionOtherMode(false);
+    setDecisionOtherText("");
+  }, [hostAsksFingerprint, streaming, detail.session.status]);
 
   useEffect(() => {
     if (generating || committing || !outboundRef.current.length) return;
@@ -1596,6 +1637,13 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       submit();
+    }
+  }
+
+  function onDecisionOtherKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      sendOrQueue(decisionOtherText);
     }
   }
 
@@ -2558,10 +2606,122 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             </div>
           ) : null}
 
-          {quickChips.length ? (
+          {hostAsks.length && decisionOpen ? (
+            <div
+              className="strategy-decision-sheet"
+              role="dialog"
+              aria-label="輪到你回覆"
+              aria-modal="false"
+            >
+              <div className="strategy-decision-sheet-head">
+                <div>
+                  <div className="strategy-decision-sheet-title">輪到你回覆</div>
+                  <div className="strategy-decision-sheet-sub">點選項即可送出；或選「其他」自行輸入</div>
+                </div>
+                <button
+                  type="button"
+                  className="ghost strategy-decision-sheet-dismiss"
+                  disabled={detail.session.status === "closed"}
+                  onClick={() => closeDecisionSheet(true)}
+                >
+                  稍後再說
+                </button>
+              </div>
+              <div className="strategy-decision-options" role="list">
+                {hostAsks.map((ask, i) => {
+                  const letter = String.fromCharCode(65 + i);
+                  return (
+                    <button
+                      key={ask}
+                      type="button"
+                      role="listitem"
+                      className="strategy-decision-option"
+                      disabled={detail.session.status === "closed"}
+                      title={ask}
+                      onClick={() => sendOrQueue(ask)}
+                    >
+                      <span className="strategy-decision-option-letter">{letter}</span>
+                      <span className="strategy-decision-option-text">{ask}</span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  className={`strategy-decision-option is-other${decisionOtherMode ? " is-active" : ""}`}
+                  disabled={detail.session.status === "closed"}
+                  onClick={() => setDecisionOtherMode((v) => !v)}
+                >
+                  <span className="strategy-decision-option-letter">⋯</span>
+                  <span className="strategy-decision-option-text">其他（自己輸入）</span>
+                </button>
+              </div>
+              {decisionOtherMode ? (
+                <div className="strategy-decision-other">
+                  <textarea
+                    value={decisionOtherText}
+                    maxLength={8000}
+                    rows={3}
+                    disabled={detail.session.status === "closed"}
+                    placeholder="輸入你的回覆（Enter 送出，Shift+Enter 換行）"
+                    onChange={(e) => setDecisionOtherText(e.target.value)}
+                    onKeyDown={onDecisionOtherKeyDown}
+                    autoFocus
+                  />
+                  <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={!decisionOtherText.trim() || detail.session.status === "closed"}
+                      onClick={() => sendOrQueue(decisionOtherText)}
+                    >
+                      {generating ? "排隊送出" : "送出"}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {hostAsks.length && !decisionOpen ? (
+            <div className="strategy-quick-chips" aria-label="主持人建議回覆">
+              {hostAsks.map((p, i) => (
+                <button
+                  key={p}
+                  type="button"
+                  className="strategy-chip"
+                  title={p}
+                  disabled={detail.session.status === "closed"}
+                  onClick={() => sendOrQueue(p)}
+                >
+                  {String.fromCharCode(65 + i)}. {p}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="strategy-chip"
+                disabled={detail.session.status === "closed"}
+                onClick={() => {
+                  dismissedAsksFpRef.current = "";
+                  setDecisionOpen(true);
+                  setDecisionOtherMode(true);
+                }}
+              >
+                其他…
+              </button>
+            </div>
+          ) : null}
+
+          {!hostAsks.length && fallbackChips.length ? (
             <div className="strategy-quick-chips" aria-label="依摘要的快捷問句">
-              {quickChips.map((p) => (
-                <button key={p} type="button" className="strategy-chip" title={p} disabled={streaming} onClick={() => applyChip(p)}>
+              {fallbackChips.map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  className="strategy-chip"
+                  title={p}
+                  disabled={streaming}
+                  onClick={() => applyChip(p)}
+                >
                   {p}
                 </button>
               ))}
