@@ -40,7 +40,11 @@ import {
 import SafeLightMarkdown from "@/components/SafeLightMarkdown";
 import { createRoomAdaptiveDripDriver } from "@/lib/adaptive-drip";
 import { previewUserText, shouldCollapseUserText } from "@/lib/user-message-display";
-import { asksFromSummary, normalizeSuggestedAsks } from "@/lib/strategy-suggested-asks";
+import {
+  asksFromSummary,
+  extractDecisionAsksFromReply,
+  normalizeSuggestedAsks,
+} from "@/lib/strategy-suggested-asks";
 import {
   REPORT_FOCUS_MAX,
   applyStickyScroll,
@@ -653,10 +657,26 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const serverTemplateRaw = detail.session.templateId ?? null;
   const activeTemplateId = displayTemplateId(templateDraft, serverTemplateRaw, fallbackTemplateId);
   const activeTemplate = templates.find((t) => t.id === activeTemplateId) ?? templates[0];
-  const hostAsks = useMemo(
-    () => normalizeSuggestedAsks(detail.session.suggestedAsks),
-    [detail.session.suggestedAsks],
-  );
+  const latestLeadText = useMemo(() => {
+    for (let i = streamBubbles.length - 1; i >= 0; i -= 1) {
+      const b = streamBubbles[i];
+      if (b?.role === "lead" && b.content?.trim()) return b.content;
+    }
+    for (let i = detail.messages.length - 1; i >= 0; i -= 1) {
+      const m = detail.messages[i];
+      if (!m) continue;
+      if (m.speakerRole === "lead" || (m.role === "assistant" && !m.speakerRole)) {
+        return m.content || "";
+      }
+    }
+    return "";
+  }, [streamBubbles, detail.messages]);
+  const hostAsks = useMemo(() => {
+    // 判定正文的 A／B／C 優先於可能過期的 meta.suggestedAsks
+    const fromReply = extractDecisionAsksFromReply(latestLeadText);
+    if (fromReply.length) return fromReply;
+    return normalizeSuggestedAsks(detail.session.suggestedAsks);
+  }, [latestLeadText, detail.session.suggestedAsks]);
   const hostAsksFingerprint = useMemo(() => hostAsks.join("\n"), [hostAsks]);
   const fallbackChips = useMemo(() => {
     if (hostAsks.length) return [];

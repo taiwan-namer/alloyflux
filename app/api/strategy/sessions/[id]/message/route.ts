@@ -72,7 +72,7 @@ import {
   type StrategySession,
   type StrategySessionStatus,
 } from "@/lib/strategy-loop";
-import { normalizeSuggestedAsks } from "@/lib/strategy-suggested-asks";
+import { resolveSuggestedAsks } from "@/lib/strategy-suggested-asks";
 import {
   applyLedgerTurn,
   fillInstructionsFromDelivery,
@@ -580,7 +580,7 @@ function parseAssistantStructured(
   const nextDossier = mergeDossier(dossier, parsed.memoryUpdates);
   const rawSummary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
   const summary = rawSummary || session.summary || "";
-  const suggestedAsks = normalizeSuggestedAsks(parsed.suggestedAsks);
+  const suggestedAsks = resolveSuggestedAsks(parsed.suggestedAsks, reply);
   const roomQueries = Array.isArray(parsed.roomQueries) ? parsed.roomQueries.slice(0, L.roomQueriesPerTurn) : [];
 
   return {
@@ -1818,7 +1818,8 @@ async function finalizeTurn(input: {
       autopilotStreak: nextAutopilotStreak,
       ...(ledgerResult ? { ledger: ledgerResult.ledger } : {}),
     };
-    if (suggestedAsks.length) nextMeta.suggestedAsks = suggestedAsks;
+    // 空陣列也要寫回，避免舊回合 A／B／C 殘留讓面板跳錯或乾脆不跳
+    nextMeta.suggestedAsks = suggestedAsks;
     await hooks.updateStrategySession(input.authUserId, input.sessionId, {
       status: nextStatus,
       ...(shouldAutoDispatch ? { pendingInstructions: toDispatch } : {}),

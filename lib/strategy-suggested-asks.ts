@@ -20,6 +20,51 @@ export function normalizeSuggestedAsks(raw: unknown): string[] {
 }
 
 /**
+ * 從主持人可見回覆抽出 A／B／C 決策選項。
+ * 主持人常只寫在判定段、漏填 JSON suggestedAsks；面板靠這層後援。
+ */
+export function extractDecisionAsksFromReply(reply: string): string[] {
+  const text = String(reply ?? "")
+    .replace(/\*\*/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return [];
+
+  const block =
+    text.match(
+      /A\s*[：:.\s、）\)]*\s*([^；;]+?)\s*[；;]\s*B\s*[：:.\s、）\)]*\s*([^；;]+?)\s*[；;]\s*C\s*[：:.\s、）\)]*\s*([^。；;\n]+)/i,
+    ) ??
+    text.match(
+      /A\s*[：:.\s、）\)]*\s*([^／/]+?)\s*[／/]\s*B\s*[：:.\s、）\)]*\s*([^／/]+?)\s*[／/]\s*C\s*[：:.\s、）\)]*\s*([^。；;\n／/]+)/i,
+    );
+
+  if (!block) return [];
+
+  const toAsk = (letter: string, body: string) => {
+    const cleaned = body.replace(/^[\s：:、．.]+/, "").replace(/[。．.\s]+$/g, "").trim();
+    if (!cleaned) return "";
+    // normalizeSuggestedAsks 下限 8 字；「選C：保留暫掛」只有 7 字，補成可點選句
+    let ask = `選${letter}：${cleaned}`;
+    if (ask.length < 8) ask = `選擇${letter}：${cleaned}`;
+    if (ask.length < 8) ask = `${ask}（決策）`;
+    return clip(ask, 80);
+  };
+
+  return normalizeSuggestedAsks([
+    toAsk("A", block[1] ?? ""),
+    toAsk("B", block[2] ?? ""),
+    toAsk("C", block[3] ?? ""),
+  ]);
+}
+
+/** JSON 優先；沒有就從可見回覆抽 A／B／C */
+export function resolveSuggestedAsks(raw: unknown, replyText = ""): string[] {
+  const fromJson = normalizeSuggestedAsks(raw);
+  if (fromJson.length) return fromJson;
+  return extractDecisionAsksFromReply(replyText);
+}
+
+/**
  * 還沒有主持人寫的問句時，用摘要裡的項目與缺口起草可送出的句子。
  * 不使用範本上的泛用盤點句。
  */
