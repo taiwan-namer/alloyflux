@@ -205,6 +205,37 @@ export async function getJob(id: string): Promise<InferenceJob | null> {
   return row ? rowToJob(row) : null;
 }
 
+/** 計費／歸屬用最小投影：不含 messages／system／result 等私密 payload */
+export type JobBillingProjection = {
+  id: string;
+  assignedNodeId: string | null;
+  modelId: string;
+};
+
+/**
+ * 儲存層歸屬篩選：僅當 job 指派給 `nodeId` 時回傳不含私密 payload 的投影。
+ * 跨節點查詢不得因此載入 messages／extraSystemContext／resultText。
+ */
+export async function getJobBillingProjectionForNode(
+  jobId: string,
+  nodeId: string,
+): Promise<JobBillingProjection | null> {
+  const row = (await db()
+    .prepare(
+      `SELECT id, assigned_node_id, model_id FROM inference_jobs
+       WHERE id = ? AND assigned_node_id = ?`,
+    )
+    .get(jobId, nodeId)) as
+    | { id: string; assigned_node_id: string | null; model_id: string }
+    | undefined;
+  if (!row) return null;
+  return {
+    id: row.id,
+    assignedNodeId: row.assigned_node_id ?? null,
+    modelId: row.model_id,
+  };
+}
+
 function enqueueForNode(nodeId: string, jobId: string): void {
   const q = queues.get(nodeId) ?? [];
   q.push(jobId);

@@ -6,21 +6,38 @@ import {
   getStrategySession,
   STRATEGY_LIMITS,
 } from "@/lib/strategy-loop";
+import type { User } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
+
+export type SessionReportPostDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: (req: Request) => Promise<{ user: User; keyHint: string } | null>;
+  getStrategySession?: typeof getStrategySession;
+  addSessionReport?: typeof addSessionReport;
+  assessReportDispatchAffinity?: typeof assessReportDispatchAffinity;
+};
 
 /**
  * Cursor 本機彙總後的分析報告（不是原始 K 線／fills）。
  * Body: { title, content, kind?, requestId? }
+ * 可注入 deps 供 F10 離線 ownership 測試（仍走本產品 handler）。
  */
-export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export async function handleSessionReportPost(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: SessionReportPostDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticatePlatformApiKey(req);
+  const authenticate = deps.authenticate ?? authenticatePlatformApiKey;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id: sessionId } = await ctx.params;
-  const session = await getStrategySession(auth.user.id, sessionId);
+  const getSession = deps.getStrategySession ?? getStrategySession;
+  const session = await getSession(auth.user.id, sessionId);
   if (!session) return Response.json({ error: "Not found" }, { status: 404 });
 
   const body = (await req.json().catch(() => ({}))) as {
@@ -41,9 +58,10 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     );
   }
 
-  const affinity = await assessReportDispatchAffinity(auth.user.id, sessionId, body.requestId);
-  // 舊件報告仍可留存診斷，但不視為可觸發目前工作包驗收
-  const created = await addSessionReport({
+  const assess = deps.assessReportDispatchAffinity ?? assessReportDispatchAffinity;
+  const affinity = await assess(auth.user.id, sessionId, body.requestId);
+  const addReport = deps.addSessionReport ?? addSessionReport;
+  const created = await addReport({
     sessionId,
     userId: auth.user.id,
     title: body.title || "report",
@@ -58,4 +76,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     triggers: affinity.triggers,
     affinityReason: affinity.reason,
   });
+}
+
+export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleSessionReportPost(req, ctx);
 }

@@ -14,6 +14,7 @@ import {
   extractJsonObject,
   getStrategyRun,
 } from "@/lib/strategy-loop";
+import type { User } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -30,10 +31,29 @@ const SYSTEM = `你是量化交易策略審稿助手。根據使用者提供的 
 }
 限制：最多 3 條 hypotheses、最多 5 條 changeRequests；優先可在本機 paper 驗證的小改動；不要建議實盤下單。`;
 
-export async function POST(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export type StrategyAnalyzeDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: (req: Request) => Promise<{ user: User; keyHint: string } | null>;
+  getStrategyRun?: typeof getStrategyRun;
+  createStrategyRun?: typeof createStrategyRun;
+  createStrategyPlan?: typeof createStrategyPlan;
+  balance?: typeof balance;
+  createConversation?: typeof createConversation;
+  addUserMessage?: typeof addUserMessage;
+  settleAssistantMessage?: typeof settleAssistantMessage;
+  routeChat?: typeof routeChat;
+  findModel?: typeof findModel;
+};
+
+export async function handleStrategyAnalyzePost(
+  req: Request,
+  deps: StrategyAnalyzeDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticatePlatformApiKey(req);
+  const authenticate = deps.authenticate ?? authenticatePlatformApiKey;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
   const body = (await req.json().catch(() => ({}))) as {
@@ -48,12 +68,22 @@ export async function POST(req: Request) {
     roundIndex?: number;
   };
 
+  const getRun = deps.getStrategyRun ?? getStrategyRun;
+  const createRun = deps.createStrategyRun ?? createStrategyRun;
+  const createPlan = deps.createStrategyPlan ?? createStrategyPlan;
+  const bal = deps.balance ?? balance;
+  const createConv = deps.createConversation ?? createConversation;
+  const addUser = deps.addUserMessage ?? addUserMessage;
+  const settle = deps.settleAssistantMessage ?? settleAssistantMessage;
+  const chat = deps.routeChat ?? routeChat;
+  const resolveModel = deps.findModel ?? findModel;
+
   let runId = body.runId?.trim() || "";
   if (runId) {
-    const existing = await getStrategyRun(auth.user.id, runId);
+    const existing = await getRun(auth.user.id, runId);
     if (!existing) return Response.json({ error: "run not found" }, { status: 404 });
   } else {
-    const created = await createStrategyRun({
+    const created = await createRun({
       userId: auth.user.id,
       profileId: body.profileId,
       strategyVersion: body.strategyVersion,
@@ -65,14 +95,14 @@ export async function POST(req: Request) {
     runId = created.id;
   }
 
-  const run = await getStrategyRun(auth.user.id, runId);
+  const run = await getRun(auth.user.id, runId);
   if (!run) return Response.json({ error: "run not found" }, { status: 404 });
 
-  if ((await balance(auth.user.id)) <= 0) {
+  if ((await bal(auth.user.id)) <= 0) {
     return Response.json({ error: "Insufficient credits" }, { status: 402 });
   }
 
-  const model = findModel(body.model || "gemini-3.5-flash-lite");
+  const model = resolveModel(body.model || "gemini-3.5-flash-lite");
   if (!model) {
     return Response.json({ error: `Unknown model: ${body.model}` }, { status: 400 });
   }
@@ -87,10 +117,10 @@ export async function POST(req: Request) {
   };
 
   const prompt = `請分析此策略 run 並回傳 JSON：\n${JSON.stringify(userPayload, null, 2)}`;
-  const convId = await createConversation(auth.user.id, `strategy-analyze ${run.id}`, model.id, {
+  const convId = await createConv(auth.user.id, `strategy-analyze ${run.id}`, model.id, {
     hidden: true,
   });
-  await addUserMessage(convId, prompt, model.id);
+  await addUser(convId, prompt, model.id);
 
   let answer = "";
   let doneEv: {
@@ -101,7 +131,7 @@ export async function POST(req: Request) {
     jobId?: string;
   } | null = null;
   try {
-    for await (const ev of routeChat(
+    for await (const ev of chat(
       model,
       [{ role: "user", content: prompt }],
       auth.user.id,
@@ -131,7 +161,7 @@ export async function POST(req: Request) {
   }
 
   if (doneEv) {
-    await settleAssistantMessage({
+    await settle({
       userId: auth.user.id,
       conversationId: convId,
       content: answer,
@@ -151,7 +181,7 @@ export async function POST(req: Request) {
   const changeRequests = Array.isArray(parsed.changeRequests) ? parsed.changeRequests : [];
   const acceptance = Array.isArray(parsed.acceptance) ? parsed.acceptance : [];
 
-  const plan = await createStrategyPlan({
+  const plan = await createPlan({
     userId: auth.user.id,
     runId,
     hypotheses,
@@ -161,6 +191,7 @@ export async function POST(req: Request) {
     roundIndex: body.roundIndex ?? 1,
     status: "pending_code",
   });
+  if (!plan) return Response.json({ error: "Not found" }, { status: 404 });
 
   return Response.json({
     runId,
@@ -175,4 +206,8 @@ export async function POST(req: Request) {
       rawAnalysis: answer,
     },
   });
+}
+
+export async function POST(req: Request) {
+  return handleStrategyAnalyzePost(req);
 }

@@ -1,8 +1,9 @@
 import { authenticateNode, touchHeartbeat } from "@/lib/node-registry";
+import type { SupplierNode } from "@/lib/node-registry";
 import {
   completeJob,
   failJob,
-  getJob,
+  getJobBillingProjectionForNode,
   markJobRunning,
   pushJobEvent,
   type JobStreamEvent,
@@ -18,12 +19,41 @@ function bearer(req: Request): string {
   return m?.[1]?.trim() || "";
 }
 
+export type AgentResultDeps = {
+  authenticateNode?: (credential: string) => Promise<SupplierNode | null>;
+  touchHeartbeat?: typeof touchHeartbeat;
+  /** 完整 getJob 不得用於 complete 授權前；保留僅供測試／相容，complete 路徑不呼叫 */
+  getJobBillingProjectionForNode?: typeof getJobBillingProjectionForNode;
+  markJobRunning?: typeof markJobRunning;
+  pushJobEvent?: typeof pushJobEvent;
+  failJob?: typeof failJob;
+  completeJob?: typeof completeJob;
+  findModel?: typeof findModel;
+  chargePointsFromUsd?: typeof chargePointsFromUsd;
+  supplierRewardShare?: typeof supplierRewardShare;
+};
+
 /**
  * 節點回報：event（串流）／complete／fail
  * 平台依 usage 計算點數並冪等結算。
  */
-export async function POST(req: Request) {
-  const node = await authenticateNode(bearer(req));
+export async function handleAgentResultPost(
+  req: Request,
+  deps: AgentResultDeps = {},
+): Promise<Response> {
+  const auth = deps.authenticateNode ?? authenticateNode;
+  const heartbeat = deps.touchHeartbeat ?? touchHeartbeat;
+  const loadBillingProjection =
+    deps.getJobBillingProjectionForNode ?? getJobBillingProjectionForNode;
+  const markRunning = deps.markJobRunning ?? markJobRunning;
+  const pushEvent = deps.pushJobEvent ?? pushJobEvent;
+  const fail = deps.failJob ?? failJob;
+  const complete = deps.completeJob ?? completeJob;
+  const resolveModel = deps.findModel ?? findModel;
+  const charge = deps.chargePointsFromUsd ?? chargePointsFromUsd;
+  const rewardShare = deps.supplierRewardShare ?? supplierRewardShare;
+
+  const node = await auth(bearer(req));
   if (!node) return Response.json({ error: "節點憑證無效" }, { status: 401 });
 
   const body = (await req.json().catch(() => ({}))) as {
@@ -43,10 +73,10 @@ export async function POST(req: Request) {
   };
 
   if (!body.jobId) return Response.json({ error: "缺少 jobId" }, { status: 400 });
-  await touchHeartbeat(node.id, {});
+  await heartbeat(node.id, {});
 
   if (body.action === "running") {
-    return Response.json({ ok: await markJobRunning(body.jobId, node.id) });
+    return Response.json({ ok: await markRunning(body.jobId, node.id) });
   }
 
   if (body.action === "event") {
@@ -55,12 +85,12 @@ export async function POST(req: Request) {
     if (body.event.type === "text" && body.event.text.length > 100_000) {
       return Response.json({ error: "text 過大" }, { status: 413 });
     }
-    return Response.json({ ok: await pushJobEvent(body.jobId, node.id, body.event) });
+    return Response.json({ ok: await pushEvent(body.jobId, node.id, body.event) });
   }
 
   if (body.action === "fail") {
     return Response.json({
-      ok: await failJob(body.jobId, node.id, body.error || "node failed", body.status ?? 500),
+      ok: await fail(body.jobId, node.id, body.error || "node failed", body.status ?? 500),
     });
   }
 
@@ -91,13 +121,17 @@ export async function POST(req: Request) {
       typeof body.platformCostUsd === "number"
         ? body.platformCostUsd
         : (usage.inputTokens * 0.1 + usage.outputTokens * 0.4) / 1_000_000;
-    const job = await getJob(body.jobId);
-    const jobModel = job ? findModel(job.modelId) : undefined;
-    const bill = chargePointsFromUsd(costUsd, jobModel?.tier, jobModel?.effort);
+    // 授權邊界在私密 payload 載入之前：以認證 node.id 做儲存層歸屬篩選（不含 messages／result）
+    const projection = await loadBillingProjection(body.jobId, node.id);
+    if (!projection) {
+      return Response.json({ ok: false });
+    }
+    const jobModel = resolveModel(projection.modelId);
+    const bill = charge(costUsd, jobModel?.tier, jobModel?.effort);
     const supplierRewardPoints =
-      Math.round(bill.chargedPoints * supplierRewardShare() * 10000) / 10000;
+      Math.round(bill.chargedPoints * rewardShare() * 10000) / 10000;
     return Response.json({
-      ok: await completeJob(body.jobId, node.id, {
+      ok: await complete(body.jobId, node.id, {
         usage,
         platformCostPoints: bill.officialCostPoints,
         chargedPoints: bill.chargedPoints,
@@ -107,4 +141,8 @@ export async function POST(req: Request) {
   }
 
   return Response.json({ error: "未知 action" }, { status: 400 });
+}
+
+export async function POST(req: Request) {
+  return handleAgentResultPost(req);
 }

@@ -54,20 +54,18 @@ describe("extractZipAttachmentText", () => {
     assert.match(result.text, /app\.ts/);
     assert.match(result.text, /note\.txt/);
     assert.doesNotMatch(result.text, /__MACOSX|DS_Store|photo\.png/);
+    assert.equal(result.outsideRootWrites, 0);
   });
 
-  it("阻擋路徑穿越與空壓縮檔", async () => {
+  it("阻擋路徑穿越與空壓縮檔（整檔拒絕）", async () => {
     const empty = zipFile("empty.zip", {});
-    // fflate zipSync with empty may still produce valid empty archive
     await assert.rejects(() => extractZipAttachmentText(empty, 1000), /空的|沒有可讀取/);
 
     const traversal = zipFile("bad.zip", {
       "../secret.txt": "should not appear",
       "ok.txt": "safe",
     });
-    const result = await extractZipAttachmentText(traversal, 5000);
-    assert.match(result.text, /ok\.txt/);
-    assert.doesNotMatch(result.text, /secret/);
+    await assert.rejects(() => extractZipAttachmentText(traversal, 5000), /路徑穿越|拒絕/);
   });
 
   it("超過壓縮檔大小上限會拒絕", async () => {

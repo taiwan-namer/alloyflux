@@ -3,13 +3,20 @@
 import Link from "next/link";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { extractOfficeAttachmentText, isOfficeAttachment } from "@/lib/office-attachments";
+import {
+  ingestOfficeAttachment,
+  ingestTextAttachment,
+  ingestZipAttachment,
+  MAX_TEXT_ATTACHMENT_BYTES,
+  TEXT_ATTACHMENT_FILE_RE,
+} from "@/lib/attachment-ingest";
+import { isOfficeAttachment } from "@/lib/office-attachments";
 import {
   DEFAULT_MAX_CHARS_PER_PART,
   splitTextAttachHint,
   splitTextIntoAttachmentParts,
 } from "@/lib/split-text-attachments";
-import { extractZipAttachmentText, isZipAttachment } from "@/lib/zip-attachments";
+import { isZipAttachment } from "@/lib/zip-attachments";
 import {
   parseUserMessageContent,
   previewUserText,
@@ -1334,14 +1341,13 @@ type PendingFile = { id: string; name: string; size: number; text: string };
 const MAX_PENDING_IMAGES = 3;
 /** 附件不設數量上限；拆段時用此值作為 maxParts 上界（實務上等同無限制） */
 const UNLIMITED_FILE_PARTS = Number.MAX_SAFE_INTEGER;
-/** 文字檔上傳位元組上限（超長會再拆成多個 ≤15,000 字附件） */
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
+/** 文字檔上傳位元組上限（超長會再拆成多個 ≤15,000 字附件）— 集中常數見 attachment-ingest */
+const MAX_FILE_BYTES = MAX_TEXT_ATTACHMENT_BYTES;
 /** 單個文字附件淨化後上限 */
 const MAX_FILE_CHARS = DEFAULT_MAX_CHARS_PER_PART;
 /** 貼上／輸入超過此字數 → 自動收成 TXT 附件（避免對話欄／氣泡變文字牆） */
 const LONG_PASTE_TO_FILE_CHARS = 1_500;
-const TEXT_FILE_RE =
-  /\.(txt|csv|md|json|jsonl|js|ts|tsx|jsx|py|html|htm|xml|log|css|sql|yaml|yml)$/i;
+const TEXT_FILE_RE = TEXT_ATTACHMENT_FILE_RE;
 /** 純圖片：Android 才會走相簿／相機，勿與文件副檔名混在同一個 accept */
 const IMAGE_ACCEPT = "image/*";
 const DOC_ACCEPT =
@@ -1427,27 +1433,29 @@ function compressImageFile(file: File): Promise<PendingImage> {
 }
 
 async function readTextAttachment(file: File, maxParts: number): Promise<PendingFile[]> {
-  if (file.size > MAX_FILE_BYTES) {
-    throw new Error(`「${file.name}」超過 ${Math.round(MAX_FILE_BYTES / (1024 * 1024))}MB 上限`);
-  }
-  const text = await file.text();
-  return pendingFilesFromRawText(text, file.name, maxParts);
+  const ingested = await ingestTextAttachment(file, { maxBytes: MAX_FILE_BYTES });
+  if (!ingested.ok) throw new Error(ingested.error);
+  return pendingFilesFromRawText(ingested.text, file.name, maxParts);
 }
 
 async function readOfficeAttachment(file: File, maxParts: number): Promise<PendingFile[]> {
   const budget = Math.max(MAX_FILE_CHARS, maxParts * MAX_FILE_CHARS);
-  const text = await extractOfficeAttachmentText(file, budget);
-  return pendingFilesFromRawText(text, file.name, maxParts);
+  const ingested = await ingestOfficeAttachment(file, budget);
+  if (!ingested.ok) throw new Error(ingested.error);
+  return pendingFilesFromRawText(ingested.text, file.name, maxParts);
 }
 
 async function readZipAttachment(file: File, maxParts: number): Promise<PendingFile[]> {
   const budget = Math.max(MAX_FILE_CHARS, maxParts * MAX_FILE_CHARS);
-  const { text, fileCount, skipped } = await extractZipAttachmentText(file, budget);
+  const ingested = await ingestZipAttachment(file, budget);
+  if (!ingested.ok) throw new Error(ingested.error);
+  const fileCount = ingested.zip?.fileCount ?? 0;
+  const skipped = ingested.zip?.skipped ?? [];
   const note =
     skipped.length > 0
       ? `\n\n（已讀 ${fileCount} 個檔；略過：${skipped.slice(0, 8).join("、")}）`
       : `\n\n（已讀 ${fileCount} 個檔）`;
-  return pendingFilesFromRawText(`${text}${note}`, file.name, maxParts);
+  return pendingFilesFromRawText(`${ingested.text}${note}`, file.name, maxParts);
 }
 
 export default function ChatPage() {

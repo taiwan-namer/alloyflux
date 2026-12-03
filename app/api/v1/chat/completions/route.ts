@@ -13,6 +13,7 @@ import {
   createConversation,
   settleAssistantMessage,
 } from "@/lib/store";
+import type { User } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -57,16 +58,34 @@ function sse(data: unknown): string {
   return `data: ${JSON.stringify(data)}\n\n`;
 }
 
+export type V1ChatCompletionsRouteDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: (req: Request) => Promise<{ user: User; keyHint: string } | null>;
+  findModel?: typeof findModel;
+  balance?: typeof balance;
+  createConversation?: typeof createConversation;
+  addUserMessage?: typeof addUserMessage;
+  applyPersonaFromUserMessage?: typeof applyPersonaFromUserMessage;
+  buildStyleOverrideContext?: typeof buildStyleOverrideContext;
+  routeChat?: typeof routeChat;
+  settleAssistantMessage?: typeof settleAssistantMessage;
+};
+
 /**
  * OpenAI 相容出租接口（封測）。
  * Authorization: Bearer sk_...（users.api_key／user_api_keys；或 PLATFORM_API_KEY_BINDINGS 明確映射）
  * Body: { model, messages, stream? }
  * system／developer 會合併為 customSystemPrompt 透傳上游。
  */
-export async function POST(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export async function handleV1ChatCompletionsPost(
+  req: Request,
+  deps: V1ChatCompletionsRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticatePlatformApiKey(req);
+  const authenticate = deps.authenticate ?? authenticatePlatformApiKey;
+  const auth = await authenticate(req);
   if (!auth) {
     return Response.json(
       {
@@ -80,6 +99,14 @@ export async function POST(req: Request) {
   }
 
   const userId = auth.user.id;
+  const resolveModel = deps.findModel ?? findModel;
+  const getBalance = deps.balance ?? balance;
+  const createConv = deps.createConversation ?? createConversation;
+  const addUser = deps.addUserMessage ?? addUserMessage;
+  const applyPersona = deps.applyPersonaFromUserMessage ?? applyPersonaFromUserMessage;
+  const buildStyle = deps.buildStyleOverrideContext ?? buildStyleOverrideContext;
+  const chat = deps.routeChat ?? routeChat;
+  const settle = deps.settleAssistantMessage ?? settleAssistantMessage;
 
   const body = (await req.json().catch(() => ({}))) as {
     model?: string;
@@ -87,7 +114,7 @@ export async function POST(req: Request) {
     stream?: boolean;
   };
 
-  const model = findModel(body.model ?? "");
+  const model = resolveModel(body.model ?? "");
   if (!model) {
     return Response.json({ error: { message: `Unknown model: ${body.model}`, type: "invalid_request_error" } }, { status: 400 });
   }
@@ -95,7 +122,7 @@ export async function POST(req: Request) {
     return Response.json({ error: { message: "messages required", type: "invalid_request_error" } }, { status: 400 });
   }
 
-  if ((await balance(userId)) <= 0) {
+  if ((await getBalance(userId)) <= 0) {
     return Response.json({ error: { message: "Insufficient credits", type: "insufficient_quota" } }, { status: 402 });
   }
 
@@ -109,10 +136,10 @@ export async function POST(req: Request) {
 
   // 影子對話：只記本輪最後一則 user（完整上下文由客戶端 messages 提供）
   const lastUser = [...messages].reverse().find((m) => m.role === "user")!;
-  const convId = await createConversation(userId, lastUser.content.slice(0, 30), model.id);
-  const userMsgId = await addUserMessage(convId, lastUser.content, model.id);
+  const convId = await createConv(userId, lastUser.content.slice(0, 30), model.id);
+  const userMsgId = await addUser(convId, lastUser.content, model.id);
   try {
-    await applyPersonaFromUserMessage({
+    await applyPersona({
       userId,
       conversationId: convId,
       content: lastUser.content,
@@ -122,7 +149,7 @@ export async function POST(req: Request) {
     /* 記憶失敗不擋主流程 */
   }
   const styleOverrideContext =
-    (await buildStyleOverrideContext(userId, convId)).trim() || undefined;
+    (await buildStyle(userId, convId)).trim() || undefined;
 
   const completionId = `chatcmpl_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
   const created = Math.floor(Date.now() / 1000);
@@ -143,7 +170,7 @@ export async function POST(req: Request) {
             choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
           });
 
-          for await (const ev of routeChat(
+          for await (const ev of chat(
             model,
             messages,
             userId,
@@ -167,7 +194,7 @@ export async function POST(req: Request) {
               });
             }
             if (ev.type === "done") {
-              await settleAssistantMessage({
+              await settle({
                 userId,
                 conversationId: convId,
                 content: answer,
@@ -227,6 +254,7 @@ export async function POST(req: Request) {
   let doneEv: Awaited<ReturnType<typeof collectDone>> | null = null;
   try {
     doneEv = await collectDone(
+      chat,
       model,
       messages,
       userId,
@@ -245,7 +273,7 @@ export async function POST(req: Request) {
     );
   }
 
-  await settleAssistantMessage({
+  await settle({
     userId,
     conversationId: convId,
     content: answer,
@@ -280,7 +308,12 @@ export async function POST(req: Request) {
   });
 }
 
+export async function POST(req: Request) {
+  return handleV1ChatCompletionsPost(req);
+}
+
 async function collectDone(
+  chat: typeof routeChat,
   model: Parameters<typeof routeChat>[0],
   messages: ChatMessage[],
   userId: string,
@@ -297,7 +330,7 @@ async function collectDone(
     jobId?: string;
   } | null = null;
 
-  for await (const ev of routeChat(
+  for await (const ev of chat(
     model,
     messages,
     userId,

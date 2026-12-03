@@ -282,11 +282,19 @@ CREATE TABLE IF NOT EXISTS user_api_keys (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   label TEXT NOT NULL DEFAULT '',
+  -- 伺服器材料：ak_hmac$… 單向雜湊（遷移前可能殘留 sk_ 明文；見 F7 遷移工具）
   api_key TEXT NOT NULL UNIQUE,
   key_hint TEXT NOT NULL,
-  created_at BIGINT NOT NULL
+  created_at BIGINT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+  revoked_at BIGINT
 );
 CREATE INDEX IF NOT EXISTS idx_user_api_keys_user ON user_api_keys(user_id, created_at);
+ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
+CREATE INDEX IF NOT EXISTS idx_user_api_keys_active
+  ON user_api_keys(user_id, created_at DESC)
+  WHERE status = 'active';
 
 -- Strategy loop（automax ↔ AlloyFlux ↔ Cursor）
 CREATE TABLE IF NOT EXISTS strategy_loop_runs (

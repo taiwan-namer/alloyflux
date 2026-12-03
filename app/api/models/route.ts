@@ -13,9 +13,21 @@ const AGY_CATALOG_CACHE_TTL_MS = 10 * 60_000;
 let modelsResponseCache: { data: unknown[]; at: number } | null = null;
 let agyCatalogIdsCache: { ids: Set<string>; at: number } | null = null;
 
-export async function GET(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export type ModelsGetDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  /** 測試注入：公開目錄投影，略過 DB／外連目錄探測 */
+  buildCatalog?: () => Promise<unknown[]>;
+};
+
+/** GET /api/models — 公開目錄；不回傳金鑰／憑證 */
+export async function handleModelsGet(req: Request, deps: ModelsGetDeps = {}): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
+
+  if (deps.buildCatalog) {
+    return Response.json(await deps.buildCatalog());
+  }
 
   const url = new URL(req.url);
   if (
@@ -138,4 +150,8 @@ export async function GET(req: Request) {
 
   modelsResponseCache = { data, at: Date.now() };
   return Response.json(data);
+}
+
+export async function GET(req: Request) {
+  return handleModelsGet(req);
 }

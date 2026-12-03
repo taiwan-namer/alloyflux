@@ -211,15 +211,29 @@ function ensureLocalCallbackListener(port: number, expectedPath: string) {
   }
 }
 
-export async function GET() {
+export type OAuthGetDeps = {
+  detectLocalCli?: typeof detectLocalCliCredentials;
+  geminiOAuthMode?: typeof geminiOAuthMode;
+  shouldProxyOAuthPersist?: typeof shouldProxyOAuthPersist;
+  cloudApiBase?: typeof cloudApiBase;
+  resolveGeminiOAuthRedirectUri?: typeof resolveGeminiOAuthRedirectUri;
+};
+
+/** GET /api/oauth — 無登入公開設定投影（非使用者物件歸屬） */
+export async function handleOAuthGet(deps: OAuthGetDeps = {}): Promise<Response> {
   try {
-    const geminiMode = geminiOAuthMode();
+    const modeFn = deps.geminiOAuthMode ?? geminiOAuthMode;
+    const geminiMode = modeFn();
+    const detect = deps.detectLocalCli ?? detectLocalCliCredentials;
+    const proxyPersist = deps.shouldProxyOAuthPersist ?? shouldProxyOAuthPersist;
+    const baseFn = deps.cloudApiBase ?? cloudApiBase;
+    const redirectFn = deps.resolveGeminiOAuthRedirectUri ?? resolveGeminiOAuthRedirectUri;
     return Response.json({
-      localCli: detectLocalCliCredentials(),
-      persistMode: shouldProxyOAuthPersist() ? "cloud" : "local",
-      cloudApiBase: shouldProxyOAuthPersist() ? cloudApiBase() : null,
+      localCli: detect(),
+      persistMode: proxyPersist() ? "cloud" : "local",
+      cloudApiBase: proxyPersist() ? baseFn() : null,
       geminiOAuthMode: geminiMode,
-      geminiRedirectUri: resolveGeminiOAuthRedirectUri(),
+      geminiRedirectUri: redirectFn(),
       geminiWebOAuthReady: geminiMode === "web",
     });
   } catch (e) {
@@ -227,7 +241,84 @@ export async function GET() {
   }
 }
 
-export async function POST(req: Request) {
+export async function GET() {
+  return handleOAuthGet();
+}
+
+export type OAuthPostDeps = {
+  startGeminiOAuth?: typeof startGeminiOAuth;
+  startChatGptOAuth?: typeof startChatGptOAuth;
+  startChatGptDeviceFlow?: typeof startChatGptDeviceFlow;
+  startGrokDeviceFlow?: typeof startGrokDeviceFlow;
+  ensureLocalCallbackListener?: typeof ensureLocalCallbackListener;
+  pollChatGptDeviceFlow?: typeof pollChatGptDeviceFlow;
+  pollGrokDeviceFlow?: typeof pollGrokDeviceFlow;
+  completeOAuthByCode?: typeof completeOAuthByCode;
+  importLocalCliCredential?: typeof importLocalCliCredential;
+  resolveSupplierForOAuthBind?: typeof resolveSupplierForOAuthBind;
+  requireSupplier?: typeof requireSupplier;
+  assertSourceOwnedBy?: typeof assertSourceOwnedBy;
+  syncSourceQuotaDetailed?: typeof syncSourceQuotaDetailed;
+  syncAllSubscriptionQuotas?: typeof syncAllSubscriptionQuotas;
+  listSourcesForUser?: typeof listSourcesForUser;
+  addOAuthSubscriptionSource?: typeof addOAuthSubscriptionSource;
+  persistOAuthViaCloud?: typeof persistOAuthViaCloud;
+  shouldProxyOAuthPersist?: typeof shouldProxyOAuthPersist;
+  saveOAuthSource?: typeof saveOAuthSource;
+};
+
+/** 產品 POST 與離線測試共用；deps 省略時維持原產品依賴。 */
+export async function handleOAuthPost(req: Request, deps: OAuthPostDeps = {}) {
+  const startGemini = deps.startGeminiOAuth ?? startGeminiOAuth;
+  const startChatGptBrowser = deps.startChatGptOAuth ?? startChatGptOAuth;
+  const startChatGptDevice = deps.startChatGptDeviceFlow ?? startChatGptDeviceFlow;
+  const startGrokDevice = deps.startGrokDeviceFlow ?? startGrokDeviceFlow;
+  const ensureListener = deps.ensureLocalCallbackListener ?? ensureLocalCallbackListener;
+  const pollChatGpt = deps.pollChatGptDeviceFlow ?? pollChatGptDeviceFlow;
+  const pollGrok = deps.pollGrokDeviceFlow ?? pollGrokDeviceFlow;
+  const completeCode = deps.completeOAuthByCode ?? completeOAuthByCode;
+  const importLocalCli = deps.importLocalCliCredential ?? importLocalCliCredential;
+  const resolveBind = deps.resolveSupplierForOAuthBind ?? resolveSupplierForOAuthBind;
+  const requireSup = deps.requireSupplier ?? requireSupplier;
+  const assertOwned = deps.assertSourceOwnedBy ?? assertSourceOwnedBy;
+  const syncOne = deps.syncSourceQuotaDetailed ?? syncSourceQuotaDetailed;
+  const syncAll = deps.syncAllSubscriptionQuotas ?? syncAllSubscriptionQuotas;
+  const listSources = deps.listSourcesForUser ?? listSourcesForUser;
+  const addSub = deps.addOAuthSubscriptionSource ?? addOAuthSubscriptionSource;
+  const persistCloud = deps.persistOAuthViaCloud ?? persistOAuthViaCloud;
+  const shouldProxy = deps.shouldProxyOAuthPersist ?? shouldProxyOAuthPersist;
+  const saveSource =
+    deps.saveOAuthSource ??
+    (async (
+      r: Request | undefined,
+      input: {
+        creds: OAuthCredentials;
+        label?: string;
+        shareLimitPct?: number;
+        ownerUserId?: string | null;
+      },
+    ) => {
+      if (shouldProxy(r)) {
+        return persistCloud(
+          {
+            action: "import_raw_token",
+            provider: input.creds.provider,
+            accessToken: input.creds.accessToken,
+            refreshToken: input.creds.refreshToken,
+            accountId: input.creds.accountId,
+            projectId: input.creds.projectId,
+            email: input.creds.email,
+            planType: input.creds.planType,
+            expiresAt: input.creds.expiresAt,
+            label: input.label,
+            shareLimitPct: input.shareLimitPct,
+          },
+          r,
+        );
+      }
+      return addSub(input);
+    });
+
   try {
     const body = (await req.json()) as {
       action:
@@ -269,29 +360,29 @@ export async function POST(req: Request) {
           })();
           const isLocalDev = !process.env.VERCEL && (host === "localhost" || host === "127.0.0.1");
           if (isLocalDev) {
-            ensureLocalCallbackListener(51121, "/oauth-callback");
+            ensureListener(51121, "/oauth-callback");
           }
-          const res = startGeminiOAuth({
+          const res = startGemini({
             label: body.label,
             shareLimitPct: body.shareLimitPct,
             preferLocalLoopback: isLocalDev,
           });
           return Response.json({
             ...res,
-            persistMode: shouldProxyOAuthPersist(req) ? "cloud" : "local",
+            persistMode: shouldProxy(req) ? "cloud" : "local",
           });
         }
         case "start_chatgpt_browser": {
-          ensureLocalCallbackListener(1455, "/auth/callback");
-          const res = startChatGptOAuth({ label: body.label, shareLimitPct: body.shareLimitPct });
+          ensureListener(1455, "/auth/callback");
+          const res = startChatGptBrowser({ label: body.label, shareLimitPct: body.shareLimitPct });
           return Response.json(res);
         }
         case "start_chatgpt_device": {
-          const res = await startChatGptDeviceFlow({ label: body.label, shareLimitPct: body.shareLimitPct });
+          const res = await startChatGptDevice({ label: body.label, shareLimitPct: body.shareLimitPct });
           return Response.json(res);
         }
         case "start_grok_device": {
-          const res = await startGrokDeviceFlow({ label: body.label, shareLimitPct: body.shareLimitPct });
+          const res = await startGrokDevice({ label: body.label, shareLimitPct: body.shareLimitPct });
           return Response.json(res);
         }
         default:
@@ -302,10 +393,10 @@ export async function POST(req: Request) {
     switch (body.action) {
       case "poll_chatgpt_device": {
         if (!body.state) return Response.json({ error: "缺少 state" }, { status: 400 });
-        const r = await pollChatGptDeviceFlow(body.state);
+        const r = await pollChatGpt(body.state);
         if (r.status === "pending") return Response.json({ status: "pending" });
-        const { user, sessionCookie } = await resolveSupplierForOAuthBind(req, { email: r.creds.email });
-        const added = await saveOAuthSource(req, {
+        const { user, sessionCookie } = await resolveBind(req, { email: r.creds.email });
+        const added = await saveSource(req, {
           creds: r.creds,
           label: r.label,
           shareLimitPct: r.shareLimitPct,
@@ -318,10 +409,10 @@ export async function POST(req: Request) {
       }
       case "poll_grok_device": {
         if (!body.state) return Response.json({ error: "缺少 state" }, { status: 400 });
-        const r = await pollGrokDeviceFlow(body.state);
+        const r = await pollGrok(body.state);
         if (r.status === "pending" || r.status === "slow_down") return Response.json({ status: "pending" });
-        const { user, sessionCookie } = await resolveSupplierForOAuthBind(req, { email: r.creds.email });
-        const added = await saveOAuthSource(req, {
+        const { user, sessionCookie } = await resolveBind(req, { email: r.creds.email });
+        const added = await saveSource(req, {
           creds: r.creds,
           label: r.label,
           shareLimitPct: r.shareLimitPct,
@@ -335,16 +426,16 @@ export async function POST(req: Request) {
       case "complete_code": {
         if (!body.codeOrUrl) return Response.json({ error: "請貼上授權回呼網址或 code" }, { status: 400 });
         // 先換 token 取得 email，再決定／建立供給者 session
-        const exchanged = await completeOAuthByCode({
+        const exchanged = await completeCode({
           codeOrUrl: body.codeOrUrl,
           state: body.state,
         });
-        const { user, sessionCookie } = await resolveSupplierForOAuthBind(req, {
+        const { user, sessionCookie } = await resolveBind(req, {
           email: exchanged.creds.email,
         });
         try {
-          if (shouldProxyOAuthPersist(req)) {
-            const added = await persistOAuthViaCloud(
+          if (shouldProxy(req)) {
+            const added = await persistCloud(
               {
                 action: "import_raw_token",
                 provider: exchanged.creds.provider,
@@ -365,7 +456,7 @@ export async function POST(req: Request) {
               sessionCookie,
             );
           }
-          const added = await addOAuthSubscriptionSource({
+          const added = await addSub({
             creds: exchanged.creds,
             label: body.label || exchanged.label,
             shareLimitPct: body.shareLimitPct ?? exchanged.shareLimitPct,
@@ -389,9 +480,9 @@ export async function POST(req: Request) {
       }
       case "import_local_cli": {
         if (!body.provider) return Response.json({ error: "請指定 provider" }, { status: 400 });
-        const creds = await importLocalCliCredential(body.provider);
-        const { user, sessionCookie } = await resolveSupplierForOAuthBind(req, { email: creds.email });
-        const added = await saveOAuthSource(req, {
+        const creds = await importLocalCli(body.provider);
+        const { user, sessionCookie } = await resolveBind(req, { email: creds.email });
+        const added = await saveSource(req, {
           creds,
           label: body.label,
           shareLimitPct: body.shareLimitPct,
@@ -407,7 +498,7 @@ export async function POST(req: Request) {
           return Response.json({ error: "請選擇平台並填入 OAuth Access Token" }, { status: 400 });
         }
         // 雲端寫庫入口：不可再代理出去
-        if (shouldProxyOAuthPersist(req)) {
+        if (shouldProxy(req)) {
           return Response.json(
             {
               error:
@@ -431,8 +522,8 @@ export async function POST(req: Request) {
             body.planType?.trim() ||
             (body.provider === "gemini" ? "Google AI Pro" : body.provider === "xai" ? "SuperGrok" : "PRO"),
         };
-        const { user, sessionCookie } = await resolveSupplierForOAuthBind(req, { email: creds.email });
-        const added = await addOAuthSubscriptionSource({
+        const { user, sessionCookie } = await resolveBind(req, { email: creds.email });
+        const added = await addSub({
           creds,
           label: body.label,
           shareLimitPct: body.shareLimitPct,
@@ -444,12 +535,12 @@ export async function POST(req: Request) {
         );
       }
       case "sync_quota": {
-        const user: User = await requireSupplier(req);
+        const user: User = await requireSup(req);
         if (body.sourceId && !user.isAdmin) {
-          await assertSourceOwnedBy(body.sourceId, user);
+          await assertOwned(body.sourceId, user);
         }
-        if (shouldProxyOAuthPersist(req)) {
-          const data = await persistOAuthViaCloud(
+        if (shouldProxy(req)) {
+          const data = await persistCloud(
             {
               action: "sync_quota",
               sourceId: body.sourceId,
@@ -459,7 +550,7 @@ export async function POST(req: Request) {
           return Response.json(data);
         }
         if (body.sourceId) {
-          const result = await syncSourceQuotaDetailed(body.sourceId);
+          const result = await syncOne(body.sourceId);
           return Response.json({
             ok: result.ok,
             quota: result.quota,
@@ -469,9 +560,9 @@ export async function POST(req: Request) {
         }
         // 管理員：全站；供給者：僅自己擁有的訂閱貨源（後台按鈕不需再卡 ADMIN_EMAILS）
         if (user.isAdmin) {
-          return syncQuotaResponse(await syncAllSubscriptionQuotas());
+          return syncQuotaResponse(await syncAll());
         }
-        const owned = (await listSourcesForUser(user)).filter((s) => s.authType === "oauth_sub");
+        const owned = (await listSources(user)).filter((s) => s.authType === "oauth_sub");
         if (!owned.length) {
           return Response.json(
             {
@@ -480,7 +571,7 @@ export async function POST(req: Request) {
             { status: 403 },
           );
         }
-        const ownedResults = await Promise.all(owned.map((s) => syncSourceQuotaDetailed(s.id)));
+        const ownedResults = await Promise.all(owned.map((s) => syncOne(s.id)));
         return syncQuotaResponse(ownedResults);
       }
       default:
@@ -489,4 +580,8 @@ export async function POST(req: Request) {
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function POST(req: Request) {
+  return handleOAuthPost(req);
 }

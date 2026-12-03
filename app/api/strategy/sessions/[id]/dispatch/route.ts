@@ -10,36 +10,65 @@ import {
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export type SessionDispatchDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: typeof authenticateStrategyActorId;
+  getStrategySession?: typeof getStrategySession;
+  listSessionDispatch?: typeof listSessionDispatch;
+  closeAllDispatched?: typeof closeAllDispatched;
+  decideDispatchItems?: typeof decideDispatchItems;
+  touchSessionUpdatedAt?: typeof touchSessionUpdatedAt;
+};
+
+export async function handleSessionDispatchGet(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: SessionDispatchDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActorId(req);
+  const authenticate = deps.authenticate ?? authenticateStrategyActorId;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
-  if (!(await getStrategySession(auth.userId, id))) {
+  const getSession = deps.getStrategySession ?? getStrategySession;
+  const listDispatch = deps.listSessionDispatch ?? listSessionDispatch;
+  if (!(await getSession(auth.userId, id))) {
     return Response.json({ error: "Not found" }, { status: 404 });
   }
-  return Response.json({ items: await listSessionDispatch(auth.userId, id, 100) });
+  return Response.json({ items: await listDispatch(auth.userId, id, 100) });
 }
 
 /** body: { action: "dispatch" | "reject", ids: string[] } */
-export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export async function handleSessionDispatchPost(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: SessionDispatchDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActorId(req);
+  const authenticate = deps.authenticate ?? authenticateStrategyActorId;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
-  const session = await getStrategySession(auth.userId, id);
+  const getSession = deps.getStrategySession ?? getStrategySession;
+  const listDispatch = deps.listSessionDispatch ?? listSessionDispatch;
+  const closeAll = deps.closeAllDispatched ?? closeAllDispatched;
+  const decide = deps.decideDispatchItems ?? decideDispatchItems;
+  const touch = deps.touchSessionUpdatedAt ?? touchSessionUpdatedAt;
+  const session = await getSession(auth.userId, id);
   if (!session) {
     return Response.json({ error: "Not found" }, { status: 404 });
   }
   const body = (await req.json().catch(() => ({}))) as { action?: string; ids?: unknown };
   if (body.action === "clear_dispatched") {
-    const closed = await closeAllDispatched(auth.userId, id, "cleared stuck dispatched from web");
-    if (closed > 0) await touchSessionUpdatedAt(auth.userId, id);
+    const closed = await closeAll(auth.userId, id, "cleared stuck dispatched from web");
+    if (closed > 0) await touch(auth.userId, id);
     return Response.json({
       changed: closed,
-      items: await listSessionDispatch(auth.userId, id, 100),
+      items: await listDispatch(auth.userId, id, 100),
     });
   }
   if (body.action !== "dispatch" && body.action !== "reject") {
@@ -60,6 +89,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   }
   const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === "string") : [];
   if (!ids.length) return Response.json({ error: "ids required" }, { status: 400 });
-  const changed = await decideDispatchItems(auth.userId, id, ids, body.action, session);
-  return Response.json({ changed, items: await listSessionDispatch(auth.userId, id, 100) });
+  const changed = await decide(auth.userId, id, ids, body.action, session);
+  return Response.json({ changed, items: await listDispatch(auth.userId, id, 100) });
+}
+
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleSessionDispatchGet(req, ctx);
+}
+
+export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleSessionDispatchPost(req, ctx);
 }

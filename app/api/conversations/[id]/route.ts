@@ -1,4 +1,4 @@
-import { getSessionUser, jsonError } from "@/lib/auth";
+import { getSessionUser, jsonError, type User } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { getOrCreateGuestIdentity } from "@/lib/free-tier";
 import {
@@ -8,21 +8,48 @@ import {
   renameConversation,
   restoreConversation,
   softDeleteConversation,
+  type Conversation,
+  type MessagesPage,
 } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 
-async function resolveActorId(req: Request): Promise<string> {
-  const user = await getSessionUser(req);
+export type ConversationByIdDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  getSessionUser?: (req: Request) => Promise<User | null>;
+  getOrCreateGuestIdentity?: typeof getOrCreateGuestIdentity;
+  getConversation?: typeof getConversation;
+  listMessagesPage?: typeof listMessagesPage;
+  renameConversation?: typeof renameConversation;
+  restoreConversation?: typeof restoreConversation;
+  softDeleteConversation?: typeof softDeleteConversation;
+  deleteConversation?: typeof deleteConversation;
+};
+
+async function resolveActorId(
+  req: Request,
+  deps: ConversationByIdDeps,
+): Promise<string> {
+  const getSession = deps.getSessionUser ?? getSessionUser;
+  const createGuest = deps.getOrCreateGuestIdentity ?? getOrCreateGuestIdentity;
+  const user = await getSession(req);
   if (user) return user.id;
-  return getOrCreateGuestIdentity(req).guestUserId;
+  return createGuest(req).guestUserId;
 }
 
-export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+/**
+ * GET /api/conversations/[id] — 先 ownership 再讀訊息（防平行讀他人物件）。
+ */
+export async function handleConversationGet(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: ConversationByIdDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    const actorId = await resolveActorId(req);
+    const actorId = await resolveActorId(req, deps);
     const { id } = await ctx.params;
     const url = new URL(req.url);
     const limitRaw = Number(url.searchParams.get("limit") ?? "5");
@@ -42,12 +69,14 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       beforeId,
     };
 
-    // 對話 meta 與訊息頁平行（#8）
-    const [conversation, page] = await Promise.all([
-      getConversation(actorId, id),
-      listMessagesPage(id, pageOpts),
-    ]);
+    const getConv = deps.getConversation ?? getConversation;
+    const listPage = deps.listMessagesPage ?? listMessagesPage;
+
+    // F10：必須先確認對話歸屬，再讀 messages（不得平行預取他人物件）
+    const conversation = (await getConv(actorId, id)) as Conversation | undefined;
     if (!conversation) return Response.json({ error: "找不到對話" }, { status: 404 });
+
+    const page = (await listPage(id, pageOpts)) as MessagesPage;
 
     return Response.json({
       conversation,
@@ -59,23 +88,29 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   }
 }
 
-/** PATCH：重新命名 { title } 或還原 { restore: true } */
-export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export async function handleConversationPatch(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: ConversationByIdDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    const actorId = await resolveActorId(req);
+    const actorId = await resolveActorId(req, deps);
     const { id } = await ctx.params;
     const body = (await req.json()) as { title?: string; restore?: boolean };
+    const restore = deps.restoreConversation ?? restoreConversation;
+    const rename = deps.renameConversation ?? renameConversation;
 
     if (body.restore === true) {
-      const ok = await restoreConversation(actorId, id);
+      const ok = await restore(actorId, id);
       if (!ok) return Response.json({ error: "找不到可還原的對話" }, { status: 404 });
       return Response.json({ ok: true });
     }
 
     if (typeof body.title === "string") {
-      const ok = await renameConversation(actorId, id, body.title);
+      const ok = await rename(actorId, id, body.title);
       if (!ok) return Response.json({ error: "重新命名失敗" }, { status: 400 });
       return Response.json({ ok: true, title: body.title.trim().slice(0, 80) });
     }
@@ -86,24 +121,42 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
   }
 }
 
-/** DELETE：預設軟刪除至垃圾桶；?permanent=1 永久刪除 */
-export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export async function handleConversationDelete(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: ConversationByIdDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    const actorId = await resolveActorId(req);
+    const actorId = await resolveActorId(req, deps);
     const { id } = await ctx.params;
     const permanent = new URL(req.url).searchParams.get("permanent") === "1";
+    const softDel = deps.softDeleteConversation ?? softDeleteConversation;
+    const hardDel = deps.deleteConversation ?? deleteConversation;
 
     if (permanent) {
-      await deleteConversation(actorId, id);
+      await hardDel(actorId, id);
       return Response.json({ ok: true, permanent: true });
     }
 
-    const ok = await softDeleteConversation(actorId, id);
+    const ok = await softDel(actorId, id);
     if (!ok) return Response.json({ error: "找不到對話" }, { status: 404 });
     return Response.json({ ok: true, trashed: true });
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleConversationGet(req, ctx);
+}
+
+export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleConversationPatch(req, ctx);
+}
+
+export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleConversationDelete(req, ctx);
 }

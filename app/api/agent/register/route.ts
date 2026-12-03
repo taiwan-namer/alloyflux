@@ -1,10 +1,19 @@
-import { jsonError, requireAdmin } from "@/lib/auth";
+import { jsonError, requireAdmin, type User } from "@/lib/auth";
 import { registerNode, type RegisterCapabilityInput } from "@/lib/node-registry";
 
 export const dynamic = "force-dynamic";
 
-async function authorizeRegister(req: Request): Promise<void> {
-  const token = process.env.AGENT_REGISTER_TOKEN?.trim();
+export type AgentRegisterDeps = {
+  authorizeRegister?: (req: Request) => Promise<void>;
+  registerNode?: typeof registerNode;
+  agentRegisterToken?: string | undefined;
+};
+
+async function defaultAuthorizeRegister(
+  req: Request,
+  tokenEnv: string | undefined,
+): Promise<void> {
+  const token = (tokenEnv ?? process.env.AGENT_REGISTER_TOKEN)?.trim();
   const h = req.headers.get("authorization") || "";
   const m = h.match(/^Bearer\s+(.+)$/i);
   if (token && m?.[1]?.trim() === token) return;
@@ -12,9 +21,15 @@ async function authorizeRegister(req: Request): Promise<void> {
 }
 
 /** Agent 註冊：需管理員 Session，或 Bearer AGENT_REGISTER_TOKEN */
-export async function POST(req: Request) {
+export async function handleAgentRegisterPost(
+  req: Request,
+  deps: AgentRegisterDeps = {},
+): Promise<Response> {
   try {
-    await authorizeRegister(req);
+    const authorize =
+      deps.authorizeRegister ??
+      ((r: Request) => defaultAuthorizeRegister(r, deps.agentRegisterToken));
+    await authorize(req);
     const body = (await req.json().catch(() => ({}))) as {
       label?: string;
       accountName?: string;
@@ -23,7 +38,8 @@ export async function POST(req: Request) {
       capabilities?: RegisterCapabilityInput[];
     };
 
-    const { node, credential } = await registerNode({
+    const register = deps.registerNode ?? registerNode;
+    const { node, credential } = await register({
       label: body.label,
       accountName: body.accountName,
       maxConcurrency: body.maxConcurrency,
@@ -41,4 +57,8 @@ export async function POST(req: Request) {
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function POST(req: Request) {
+  return handleAgentRegisterPost(req);
 }

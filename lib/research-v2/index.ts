@@ -87,7 +87,14 @@ export {
   type LiveTestMode,
   type LiveBudgetCounters,
 } from "./live-budget";
-export { validatePublicHttpsUrl, isBlockedIp, safeFetchText } from "./ssrf";
+export {
+  validatePublicHttpsUrl,
+  isBlockedIp,
+  safeFetchText,
+  safeFetchOnce,
+  createDefaultPinnedConnect,
+} from "./ssrf";
+export type { SsrfDeps, SsrfPinnedConnect, SsrfPinnedConnectArgs } from "./ssrf";
 
 import { needsWebResearch, shouldSkipLiveResearch } from "../web-research";
 import {

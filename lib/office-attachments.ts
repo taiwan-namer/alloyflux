@@ -65,12 +65,23 @@ async function extractSpreadsheetText(data: ArrayBuffer): Promise<string> {
   return parts.join("\n\n");
 }
 
+export type OfficeExtractDeps = {
+  maxFileBytes?: number;
+  extractPdfText?: (data: ArrayBuffer) => Promise<string>;
+  extractDocxText?: (data: ArrayBuffer) => Promise<string>;
+  extractSpreadsheetText?: (data: ArrayBuffer) => Promise<string>;
+  /** 測試計數：每次真正進入解析器＋1 */
+  onParserCall?: () => void;
+};
+
 export async function extractOfficeAttachmentText(
   file: File,
   maxChars: number,
+  deps: OfficeExtractDeps = {},
 ): Promise<string> {
-  if (file.size > MAX_OFFICE_FILE_BYTES) {
-    throw new Error(`「${file.name}」超過 ${Math.round(MAX_OFFICE_FILE_BYTES / (1024 * 1024))}MB 上限`);
+  const maxBytes = deps.maxFileBytes ?? MAX_OFFICE_FILE_BYTES;
+  if (file.size > maxBytes) {
+    throw new Error(`「${file.name}」超過 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`);
   }
 
   const lower = file.name.toLowerCase();
@@ -81,20 +92,27 @@ export async function extractOfficeAttachmentText(
   const data = await file.arrayBuffer();
   let raw = "";
 
+  const pdf = deps.extractPdfText ?? extractPdfText;
+  const docx = deps.extractDocxText ?? extractDocxText;
+  const sheet = deps.extractSpreadsheetText ?? extractSpreadsheetText;
+
   if (lower.endsWith(".pdf") || file.type === "application/pdf") {
-    raw = await extractPdfText(data);
+    deps.onParserCall?.();
+    raw = await pdf(data);
   } else if (
     lower.endsWith(".docx") ||
     file.type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   ) {
-    raw = await extractDocxText(data);
+    deps.onParserCall?.();
+    raw = await docx(data);
   } else if (
     lower.endsWith(".xlsx") ||
     lower.endsWith(".xls") ||
     file.type === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
     file.type === "application/vnd.ms-excel"
   ) {
-    raw = await extractSpreadsheetText(data);
+    deps.onParserCall?.();
+    raw = await sheet(data);
   } else {
     throw new Error(`不支援的檔案類型：${file.name}`);
   }

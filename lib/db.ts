@@ -169,7 +169,15 @@ function wrapClient(client: SqlClient): Db {
   };
 }
 
+/** 測試用：注入記憶體／spy Db；正式路徑永不設定。override 優先於 E2E 封鎖與真實連線。 */
+let dbOverride: Db | null = null;
+
+export function setDbOverrideForTests(override: Db | null): void {
+  dbOverride = override;
+}
+
 export function db(): Db {
+  if (dbOverride) return dbOverride;
   assertE2EOrPass("db.db");
   return wrapClient(sqlClient());
 }

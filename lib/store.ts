@@ -4,7 +4,7 @@ import {
   upsertConversationState,
   type StateEntry,
 } from "./conversation-state";
-import { hintOf, randomToken } from "./crypto";
+import { hashApiKey, hintOf, isHashedApiKey, isPlaintextApiKey, randomToken } from "./crypto";
 import { db, newId, type Db } from "./db";
 import {
   extractStyleDirectives,
@@ -847,38 +847,57 @@ export interface UserApiKeyPublic {
   label: string;
   keyHint: string;
   createdAt: number;
+  status?: "active" | "revoked";
+  /** @deprecated 列表不得帶秘密；保留型別相容但不填充 */
   apiKey?: string;
 }
 
-/** 列表只回 hint；完整密鑰請走 getUserApiKeySecret（受認證揭示，可重複） */
+/** 列表只回 hint／元資料；不含完整密鑰或雜湊 */
 export async function listUserApiKeys(userId: string): Promise<UserApiKeyPublic[]> {
   return (await db()
     .prepare(
-      `SELECT id, label, key_hint AS "keyHint", created_at AS "createdAt"
-       FROM user_api_keys WHERE user_id = ? ORDER BY created_at DESC`,
+      `SELECT id, label, key_hint AS "keyHint", created_at AS "createdAt",
+              COALESCE(status, 'active') AS status
+       FROM user_api_keys
+       WHERE user_id = ? AND COALESCE(status, 'active') = 'active'
+       ORDER BY created_at DESC`,
     )
     .all(userId)) as unknown as UserApiKeyPublic[];
 }
 
-/** 讀取使用者本人指定金鑰的完整密鑰（供網頁點選載入至本機啟動指令） */
+/**
+ * 僅當儲存仍為明文 sk_ 時可回傳（遷移前／未哈希殘列）。
+ * 雜湊列無法重複揭示——與 F7 單向儲存一致；授權政策未改（仍須本人 session）。
+ */
 export async function getUserApiKeySecret(userId: string, keyId: string): Promise<string | null> {
   const row = (await db()
-    .prepare("SELECT api_key FROM user_api_keys WHERE id = ? AND user_id = ?")
+    .prepare(
+      `SELECT api_key FROM user_api_keys
+       WHERE id = ? AND user_id = ? AND COALESCE(status, 'active') = 'active'`,
+    )
     .get(keyId, userId)) as { api_key?: string } | undefined;
-  return row?.api_key ? String(row.api_key) : null;
+  const material = row?.api_key ? String(row.api_key) : "";
+  if (isPlaintextApiKey(material)) return material;
+  return null;
 }
 
+/** legacy users.api_key 同步：寫入雜湊材料（非明文） */
 export async function syncLegacyUserApiKey(
   userId: string,
-  apiKey: string,
+  apiKeyOrHash: string,
   keyHint: string,
 ): Promise<void> {
+  const stored = isHashedApiKey(apiKeyOrHash)
+    ? apiKeyOrHash
+    : isPlaintextApiKey(apiKeyOrHash)
+      ? hashApiKey(apiKeyOrHash)
+      : apiKeyOrHash;
   await db()
     .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
-    .run(apiKey, keyHint, userId);
+    .run(stored, keyHint, userId);
 }
 
-/** 新增一把金鑰；單次原子 CTE 查詢完成驗證與寫入，完整 apiKey 只在建立當下回傳一次 */
+/** 新增一把金鑰；伺服器只存雜湊；完整 apiKey 只在建立回應揭示一次 */
 export async function createUserApiKey(
   userId: string,
   label?: string,
@@ -887,6 +906,7 @@ export async function createUserApiKey(
   const id = newId();
   const apiKey = `sk_live_${randomToken(24)}`;
   const keyHint = hintOf(apiKey);
+  const stored = hashApiKey(apiKey);
   const now = Date.now();
   const customLabel = (label?.trim() || "").slice(0, 40);
 
@@ -896,17 +916,19 @@ export async function createUserApiKey(
          SELECT id FROM users WHERE id = ?
        ),
        c AS (
-         SELECT COUNT(*)::int AS n FROM user_api_keys WHERE user_id = ?
+         SELECT COUNT(*)::int AS n FROM user_api_keys
+         WHERE user_id = ? AND COALESCE(status, 'active') = 'active'
        ),
        ins AS (
-         INSERT INTO user_api_keys (id, user_id, label, api_key, key_hint, created_at)
+         INSERT INTO user_api_keys (id, user_id, label, api_key, key_hint, created_at, status)
          SELECT
            ?::text,
            u.id,
            CASE WHEN ?::text <> '' THEN ?::text ELSE '金鑰 ' || (c.n + 1)::text END,
            ?::text,
            ?::text,
-           ?::bigint
+           ?::bigint,
+           'active'
          FROM u, c
          WHERE c.n < ?::int
          RETURNING id, label, key_hint AS "keyHint", created_at AS "createdAt"
@@ -925,7 +947,7 @@ export async function createUserApiKey(
       id,
       customLabel,
       customLabel,
-      apiKey,
+      stored,
       keyHint,
       now,
       MAX_USER_API_KEYS,
@@ -948,7 +970,7 @@ export async function createUserApiKey(
   }
 
   if (!opts?.deferLegacySync) {
-    await syncLegacyUserApiKey(userId, apiKey, keyHint);
+    await syncLegacyUserApiKey(userId, stored, keyHint);
   }
 
   return {
@@ -956,21 +978,24 @@ export async function createUserApiKey(
     label: String(row.label ?? (customLabel || `金鑰 ${Number(row.key_count) + 1}`)),
     keyHint: String(row.keyHint ?? keyHint),
     createdAt: Number(row.createdAt ?? now),
+    status: "active",
     apiKey,
   };
 }
 
 export async function syncLegacyUserApiKeyAfterDelete(
   userId: string,
-  deletedApiKey: string,
+  deletedApiKeyMaterial: string,
 ): Promise<void> {
   const primary = (await db().prepare("SELECT api_key FROM users WHERE id = ?").get(userId)) as
     | { api_key: string }
     | undefined;
-  if (primary?.api_key !== deletedApiKey) return;
+  if (primary?.api_key !== deletedApiKeyMaterial) return;
   const next = (await db()
     .prepare(
-      `SELECT api_key, key_hint FROM user_api_keys WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
+      `SELECT api_key, key_hint FROM user_api_keys
+       WHERE user_id = ? AND COALESCE(status, 'active') = 'active'
+       ORDER BY created_at DESC LIMIT 1`,
     )
     .get(userId)) as { api_key: string; key_hint: string } | undefined;
   if (next) {
@@ -978,7 +1003,7 @@ export async function syncLegacyUserApiKeyAfterDelete(
       .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
       .run(next.api_key, next.key_hint, userId);
   } else {
-    // 不以 sk_ 開頭，避免被 findUserByApiKey 誤當成有效金鑰
+    // 不以 sk_／ak_hmac$ 開頭，避免被 findUserByApiKey 誤當成有效金鑰
     const placeholder = `revoked_${randomToken(20)}`;
     await db()
       .prepare("UPDATE users SET api_key = ?, api_key_hint = ? WHERE id = ?")
@@ -986,19 +1011,35 @@ export async function syncLegacyUserApiKeyAfterDelete(
   }
 }
 
-/** 刪除指定金鑰（立即失效）；單次 DELETE RETURNING 完成，不可刪他人金鑰 */
+/** 撤銷指定金鑰（軟撤銷；立即失效）；不可撤銷他人金鑰 */
 export async function deleteUserApiKey(
   userId: string,
   keyId: string,
   opts?: { deferLegacySync?: boolean },
 ): Promise<{ deleted: boolean; deletedApiKey?: string }> {
-  const row = (await db()
-    .prepare("DELETE FROM user_api_keys WHERE id = ? AND user_id = ? RETURNING api_key")
-    .get(keyId, userId)) as { api_key: string } | undefined;
-  if (!row) return { deleted: false };
+  const existing = (await db()
+    .prepare(
+      `SELECT api_key, COALESCE(status, 'active') AS status
+       FROM user_api_keys WHERE id = ? AND user_id = ?`,
+    )
+    .get(keyId, userId)) as { api_key: string; status: string } | undefined;
+  if (!existing || existing.status === "revoked") return { deleted: false };
+
+  let material = String(existing.api_key);
+  if (isPlaintextApiKey(material)) material = hashApiKey(material);
+  const now = Date.now();
+  const updated = (await db()
+    .prepare(
+      `UPDATE user_api_keys
+       SET status = 'revoked', revoked_at = ?, api_key = ?
+       WHERE id = ? AND user_id = ? AND COALESCE(status, 'active') = 'active'
+       RETURNING api_key`,
+    )
+    .get(now, material, keyId, userId)) as { api_key: string } | undefined;
+  if (!updated) return { deleted: false };
 
   if (!opts?.deferLegacySync) {
-    await syncLegacyUserApiKeyAfterDelete(userId, row.api_key);
+    await syncLegacyUserApiKeyAfterDelete(userId, updated.api_key);
   }
-  return { deleted: true, deletedApiKey: row.api_key };
+  return { deleted: true, deletedApiKey: updated.api_key };
 }

@@ -1,15 +1,26 @@
-import { jsonError, requireAdmin } from "@/lib/auth";
+import { jsonError, requireAdmin, type User } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { listNodes } from "@/lib/node-registry";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export type NodesEgressDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  requireAdmin?: (req: Request) => Promise<User>;
+  listNodes?: typeof listNodes;
+};
+
+export async function handleNodesEgressGet(
+  req: Request,
+  deps: NodesEgressDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    await requireAdmin(req);
-    const nodes = await listNodes();
+    await (deps.requireAdmin ?? requireAdmin)(req);
+    const nodesFn = deps.listNodes ?? listNodes;
+    const nodes = await nodesFn();
     return Response.json({
       online: nodes.filter((n) => n.online).length,
       total: nodes.length,
@@ -27,4 +38,8 @@ export async function GET(req: Request) {
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function GET(req: Request) {
+  return handleNodesEgressGet(req);
 }

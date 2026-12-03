@@ -5,6 +5,7 @@ import {
   readCookie,
   sessionCookieHeader,
   upsertGoogleUser,
+  type User,
   type UserRole,
 } from "@/lib/auth";
 import { hmacVerify } from "@/lib/crypto";
@@ -44,8 +45,27 @@ function parseState(token: string): ParsedState | null {
   }
 }
 
-export async function GET(req: Request) {
-  if (!buyerGoogleConfigured()) {
+export type GoogleCallbackDeps = {
+  buyerGoogleConfigured?: () => boolean;
+  buyerGoogleRedirectUri?: (req?: Request) => string;
+  upsertGoogleUser?: typeof upsertGoogleUser;
+  /** 測試注入：略過 Google token／profile 外連 */
+  exchangeCode?: (input: {
+    code: string;
+    redirectUri: string;
+  }) => Promise<{ email: string; name?: string } | null>;
+};
+
+/**
+ * GET /api/auth/google/callback
+ * 離線可驗：未設定／invalid_state（不出站）。完整 code 交換需外連 → 僅經 exchangeCode stub。
+ */
+export async function handleGoogleCallbackGet(
+  req: Request,
+  deps: GoogleCallbackDeps = {},
+): Promise<Response> {
+  const configured = deps.buyerGoogleConfigured ?? buyerGoogleConfigured;
+  if (!configured()) {
     return Response.redirect(new URL("/?auth_error=google_disabled", req.url));
   }
 
@@ -59,49 +79,63 @@ export async function GET(req: Request) {
     return Response.redirect(new URL("/?auth_error=invalid_state", req.url));
   }
 
-  const redirectUri = buyerGoogleRedirectUri(req);
-  const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      code,
-      client_id: process.env.BUYER_GOOGLE_CLIENT_ID!,
-      client_secret: process.env.BUYER_GOOGLE_CLIENT_SECRET!,
-      redirect_uri: redirectUri,
-      grant_type: "authorization_code",
-    }),
-  });
-  if (!tokenRes.ok) {
-    return Response.redirect(new URL("/?auth_error=token_exchange", req.url));
-  }
-  const tokens = (await tokenRes.json()) as { access_token?: string };
-  if (!tokens.access_token) {
-    return Response.redirect(new URL("/?auth_error=no_access_token", req.url));
-  }
+  const redirectUri = (deps.buyerGoogleRedirectUri ?? buyerGoogleRedirectUri)(req);
 
-  const profileRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
-    headers: { Authorization: `Bearer ${tokens.access_token}` },
-  });
-  if (!profileRes.ok) {
-    return Response.redirect(new URL("/?auth_error=profile", req.url));
-  }
-  const profile = (await profileRes.json()) as {
-    email?: string;
-    name?: string;
-    given_name?: string;
-    family_name?: string;
-  };
-  if (!profile.email) {
-    return Response.redirect(new URL("/?auth_error=no_email", req.url));
-  }
-
-  const googleName =
-    profile.name?.trim() ||
-    [profile.given_name, profile.family_name].filter(Boolean).join(" ").trim() ||
-    undefined;
   try {
-    const user = await upsertGoogleUser({
-      email: profile.email,
+    let email: string;
+    let googleName: string | undefined;
+    if (deps.exchangeCode) {
+      const profile = await deps.exchangeCode({ code, redirectUri });
+      if (!profile?.email) {
+        return Response.redirect(new URL("/?auth_error=no_email", req.url));
+      }
+      email = profile.email;
+      googleName = profile.name;
+    } else {
+      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          code,
+          client_id: process.env.BUYER_GOOGLE_CLIENT_ID!,
+          client_secret: process.env.BUYER_GOOGLE_CLIENT_SECRET!,
+          redirect_uri: redirectUri,
+          grant_type: "authorization_code",
+        }),
+      });
+      if (!tokenRes.ok) {
+        return Response.redirect(new URL("/?auth_error=token_exchange", req.url));
+      }
+      const tokens = (await tokenRes.json()) as { access_token?: string };
+      if (!tokens.access_token) {
+        return Response.redirect(new URL("/?auth_error=no_access_token", req.url));
+      }
+
+      const profileRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      });
+      if (!profileRes.ok) {
+        return Response.redirect(new URL("/?auth_error=profile", req.url));
+      }
+      const profile = (await profileRes.json()) as {
+        email?: string;
+        name?: string;
+        given_name?: string;
+        family_name?: string;
+      };
+      if (!profile.email) {
+        return Response.redirect(new URL("/?auth_error=no_email", req.url));
+      }
+      email = profile.email;
+      googleName =
+        profile.name?.trim() ||
+        [profile.given_name, profile.family_name].filter(Boolean).join(" ").trim() ||
+        undefined;
+    }
+
+    const upsert = deps.upsertGoogleUser ?? upsertGoogleUser;
+    const user: User = await upsert({
+      email,
       name: googleName,
       role: parsedState.role,
     });
@@ -114,7 +148,11 @@ export async function GET(req: Request) {
     return new Response(null, { status: 302, headers });
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    const code = /timeout|ECONN|DATABASE|connect/i.test(msg) ? "db_timeout" : "db_error";
-    return Response.redirect(new URL(`/?auth_error=${code}`, req.url));
+    const errCode = /timeout|ECONN|DATABASE|connect/i.test(msg) ? "db_timeout" : "db_error";
+    return Response.redirect(new URL(`/?auth_error=${errCode}`, req.url));
   }
+}
+
+export async function GET(req: Request) {
+  return handleGoogleCallbackGet(req);
 }

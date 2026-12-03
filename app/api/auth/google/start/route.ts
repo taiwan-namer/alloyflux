@@ -10,8 +10,19 @@ function sanitizeNextPath(raw: string | null, role: "buyer" | "supplier"): strin
   return raw;
 }
 
-export async function GET(req: Request) {
-  if (!buyerGoogleConfigured()) {
+export type GoogleStartDeps = {
+  buyerGoogleConfigured?: () => boolean;
+  buyerGoogleRedirectUri?: (req?: Request) => string;
+  clientId?: string;
+};
+
+/** GET /api/auth/google/start — 公開 OAuth 啟動；缺設定 503 */
+export async function handleGoogleStartGet(
+  req: Request,
+  deps: GoogleStartDeps = {},
+): Promise<Response> {
+  const configured = deps.buyerGoogleConfigured ?? buyerGoogleConfigured;
+  if (!configured()) {
     return Response.json({ error: "未設定 BUYER_GOOGLE_CLIENT_ID" }, { status: 503 });
   }
 
@@ -27,9 +38,10 @@ export async function GET(req: Request) {
   });
   const stateToken = `${Buffer.from(stateObj).toString("base64url")}.${hmacSign(stateObj)}`;
 
-  const redirectUri = buyerGoogleRedirectUri(req);
+  const redirectUri = (deps.buyerGoogleRedirectUri ?? buyerGoogleRedirectUri)(req);
+  const clientId = deps.clientId ?? process.env.BUYER_GOOGLE_CLIENT_ID!;
   const params = new URLSearchParams({
-    client_id: process.env.BUYER_GOOGLE_CLIENT_ID!,
+    client_id: clientId,
     redirect_uri: redirectUri,
     response_type: "code",
     scope: "openid email profile",
@@ -46,4 +58,8 @@ export async function GET(req: Request) {
       "set-cookie": `aup_oauth_state=${stateToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${secure}`,
     },
   });
+}
+
+export async function GET(req: Request) {
+  return handleGoogleStartGet(req);
 }

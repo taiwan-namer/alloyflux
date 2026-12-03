@@ -16,12 +16,24 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import {
+  evaluateP95Abort,
+  evaluateRssAbort,
+  MAX_LOAD_REQUESTS,
+  P95_ABORT_MS,
+  RSS_LIMIT_MIB,
+} from "./load-abort-policy.mts";
 
 const ROOT = process.cwd();
 const OUT_DIR = join(ROOT, "tmp", "sec4-load");
-const RSS_LIMIT_MIB = 512;
-const P95_ABORT_MS = 2000;
-const MAX_LOAD_REQUESTS = 410;
+
+export {
+  evaluateP95Abort,
+  evaluateRssAbort,
+  MAX_LOAD_REQUESTS,
+  P95_ABORT_MS,
+  RSS_LIMIT_MIB,
+} from "./load-abort-policy.mts";
 
 type StageResult = {
   name: string;
@@ -89,8 +101,9 @@ function startRssMonitor(getPids: () => number[]) {
       const mib = getProcessRssMiB(pid);
       if (mib == null) continue;
       if (mib > rssPeakMiB) rssPeakMiB = mib;
-      if (mib > RSS_LIMIT_MIB) {
-        abortRequested = `RSS ${mib.toFixed(1)} MiB > ${RSS_LIMIT_MIB} MiB (pid=${pid})`;
+      const decision = evaluateRssAbort(mib, pid);
+      if (decision.abort && decision.reason) {
+        abortRequested = decision.reason;
       }
     }
   }, 1000);
@@ -406,13 +419,13 @@ async function runK6Stage(opts: {
   let abortReason = abortRequested || undefined;
   let completed = exitCode === 0 && !aborted;
 
-  if (
-    parsed.p95 != null &&
-    parsed.httpReqs >= 10 &&
-    parsed.p95 > P95_ABORT_MS
-  ) {
+  const p95Decision = evaluateP95Abort({
+    p95: parsed.p95,
+    httpReqs: parsed.httpReqs,
+  });
+  if (p95Decision.abort) {
     aborted = true;
-    abortReason = `p95 ${parsed.p95}ms > ${P95_ABORT_MS}ms after ${parsed.httpReqs} reqs`;
+    abortReason = p95Decision.reason;
     completed = false;
   }
 

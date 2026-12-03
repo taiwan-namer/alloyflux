@@ -1,4 +1,4 @@
-import { jsonError, requireSupplier } from "@/lib/auth";
+import { jsonError, requireSupplier, type User } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { BASE_URL } from "@/lib/providers";
 import {
@@ -10,23 +10,49 @@ import {
 
 export const dynamic = "force-dynamic";
 
+export type SourcesRouteDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  requireSupplier?: (req: Request) => Promise<User>;
+  listSourcesForUser?: typeof listSourcesForUser;
+  addSource?: typeof addSource;
+  verifyKey?: (
+    provider: SourceProvider,
+    apiKey: string,
+  ) => Promise<{ ok: boolean; message: string }>;
+};
+
 /** 供給者／管理員：綁訂閱與 API Key 貨源（供給者僅見自己的） */
-export async function GET(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export async function handleSourcesGet(
+  req: Request,
+  deps: SourcesRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    const user = await requireSupplier(req);
-    return Response.json(await listSourcesForUser(user));
+    const requireSup = deps.requireSupplier ?? requireSupplier;
+    const user = await requireSup(req);
+    const list = deps.listSourcesForUser ?? listSourcesForUser;
+    return Response.json(await list(user));
   } catch (e) {
     return jsonError(e);
   }
 }
 
-export async function POST(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export async function GET(req: Request) {
+  return handleSourcesGet(req);
+}
+
+export async function handleSourcesPost(
+  req: Request,
+  deps: SourcesRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    const user = await requireSupplier(req);
+    const requireSup = deps.requireSupplier ?? requireSupplier;
+    const user = await requireSup(req);
     const body = (await req.json()) as {
       label?: string;
       kind: SourceKind;
@@ -34,6 +60,9 @@ export async function POST(req: Request) {
       apiKey: string;
       priority?: number;
       monthlyCapPoints?: number | null;
+      /** 客戶端偽造欄位：產品忽略，僅以 session user.id 為 owner */
+      ownerUserId?: string;
+      userId?: string;
     };
     if (!["supplier", "platform"].includes(body.kind)) return Response.json({ error: "kind 不正確" }, { status: 400 });
     if (!user.isAdmin && body.kind === "platform") {
@@ -43,10 +72,12 @@ export async function POST(req: Request) {
       return Response.json({ error: "provider 不正確" }, { status: 400 });
     if (!body.apiKey?.trim()) return Response.json({ error: "請填入 API Key" }, { status: 400 });
 
-    const check = await verifyKey(body.provider, body.apiKey.trim());
+    const verify = deps.verifyKey ?? verifyKey;
+    const check = await verify(body.provider, body.apiKey.trim());
     if (!check.ok) return Response.json({ error: `Key 驗證失敗：${check.message}` }, { status: 400 });
 
-    await addSource({
+    const add = deps.addSource ?? addSource;
+    await add({
       label: body.label ?? "",
       kind: body.kind,
       provider: body.provider,
@@ -59,6 +90,10 @@ export async function POST(req: Request) {
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function POST(req: Request) {
+  return handleSourcesPost(req);
 }
 
 async function verifyKey(provider: SourceProvider, apiKey: string): Promise<{ ok: boolean; message: string }> {

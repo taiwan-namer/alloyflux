@@ -1,23 +1,44 @@
 import { cloudDbProxy } from "@/lib/cloud-api";
 import { authenticatePlatformApiKey } from "@/lib/platform-api-auth";
 import { createRetro, listRetros, listStrategyPlans, listStrategyRuns } from "@/lib/strategy-loop";
+import type { User } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export type RetrosRouteDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: (req: Request) => Promise<{ user: User; keyHint: string } | null>;
+  listRetros?: typeof listRetros;
+  createRetro?: typeof createRetro;
+  listStrategyRuns?: typeof listStrategyRuns;
+  listStrategyPlans?: typeof listStrategyPlans;
+};
+
+export async function handleRetrosGet(
+  req: Request,
+  deps: RetrosRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticatePlatformApiKey(req);
+  const authenticate = deps.authenticate ?? authenticatePlatformApiKey;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const url = new URL(req.url);
   const limit = Number(url.searchParams.get("limit") || "10");
-  return Response.json({ retros: await listRetros(auth.user.id, limit) });
+  const list = deps.listRetros ?? listRetros;
+  return Response.json({ retros: await list(auth.user.id, limit) });
 }
 
-export async function POST(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export async function handleRetrosPost(
+  req: Request,
+  deps: RetrosRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticatePlatformApiKey(req);
+  const authenticate = deps.authenticate ?? authenticatePlatformApiKey;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
   const body = (await req.json().catch(() => ({}))) as {
@@ -27,11 +48,15 @@ export async function POST(req: Request) {
     auto?: boolean;
   };
 
+  const listRuns = deps.listStrategyRuns ?? listStrategyRuns;
+  const listPlans = deps.listStrategyPlans ?? listStrategyPlans;
+  const create = deps.createRetro ?? createRetro;
+
   let summary = body.summary;
   let nextHypotheses = body.nextHypotheses;
   if (body.auto || !summary) {
-    const runs = await listStrategyRuns(auth.user.id, 50);
-    const plans = await listStrategyPlans(auth.user.id, { limit: 50 });
+    const runs = await listRuns(auth.user.id, 50);
+    const plans = await listPlans(auth.user.id, { limit: 50 });
     const windowMs = (body.windowHours ?? 12) * 3600_000;
     const since = Date.now() - windowMs;
     const recentRuns = runs.filter((r) => r.createdAt >= since);
@@ -56,11 +81,19 @@ export async function POST(req: Request) {
     }
   }
 
-  const created = await createRetro({
+  const created = await create({
     userId: auth.user.id,
     windowHours: body.windowHours ?? 12,
     summary,
     nextHypotheses,
   });
   return Response.json({ retro: { id: created.id, summary, nextHypotheses } });
+}
+
+export async function GET(req: Request) {
+  return handleRetrosGet(req);
+}
+
+export async function POST(req: Request) {
+  return handleRetrosPost(req);
 }

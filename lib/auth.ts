@@ -1,5 +1,15 @@
 import { db, newId } from "./db";
-import { hashPassword, hintOf, hmacSign, hmacVerify, randomToken, verifyPassword } from "./crypto";
+import {
+  hashApiKey,
+  hashPassword,
+  hintOf,
+  hmacSign,
+  hmacVerify,
+  isHashedApiKey,
+  randomToken,
+  verifyPassword,
+} from "./crypto";
+import { isPlaintextCompatEnabled } from "./user-api-key-lifecycle";
 import { topUp } from "./store";
 
 export const SESSION_COOKIE = "aup_session";
@@ -90,17 +100,33 @@ export async function findUserByEmail(
 
 export async function findUserByApiKey(apiKey: string): Promise<User | null> {
   if (!apiKey?.startsWith("sk_")) return null;
-  // 優先：可多把管理的 user_api_keys
+  const hashed = hashApiKey(apiKey);
+  const allowPlain = isPlaintextCompatEnabled();
+
+  // 優先：user_api_keys（雜湊；可選明文相容窗）；排除已撤銷
   const viaKeys = (await db()
     .prepare(
-      `SELECT u.* FROM user_api_keys k
-       JOIN users u ON u.id = k.user_id
-       WHERE k.api_key = ?`,
+      allowPlain
+        ? `SELECT u.* FROM user_api_keys k
+           JOIN users u ON u.id = k.user_id
+           WHERE COALESCE(k.status, 'active') = 'active'
+             AND (k.api_key = ? OR k.api_key = ?)`
+        : `SELECT u.* FROM user_api_keys k
+           JOIN users u ON u.id = k.user_id
+           WHERE COALESCE(k.status, 'active') = 'active'
+             AND k.api_key = ?`,
     )
-    .get(apiKey)) as UserRow | undefined;
+    .get(...(allowPlain ? [hashed, apiKey] : [hashed]))) as UserRow | undefined;
   if (viaKeys) return rowToUser(viaKeys);
-  // 相容：尚未遷移的舊版單一 users.api_key
-  const row = (await db().prepare("SELECT * FROM users WHERE api_key = ?").get(apiKey)) as UserRow | undefined;
+
+  // 相容：users.api_key（雜湊或明文窗）
+  const row = (await db()
+    .prepare(
+      allowPlain
+        ? "SELECT * FROM users WHERE api_key = ? OR api_key = ?"
+        : "SELECT * FROM users WHERE api_key = ?",
+    )
+    .get(...(allowPlain ? [hashed, apiKey] : [hashed]))) as UserRow | undefined;
   return row ? rowToUser(row) : null;
 }
 
@@ -127,21 +153,23 @@ export async function createUser(input: {
   }
 
   const now = Date.now();
+  const keyHint = hintOf(apiKey);
+  const stored = hashApiKey(apiKey);
   await db()
     .prepare(
       `INSERT INTO users (id, email, name, password_hash, api_key, api_key_hint, role, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(id, email, name, passwordHash, apiKey, hintOf(apiKey), role, now);
+    .run(id, email, name, passwordHash, stored, keyHint, role, now);
 
-  // 同步寫入可多把管理的金鑰表（註冊預設一把）
+  // 同步寫入可多把管理的金鑰表（註冊預設一把；只存雜湊）
   try {
     await db()
       .prepare(
-        `INSERT OR IGNORE INTO user_api_keys (id, user_id, label, api_key, key_hint, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO user_api_keys (id, user_id, label, api_key, key_hint, created_at, status)
+         VALUES (?, ?, ?, ?, ?, ?, 'active')`,
       )
-      .run(newId(), id, "預設金鑰", apiKey, hintOf(apiKey), now);
+      .run(newId(), id, "預設金鑰", stored, keyHint, now);
   } catch {
     // 表尚未建立時略過；open()/migrate 會補
   }
@@ -230,12 +258,17 @@ export function readCookie(req: Request, name: string): string | null {
   return null;
 }
 
-export async function getSessionUser(req: Request): Promise<User | null> {
+/** 可選注入使用者查找（儲存邊界）；Cookie HMAC 仍走 parseSessionToken。 */
+export async function getSessionUser(
+  req: Request,
+  opts?: { findUserById?: (id: string) => Promise<User | null> },
+): Promise<User | null> {
   const token = readCookie(req, SESSION_COOKIE);
   if (!token) return null;
   const userId = parseSessionToken(token);
   if (!userId) return null;
-  return findUserById(userId);
+  const lookup = opts?.findUserById ?? findUserById;
+  return lookup(userId);
 }
 
 export function requireSessionUserId(req: Request): string {
@@ -315,18 +348,27 @@ export type PublicUser = {
 };
 
 export function publicUser(u: User): PublicUser {
-  const hint = (u.apiKeyHint || "").trim() || (u.apiKey ? hintOf(u.apiKey) : "");
+  const hint = (u.apiKeyHint || "").trim() || (isPlaintextApiKeyHintFallback(u.apiKey) ? hintOf(u.apiKey) : "");
+  const material = u.apiKey || "";
+  const hasApiKey =
+    Boolean(material) &&
+    !material.startsWith("revoked_") &&
+    (material.startsWith("sk_") || isHashedApiKey(material));
   return {
     id: u.id,
     email: u.email,
     name: u.name,
     apiKeyHint: hint,
-    hasApiKey: Boolean(u.apiKey?.startsWith("sk_")),
+    hasApiKey,
     role: u.role,
     isAdmin: u.isAdmin,
     isSupplier: u.isSupplier,
     isBuyer: u.isBuyer,
   };
+}
+
+function isPlaintextApiKeyHintFallback(stored: string | undefined): boolean {
+  return Boolean(stored?.startsWith("sk_"));
 }
 
 export function homePathFor(u: User): string {

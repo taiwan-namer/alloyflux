@@ -52,21 +52,36 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   return handleGetApiKeyReveal(req, ctx);
 }
 
+export type DeleteApiKeyDeps = {
+  requireSessionUserId?: (req: Request) => string;
+  deleteUserApiKey?: typeof deleteUserApiKey;
+  cloudProxy?: (req: Request) => Promise<Response | null>;
+  syncLegacy?: typeof syncLegacyUserApiKeyAfterDelete;
+};
+
 /** 刪除／撤銷指定金鑰（立即失效，單次 DB 往返完成） */
-export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export async function handleDeleteApiKey(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: DeleteApiKeyDeps = {},
+): Promise<Response> {
+  const cloudProxy = deps.cloudProxy ?? cloudDbProxy;
+  const proxied = await cloudProxy(req);
   if (proxied) return proxied;
   try {
-    const userId = requireSessionUserId(req);
+    const requireUid = deps.requireSessionUserId ?? requireSessionUserId;
+    const userId = requireUid(req);
     const { id } = await ctx.params;
     if (!id?.trim()) return Response.json({ error: "缺少金鑰 id" }, { status: 400 });
-    const res = await deleteUserApiKey(userId, id.trim(), { deferLegacySync: true });
+    const del = deps.deleteUserApiKey ?? deleteUserApiKey;
+    const res = await del(userId, id.trim(), { deferLegacySync: true });
     if (!res.deleted) return Response.json({ error: "找不到金鑰或無權限" }, { status: 404 });
     if (res.deletedApiKey) {
       const deletedApiKey = res.deletedApiKey;
+      const syncLegacy = deps.syncLegacy ?? syncLegacyUserApiKeyAfterDelete;
       after(async () => {
         try {
-          await syncLegacyUserApiKeyAfterDelete(userId, deletedApiKey);
+          await syncLegacy(userId, deletedApiKey);
         } catch {
           /* ignore legacy sync failure */
         }
@@ -84,4 +99,8 @@ export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleDeleteApiKey(req, ctx);
 }

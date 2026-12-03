@@ -1,4 +1,4 @@
-import { jsonError, requireAdmin } from "@/lib/auth";
+import { jsonError, requireAdmin, type User } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
 import {
   createStrategyTemplate,
@@ -8,23 +8,39 @@ import type { RecommendedModelSlot } from "@/lib/strategy-templates";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export type AdminTemplatesRouteDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  requireAdmin?: (req: Request) => Promise<User>;
+  listTemplates?: typeof listStrategyTemplatesFromDb;
+  createTemplate?: typeof createStrategyTemplate;
+};
+
+export async function handleAdminTemplatesGet(
+  req: Request,
+  deps: AdminTemplatesRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    await requireAdmin(req);
-    const templates = await listStrategyTemplatesFromDb({ includeDisabled: true });
+    await (deps.requireAdmin ?? requireAdmin)(req);
+    const list = deps.listTemplates ?? listStrategyTemplatesFromDb;
+    const templates = await list({ includeDisabled: true });
     return Response.json({ templates });
   } catch (e) {
     return jsonError(e);
   }
 }
 
-export async function POST(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export async function handleAdminTemplatesPost(
+  req: Request,
+  deps: AdminTemplatesRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    await requireAdmin(req);
+    await (deps.requireAdmin ?? requireAdmin)(req);
     const body = (await req.json().catch(() => ({}))) as {
       id?: string;
       name?: string;
@@ -40,7 +56,8 @@ export async function POST(req: Request) {
     if (!body.id?.trim() || !body.name?.trim()) {
       return Response.json({ error: "id 與 name 必填" }, { status: 400 });
     }
-    const created = await createStrategyTemplate({
+    const create = deps.createTemplate ?? createStrategyTemplate;
+    const created = await create({
       id: body.id,
       name: body.name,
       description: body.description,
@@ -56,4 +73,12 @@ export async function POST(req: Request) {
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function GET(req: Request) {
+  return handleAdminTemplatesGet(req);
+}
+
+export async function POST(req: Request) {
+  return handleAdminTemplatesPost(req);
 }

@@ -394,6 +394,7 @@ export function extractPublishedAtFromHtml(html: string): string | undefined {
 export async function fetchPageExcerpt(
   uri: string,
   signal?: AbortSignal,
+  deps?: import("./research-v2/ssrf").SsrfDeps,
 ): Promise<ResearchPage | null> {
   if (!/^https:\/\//i.test(uri)) {
     return {
@@ -406,7 +407,7 @@ export async function fetchPageExcerpt(
   }
 
   const { safeFetchText } = await import("./research-v2/ssrf");
-  const fetched = await safeFetchText(uri, { signal, maxBytes: 500_000 });
+  const fetched = await safeFetchText(uri, { signal, maxBytes: 500_000, deps });
   if (!fetched.ok || !fetched.body) {
     return {
       uri: fetched.resolvedUrl || uri,
@@ -470,6 +471,7 @@ export async function resolveSourceUrlsFast(
   signal?: AbortSignal,
   maxUrls = 12,
   budgetMs = 2_200,
+  deps?: import("./research-v2/ssrf").SsrfDeps,
 ): Promise<Map<string, string>> {
   const resolvedByOriginalUri = new Map<string, string>();
   const redirects = sources
@@ -477,7 +479,7 @@ export async function resolveSourceUrlsFast(
     .slice(0, maxUrls);
   if (!redirects.length) return resolvedByOriginalUri;
 
-  const { validatePublicHttpsUrl } = await import("./research-v2/ssrf");
+  const { safeFetchOnce, validatePublicHttpsUrl } = await import("./research-v2/ssrf");
   const ctrl = new AbortController();
   const onParentAbort = () => ctrl.abort();
   if (signal?.aborted) ctrl.abort();
@@ -486,24 +488,21 @@ export async function resolveSourceUrlsFast(
 
   await Promise.allSettled(
     redirects.map(async (s) => {
-      const check = await validatePublicHttpsUrl(s.uri);
-      if (!check.ok) return;
-      const res = await fetch(check.url.toString(), {
-        method: "GET",
-        redirect: "manual",
+      // 與 safeFetchText 同路徑：驗證後釘選公開 IP 至 connector，禁止裸 fetch
+      const once = await safeFetchOnce(s.uri, {
         signal: ctrl.signal,
+        deps,
+        method: "GET",
+        maxBytes: 0,
         headers: { "User-Agent": "Mozilla/5.0 (compatible; AlloyFluxBot/1.0)" },
       });
-      try {
-        await res.body?.cancel();
-      } catch {
-        /* ignore */
-      }
-      const loc = res.headers.get("location")?.trim();
+      if (!once.ok) return;
+      const locRaw = once.headers.location;
+      const loc = (Array.isArray(locRaw) ? locRaw[0] : locRaw)?.trim();
       if (!loc) return;
-      const target = new URL(loc, check.url).toString();
+      const target = new URL(loc, once.url).toString();
       if (/^https:\/\//i.test(target) && !GOOGLE_REDIRECT_HOST_RE.test(hostnameOf(target))) {
-        const targetCheck = await validatePublicHttpsUrl(target);
+        const targetCheck = await validatePublicHttpsUrl(target, deps);
         if (targetCheck.ok) {
           resolvedByOriginalUri.set(s.uri, cleanSourceUrl(target));
         }
@@ -523,6 +522,7 @@ export async function fetchPagesWithResolutions(
   signal?: AbortSignal,
   limit = MAX_RESEARCH_PAGES,
   queryHint?: string,
+  deps?: import("./research-v2/ssrf").SsrfDeps,
 ): Promise<{ pages: ResearchPage[]; resolvedByOriginalUri: Map<string, string> }> {
   // 多抓幾候補選：許多網站防爬或只回導覽殼，湊滿 limit 篇有效正文立刻提早收工，不等其餘慢站超時
   const candidateLimit = Math.min(sources.length, Math.max(limit * 2 + 2, limit));
@@ -549,7 +549,7 @@ export async function fetchPagesWithResolutions(
     const timer = setTimeout(finish, PAGE_FETCH_BATCH_BUDGET_MS);
 
     for (const s of picked) {
-      fetchPageExcerpt(s.uri, batchCtrl.signal)
+      fetchPageExcerpt(s.uri, batchCtrl.signal, deps)
         .then((page) => {
           if (!page) return;
           const resolvedCandidate = page.resolvedUrl || page.uri;

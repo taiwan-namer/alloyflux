@@ -1028,8 +1028,11 @@ export async function createStrategyPlan(input: {
   rawAnalysis?: string;
   roundIndex?: number;
   status?: StrategyPlanStatus;
-}): Promise<{ id: string }> {
+}): Promise<{ id: string } | null> {
   await ensureTables();
+  // F10：持久化前以 userId+runId 可信歸屬驗證（不得只信呼叫端傳入的 userId 字串）
+  const ownedRun = await getStrategyRun(input.userId, input.runId);
+  if (!ownedRun) return null;
   const id = `plan_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const ts = nowMs();
   await db()

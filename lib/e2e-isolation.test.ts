@@ -60,9 +60,84 @@ describe("e2e-isolation helper", { concurrency: false }, () => {
   });
 });
 
-/** 入口測試尚未驗證（skip；placeholder ≠ 通過）。 */
-describe.skip("app entry fail-closed (deferred; not verified)", () => {
-  it("placeholder", () => assert.ok(true));
+const FETCH_SENTINEL = "FETCH_SENTINEL";
+const CLOUD_DB_PROXY_ERROR = "E2E_ISOLATION blocked: cloud-api.cloudDbProxy";
+
+type FetchFn = typeof globalThis.fetch;
+
+/**
+ * app entry fail-closed：產品入口 A–C（persistOAuthViaCloud／proxyRequestToCloud／cloudDbProxy）
+ * 以 mock fetch 離線驗收；固定輸入 E2E_ISOLATION=1；預期出站 0。
+ */
+describe("app entry fail-closed", { concurrency: false }, () => {
+  it("A/B/C product entries reject with zero fetch hits", async () => {
+    const hadFlag = Object.prototype.hasOwnProperty.call(process.env, "E2E_ISOLATION");
+    const prevFlag = process.env.E2E_ISOLATION;
+    const originalFetch = globalThis.fetch;
+
+    let fetchHits = 0;
+    const sentinelFetch: FetchFn = ((..._args: Parameters<FetchFn>) => {
+      fetchHits += 1;
+      throw new Error(FETCH_SENTINEL);
+    }) as FetchFn;
+
+    try {
+      process.env.E2E_ISOLATION = "1";
+      globalThis.fetch = sentinelFetch;
+
+      fetchHits = 0;
+      let selfOk = false;
+      try {
+        await globalThis.fetch("http://127.0.0.1/e2e-fetch-sentinel");
+      } catch (e) {
+        assert.ok(e instanceof Error);
+        assert.equal(e.message, FETCH_SENTINEL);
+        assert.equal(fetchHits, 1);
+        selfOk = true;
+      }
+      assert.equal(selfOk, true, "fetch sentinel self-check must succeed before loading cloud-api");
+      fetchHits = 0;
+
+      assert.equal(globalThis.fetch, sentinelFetch);
+      const cloudApi = await import("@/lib/cloud-api");
+      assert.equal(fetchHits, 0, "cloud-api load must not call fetch");
+      assert.equal(globalThis.fetch, sentinelFetch, "fetch stub must remain installed after import");
+
+      {
+        const before = fetchHits;
+        await assert.rejects(
+          () => cloudApi.persistOAuthViaCloud({ action: "e2e" }),
+          (e: unknown) =>
+            e instanceof E2EIsolationError && e.surface === "cloud-api.persistOAuthViaCloud",
+        );
+        assert.equal(fetchHits - before, 0, "A callHits must be 0");
+      }
+
+      {
+        const before = fetchHits;
+        await assert.rejects(
+          () => cloudApi.proxyRequestToCloud(new Request("http://127.0.0.1/api/e2e")),
+          (e: unknown) =>
+            e instanceof E2EIsolationError && e.surface === "cloud-api.proxyRequestToCloud",
+        );
+        assert.equal(fetchHits - before, 0, "B callHits must be 0");
+      }
+
+      {
+        const before = fetchHits;
+        const res = await cloudApi.cloudDbProxy(new Request("http://127.0.0.1/api/e2e"));
+        assert.ok(res);
+        assert.equal(res!.status, 503);
+        const body = (await res!.json()) as { error?: string };
+        assert.equal(body.error, CLOUD_DB_PROXY_ERROR);
+        assert.equal(fetchHits - before, 0, "C callHits must be 0");
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (!hadFlag) delete process.env.E2E_ISOLATION;
+      else process.env.E2E_ISOLATION = prevFlag;
+    }
+  });
 });
 
 describe("scripts/e2e-dev.mjs gate", { concurrency: false }, () => {

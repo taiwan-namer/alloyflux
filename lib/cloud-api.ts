@@ -1,13 +1,17 @@
 /**
  * 雲端（Vercel + Supabase）為唯一資料來源。
- * 本機未設 DATABASE_URL 時，讀寫 API 代理到 OAUTH_CLOUD_API_BASE / NEXT_PUBLIC_APP_URL。
+ * 本機未設 DATABASE_URL 時，唯有顯式 ALLOW_CLOUD_PROXY=1 才可代理到
+ * OAUTH_CLOUD_API_BASE / NEXT_PUBLIC_APP_URL（缺 DB 不再自動代理）。
  * 公開站台網址不是密鑰；DATABASE_URL 只應存在於 Vercel。
  *
- * E2E_ISOLATION=1 時：永不 fetch 雲端（fail-closed）；空 DATABASE_URL ≠ 隔離。
+ * E2E_ISOLATION=1 時：永不 fetch 雲端（fail-closed），優先於 opt-in；空 DATABASE_URL ≠ 隔離。
  */
 import { assertE2EOrPass, isE2EIsolationActive } from "@/lib/e2e-isolation";
 
 export const CLOUD_DB_PROXY_HEADER = "x-cloud-db-proxy";
+
+/** 顯式允許本機缺 DB 時代理至雲端；僅嚴格等於 "1" 才啟用（未設／false／其他值皆否）。 */
+export const ALLOW_CLOUD_PROXY_FLAG = "ALLOW_CLOUD_PROXY";
 
 export function hasLocalDatabaseUrl(): boolean {
   return Boolean(
@@ -15,6 +19,11 @@ export function hasLocalDatabaseUrl(): boolean {
       process.env.POSTGRES_URL?.trim() ||
       process.env.SUPABASE_DB_URL?.trim(),
   );
+}
+
+/** 與 E2E／LOGIN_TRUST 同型：僅 ALLOW_CLOUD_PROXY 嚴格等於 1 為 opt-in。 */
+export function isCloudDbProxyOptInActive(): boolean {
+  return process.env.ALLOW_CLOUD_PROXY === "1";
 }
 
 export function cloudApiBase(): string {
@@ -35,6 +44,8 @@ export function shouldProxyToCloudDb(req?: Request): boolean {
   // 相容舊 OAuth 防迴圈標頭
   if (req?.headers.get("x-oauth-no-proxy") === "1") return false;
   if (req?.headers.get("x-admin-no-proxy") === "1") return false;
+  // F8：缺本機 DB 不得自動代理；需顯式 ALLOW_CLOUD_PROXY=1
+  if (!isCloudDbProxyOptInActive()) return false;
   return true;
 }
 

@@ -33,17 +33,30 @@ function htmlPage(opts: {
   );
 }
 
+export type GeminiOAuthCallbackDeps = {
+  publicAppUrl?: () => string;
+  completeOAuthByCode?: typeof completeOAuthByCode;
+  resolveSupplierForOAuthBind?: typeof resolveSupplierForOAuthBind;
+  addOAuthSubscriptionSource?: typeof addOAuthSubscriptionSource;
+  htmlPage?: typeof htmlPage;
+};
+
 /**
  * Google「網頁應用程式」OAuth 正式回呼。
  * Console 需登記：https://<你的網域>/api/oauth/gemini/callback
  * 訪客也可直接串接：用模組回傳的 email 自動建立供給者 session。
  */
-export async function GET(req: Request) {
+export async function handleGeminiOAuthCallbackGet(
+  req: Request,
+  deps: GeminiOAuthCallbackDeps = {},
+): Promise<Response> {
+  const appUrl = deps.publicAppUrl ?? publicAppUrl;
+  const page = deps.htmlPage ?? htmlPage;
   const url = new URL(req.url);
   const err = url.searchParams.get("error");
-  const sourcesHref = `${publicAppUrl()}/sources`;
+  const sourcesHref = `${appUrl()}/sources`;
   if (err) {
-    return htmlPage({
+    return page({
       ok: false,
       title: "授權已取消",
       body: err === "access_denied" ? "您拒絕了 Google 授權。" : `Google 回傳：${err}`,
@@ -54,7 +67,7 @@ export async function GET(req: Request) {
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state") ?? undefined;
   if (!code) {
-    return htmlPage({
+    return page({
       ok: false,
       title: "缺少授權碼",
       body: "回呼網址沒有 code。請回到 /sources 重新點選 Google OAuth。",
@@ -64,18 +77,21 @@ export async function GET(req: Request) {
 
   try {
     const fullUrl = url.toString();
-    const { creds, label, shareLimitPct } = await completeOAuthByCode({
+    const complete = deps.completeOAuthByCode ?? completeOAuthByCode;
+    const { creds, label, shareLimitPct } = await complete({
       codeOrUrl: fullUrl,
       state,
     });
-    const { user, sessionCookie } = await resolveSupplierForOAuthBind(req, { email: creds.email });
-    await addOAuthSubscriptionSource({
+    const resolve = deps.resolveSupplierForOAuthBind ?? resolveSupplierForOAuthBind;
+    const { user, sessionCookie } = await resolve(req, { email: creds.email });
+    const add = deps.addOAuthSubscriptionSource ?? addOAuthSubscriptionSource;
+    await add({
       creds,
       label,
       shareLimitPct,
       ownerUserId: user.id,
     });
-    return htmlPage({
+    return page({
       ok: true,
       title: "✓ 訂閱帳號連結成功",
       body: "已同步剩餘容量，即將返回供給控制台。",
@@ -88,11 +104,15 @@ export async function GET(req: Request) {
     if (req.headers.get("accept")?.includes("application/json")) {
       return jsonError(e);
     }
-    return htmlPage({
+    return page({
       ok: false,
       title: "授權失敗",
       body: message,
       nextHref: sourcesHref,
     });
   }
+}
+
+export async function GET(req: Request) {
+  return handleGeminiOAuthCallbackGet(req);
 }

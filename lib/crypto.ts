@@ -76,3 +76,54 @@ export function verifyPassword(password: string, stored: string): boolean {
 export function randomToken(bytes = 24): string {
   return randomBytes(bytes).toString("base64url");
 }
+
+/** 使用者 API Key 單向雜湊前綴（高熵密鑰；HMAC-SHA256＋既有 APP_SECRET） */
+export const API_KEY_HASH_PREFIX = "ak_hmac$";
+
+/** 將明文 sk_… 轉為可儲存／可索引的單向材料（非自製演算法） */
+export function hashApiKey(apiKey: string): string {
+  const digest = createHmac("sha256", hmacSecret()).update(apiKey, "utf8").digest("base64url");
+  return `${API_KEY_HASH_PREFIX}${digest}`;
+}
+
+export function isHashedApiKey(stored: string | null | undefined): boolean {
+  return Boolean(stored && stored.startsWith(API_KEY_HASH_PREFIX));
+}
+
+/** 儲存值是否為仍可被「重複揭示」的明文 sk_（遷移前／相容窗） */
+export function isPlaintextApiKey(stored: string | null | undefined): boolean {
+  return Boolean(stored && stored.startsWith("sk_"));
+}
+
+/**
+ * 比對 Bearer 明文與儲存材料。
+ * - 雜湊列：HMAC 再 timing-safe 比對
+ * - 明文列：僅在 allowPlaintext 時比對（相容窗；正式預設關）
+ */
+export function apiKeyMaterialMatches(
+  presented: string,
+  stored: string,
+  opts?: { allowPlaintext?: boolean },
+): boolean {
+  if (!presented || !stored) return false;
+  if (isHashedApiKey(stored)) {
+    const expected = hashApiKey(presented);
+    try {
+      const a = Buffer.from(expected);
+      const b = Buffer.from(stored);
+      return a.length === b.length && timingSafeEqual(a, b);
+    } catch {
+      return false;
+    }
+  }
+  if (opts?.allowPlaintext && isPlaintextApiKey(stored) && isPlaintextApiKey(presented)) {
+    try {
+      const a = Buffer.from(stored);
+      const b = Buffer.from(presented);
+      return a.length === b.length && timingSafeEqual(a, b);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}

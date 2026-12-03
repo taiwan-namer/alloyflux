@@ -22,6 +22,7 @@ import {
 } from "../../lib/login-rate-limit";
 import { resolvePlatformApiKeyUser } from "../../lib/platform-api-auth";
 import { SEC3_ISOLATION_ID } from "./env-bootstrap.mjs";
+import { assertNoExternalAttempts, guardAttempts } from "./network-guard.mjs";
 import {
   FIXTURE_API_KEYS,
   FIXTURE_SESSIONS,
@@ -49,6 +50,10 @@ export const ROUTE_BOUNDARIES: Record<string, { boundary: RouteBoundary; note: s
   "POST /__isolation/reset-rate-limit": {
     boundary: "HARNESS_ONLY",
     note: "清空記憶體限流桶；限流階前由外層呼叫",
+  },
+  "GET /__isolation/slow": {
+    boundary: "HARNESS_ONLY",
+    note: "SEC8 abort-guards：固定延遲 stub，供 p95 中止觸發（非產品路由）",
   },
   "POST /api/auth/login": {
     boundary: "REAL_PRODUCT",
@@ -115,11 +120,14 @@ async function dispatch(req: Request): Promise<Response> {
   const path = url.pathname;
 
   if (req.method === "GET" && path === "/__isolation/health") {
+    const external = assertNoExternalAttempts(true);
     return Response.json({
       ok: true,
       isolationId: SEC3_ISOLATION_ID,
       e2e: process.env.E2E_ISOLATION === "1",
-      // 不洩漏環境值／連線字串
+      // 觀測用：守衛攔截／外部嘗試計數（不洩漏環境值／連線字串）
+      guardAttemptCount: guardAttempts.length,
+      externalOutboundCount: external.length,
     });
   }
 
@@ -134,6 +142,20 @@ async function dispatch(req: Request): Promise<Response> {
   if (req.method === "POST" && path === "/__isolation/reset-rate-limit") {
     for (const k of [...rateStore.keys()]) rateStore.delete(k);
     return Response.json({ ok: true, reset: true, isolationId: SEC3_ISOLATION_ID });
+  }
+
+  if (req.method === "GET" && path === "/__isolation/slow") {
+    const rawMs = Number(url.searchParams.get("ms") ?? "0");
+    const ms = Number.isFinite(rawMs) ? Math.min(5_000, Math.max(0, Math.floor(rawMs))) : 0;
+    if (ms > 0) {
+      await new Promise((r) => setTimeout(r, ms));
+    }
+    return Response.json({
+      ok: true,
+      slowMs: ms,
+      isolationId: SEC3_ISOLATION_ID,
+      e2e: process.env.E2E_ISOLATION === "1",
+    });
   }
 
   if (req.method === "POST" && path === "/api/auth/login") {

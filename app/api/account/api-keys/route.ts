@@ -5,14 +5,30 @@ import { createUserApiKey, listUserApiKeys, syncLegacyUserApiKey } from "@/lib/s
 
 export const dynamic = "force-dynamic";
 
+export type AccountApiKeysRouteDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  requireSessionUserId?: (req: Request) => string;
+  listUserApiKeys?: typeof listUserApiKeys;
+  createUserApiKey?: typeof createUserApiKey;
+  syncLegacyUserApiKey?: typeof syncLegacyUserApiKey;
+  /** 預設＝next/server `after`；測試可改為同步執行以隔離排程 */
+  scheduleAfter?: (task: () => void | Promise<void>) => void;
+};
+
 /** 列出目前金鑰（只回 hint，不含完整密鑰） */
-export async function GET(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export async function handleApiKeysGet(
+  req: Request,
+  deps: AccountApiKeysRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    const userId = requireSessionUserId(req);
+    const requireUid = deps.requireSessionUserId ?? requireSessionUserId;
+    const userId = requireUid(req);
+    const list = deps.listUserApiKeys ?? listUserApiKeys;
     return Response.json(
-      { keys: await listUserApiKeys(userId) },
+      { keys: await list(userId) },
       {
         headers: {
           "Cache-Control": "no-store, no-cache, must-revalidate",
@@ -25,17 +41,29 @@ export async function GET(req: Request) {
   }
 }
 
+export async function GET(req: Request) {
+  return handleApiKeysGet(req);
+}
+
 /** 新增一把金鑰；回應含完整 apiKey（僅此一次），單次 DB 往返完成 */
-export async function POST(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export async function handleApiKeysPost(
+  req: Request,
+  deps: AccountApiKeysRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
   try {
-    const userId = requireSessionUserId(req);
+    const requireUid = deps.requireSessionUserId ?? requireSessionUserId;
+    const userId = requireUid(req);
     const body = (await req.json().catch(() => ({}))) as { label?: string };
-    const created = await createUserApiKey(userId, body.label, { deferLegacySync: true });
-    after(async () => {
+    const create = deps.createUserApiKey ?? createUserApiKey;
+    const created = await create(userId, body.label, { deferLegacySync: true });
+    const syncLegacy = deps.syncLegacyUserApiKey ?? syncLegacyUserApiKey;
+    const schedule = deps.scheduleAfter ?? ((task) => after(task));
+    schedule(async () => {
       try {
-        await syncLegacyUserApiKey(userId, created.apiKey, created.keyHint);
+        await syncLegacy(userId, created.apiKey, created.keyHint);
       } catch {
         /* ignore legacy sync failure */
       }
@@ -60,4 +88,8 @@ export async function POST(req: Request) {
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function POST(req: Request) {
+  return handleApiKeysPost(req);
 }

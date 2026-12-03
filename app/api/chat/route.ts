@@ -16,9 +16,27 @@ import {
   updateConversationStateAfterTurn,
 } from "@/lib/conversation-state";
 import { alignedTail, slideMessagesForUpstream } from "@/lib/context-window";
-import { getSessionUser, jsonError } from "@/lib/auth";
+import { getSessionUser, jsonError, type User } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
-import { getFreeDailyStatus, getOrCreateGuestIdentity, isFreeTierModel } from "@/lib/free-tier";
+import {
+  freeQuotaBucketId,
+  getFreeDailyStatus,
+  getOrCreateGuestIdentity,
+  isFreeTierModel,
+  releaseFreeDailySlot,
+  tryReserveFreeDailySlot,
+  type FreeDailyReservationDeps,
+  type GuestSourceResolver,
+} from "@/lib/free-tier";
+import {
+  releaseChatSlot,
+  tryAcquireChatSlot,
+  type ChatConcurrencyDeps,
+} from "@/lib/chat-concurrency";
+import {
+  createSharedRateLimiter,
+  type SharedRateLimiterDeps,
+} from "@/lib/shared-rate-limiter";
 import {
   addUserMessage,
   applyPersonaFromUserMessage,
@@ -55,13 +73,120 @@ function normalizeImages(raw: unknown): ChatImage[] {
   return out;
 }
 
-export async function POST(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export type ChatRouteDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  getSessionUser?: (req: Request) => Promise<User | null>;
+  getOrCreateGuestIdentity?: typeof getOrCreateGuestIdentity;
+  resolveGuestSource?: GuestSourceResolver;
+  getFreeDailyStatus?: typeof getFreeDailyStatus;
+  freeReservation?: FreeDailyReservationDeps;
+  balance?: typeof balance;
+  getConversation?: typeof getConversation;
+  listMessages?: typeof listMessages;
+  createConversation?: typeof createConversation;
+  addUserMessage?: typeof addUserMessage;
+  settleAssistantMessage?: typeof settleAssistantMessage;
+  deleteConversation?: typeof deleteConversation;
+  deleteMessage?: typeof deleteMessage;
+  routeChat?: typeof routeChat;
+  applyPersonaFromUserMessage?: typeof applyPersonaFromUserMessage;
+  buildUserMemoryContext?: typeof buildUserMemoryContext;
+  buildStyleOverrideContext?: typeof buildStyleOverrideContext;
+  buildConversationStateContext?: typeof buildConversationStateContext;
+  updateConversationStateAfterTurn?: typeof updateConversationStateAfterTurn;
+  refineConversationStateWithFlash?: typeof refineConversationStateWithFlash;
+  buildWorkspaceBrief?: typeof buildWorkspaceBrief;
+  preparePlatformResearch?: typeof preparePlatformResearch;
+  resolveAutoModel?: typeof resolveAutoModel;
+  chatConcurrency?: ChatConcurrencyDeps;
+  /** 顯式 shared 模式時走 SharedRateLimitBackend；缺失／出錯不得退回程序內額度 */
+  sharedRateLimit?: SharedRateLimiterDeps;
+};
+
+/**
+ * 可注入依賴的 /api/chat 處理器（隔離／P-02 用）。
+ * 產品 POST 走本函式；正式路徑 deps 為空＝原行為＋訪客來源不信任 XFF＋並行預留。
+ */
+export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
+
+  const getSession = deps.getSessionUser ?? getSessionUser;
+  const createGuest = deps.getOrCreateGuestIdentity ?? getOrCreateGuestIdentity;
+  const freeDaily = deps.getFreeDailyStatus ?? getFreeDailyStatus;
+  const reservationDeps = deps.freeReservation ?? {};
+  const balanceOf = deps.balance ?? balance;
+  const getConv = deps.getConversation ?? getConversation;
+  const listMsgs = deps.listMessages ?? listMessages;
+  const createConv = deps.createConversation ?? createConversation;
+  const addUser = deps.addUserMessage ?? addUserMessage;
+  const settle = deps.settleAssistantMessage ?? settleAssistantMessage;
+  const delConv = deps.deleteConversation ?? deleteConversation;
+  const delMsg = deps.deleteMessage ?? deleteMessage;
+  const chatUpstream = deps.routeChat ?? routeChat;
+  const applyPersona = deps.applyPersonaFromUserMessage ?? applyPersonaFromUserMessage;
+  const userMemory = deps.buildUserMemoryContext ?? buildUserMemoryContext;
+  const styleOverride = deps.buildStyleOverrideContext ?? buildStyleOverrideContext;
+  const convStateCtx = deps.buildConversationStateContext ?? buildConversationStateContext;
+  const updateConvState = deps.updateConversationStateAfterTurn ?? updateConversationStateAfterTurn;
+  const refineFlash = deps.refineConversationStateWithFlash ?? refineConversationStateWithFlash;
+  const workspaceBrief = deps.buildWorkspaceBrief ?? buildWorkspaceBrief;
+  const prepResearch = deps.preparePlatformResearch ?? preparePlatformResearch;
+  const autoResolve = deps.resolveAutoModel ?? resolveAutoModel;
+
+  let freeSlotReserved = false;
+  let reservedBucketId: string | undefined;
+  let reservedViaShared = false;
+  let reservedSharedWindowMs = 86_400_000;
+  /** shared 模式：僅未 settle 時 release（成功扣用保留至視窗到期；對齊無預扣） */
+  let freeSlotSettled = false;
+  const sharedLimiter = createSharedRateLimiter(deps.sharedRateLimit ?? {});
+  const releaseFreeSlotIfNeeded = () => {
+    if (!freeSlotReserved || !reservedBucketId) return;
+    if (reservedViaShared) {
+      if (!freeSlotSettled) {
+        void sharedLimiter.release({
+          key: reservedBucketId,
+          windowMs: reservedSharedWindowMs,
+        });
+      }
+    } else {
+      releaseFreeDailySlot(reservedBucketId, reservationDeps);
+    }
+    freeSlotReserved = false;
+  };
+
+  let chatSlotHeld = false;
+  let chatSlotIdentity: string | undefined;
+  const concurrencyDeps = deps.chatConcurrency ?? {};
+  const releaseChatSlotIfNeeded = () => {
+    if (chatSlotHeld && chatSlotIdentity) {
+      releaseChatSlot(chatSlotIdentity, concurrencyDeps);
+      chatSlotHeld = false;
+    }
+  };
+
   try {
-    const sessionUser = await getSessionUser(req);
-    const guest = sessionUser ? null : getOrCreateGuestIdentity(req);
+    const sessionUser = await getSession(req);
+    const guest = sessionUser
+      ? null
+      : createGuest(req, deps.resolveGuestSource ? { resolveSource: deps.resolveGuestSource } : undefined);
     const userId = sessionUser ? sessionUser.id : guest!.guestUserId;
+
+    const acquired = tryAcquireChatSlot(userId, concurrencyDeps);
+    if (!acquired.ok) {
+      return Response.json(
+        {
+          error: "同時進行中的對話請求過多，請稍候再送",
+          code: "CHAT_CONCURRENCY_LIMIT",
+          max: acquired.max,
+        },
+        { status: 429 },
+      );
+    }
+    chatSlotHeld = true;
+    chatSlotIdentity = userId;
 
     const body = (await req.json()) as {
       conversationId?: string;
@@ -78,14 +203,22 @@ export async function POST(req: Request) {
       webSearchMode?: "auto" | "force" | "off";
     };
 
+    const rejectBeforeStream = (res: Response) => {
+      releaseChatSlotIfNeeded();
+      releaseFreeSlotIfNeeded();
+      return res;
+    };
+
     const isAuto = body.model === AUTO_MODEL_ID;
     const picked = isAuto ? null : findModel(body.model);
-    if (!isAuto && !picked) return Response.json({ error: "未知的模型" }, { status: 400 });
+    if (!isAuto && !picked) {
+      return rejectBeforeStream(Response.json({ error: "未知的模型" }, { status: 400 }));
+    }
 
     const trimmed = (body.content ?? "").trim();
     const images = normalizeImages(body.images);
     if (!trimmed && images.length === 0) {
-      return Response.json({ error: "訊息不能是空的" }, { status: 400 });
+      return rejectBeforeStream(Response.json({ error: "訊息不能是空的" }, { status: 400 }));
     }
 
     const upstreamContent = trimmed || "（見附圖）";
@@ -94,46 +227,120 @@ export async function POST(req: Request) {
       : upstreamContent;
 
     let convId = body.conversationId;
-    const [userBal, convRow, priorRows] = await Promise.all([
-      sessionUser ? balance(sessionUser.id) : Promise.resolve(0),
-      convId ? getConversation(userId, convId) : Promise.resolve(null),
-      convId ? listMessages(convId) : Promise.resolve([]),
-    ]);
-    if (convId && !convRow) {
-      convId = undefined;
+    // F10：先確認對話歸屬，再讀訊息（不得平行預取他人物件）；ownership miss → soft-deny 清 convId，稍後建新對話
+    const userBal = sessionUser ? await balanceOf(sessionUser.id) : 0;
+    let prior: Awaited<ReturnType<typeof listMsgs>> = [];
+    if (convId) {
+      const convRow = await getConv(userId, convId);
+      if (!convRow) {
+        convId = undefined;
+      } else {
+        prior = await listMsgs(convId);
+      }
     }
-    const prior = convId ? priorRows : [];
 
     const hasPaidAccess = Boolean(sessionUser && (sessionUser.isAdmin || userBal > 0));
     const freeMode = !hasPaidAccess;
 
     if (freeMode) {
       if (!isAuto && picked && !isFreeTierModel(picked)) {
-        return Response.json(
-          {
-            error: sessionUser
-              ? "此為高階模型，請先開通雲端工作台服務費方案（＋擴充）以解鎖全系列模型"
-              : "此為高階模型，請先登入並開通雲端工作台服務費方案；目前可免費選用各家入門模型",
-            code: "MODEL_LOCKED",
-          },
-          { status: 402 },
+        return rejectBeforeStream(
+          Response.json(
+            {
+              error: sessionUser
+                ? "此為高階模型，請先開通雲端工作台服務費方案（＋擴充）以解鎖全系列模型"
+                : "此為高階模型，請先登入並開通雲端工作台服務費方案；目前可免費選用各家入門模型",
+              code: "MODEL_LOCKED",
+            },
+            { status: 402 },
+          ),
         );
       }
-      const freeStatus = await getFreeDailyStatus({
+      const freeStatus = await freeDaily({
         userId,
         isGuest: !sessionUser,
         ipBucketId: guest?.ipBucketId,
       });
       if (freeStatus.remaining <= 0) {
-        return Response.json(
-          {
-            error: sessionUser
-              ? `今日免費體驗額度（${freeStatus.limit} 則）已用完，請點左下「＋擴充」開通雲端工作台服務費方案，或明日 00:00 後再試`
-              : `今日訪客免費體驗額度（${freeStatus.limit} 則）已用完，請點左下「登入」並開通雲端工作台服務費方案，或明日 00:00 後再試`,
-            code: "FREE_QUOTA_EXHAUSTED",
-          },
-          { status: 402 },
+        return rejectBeforeStream(
+          Response.json(
+            {
+              error: sessionUser
+                ? `今日免費體驗額度（${freeStatus.limit} 則）已用完，請點左下「＋擴充」開通雲端工作台服務費方案，或明日 00:00 後再試`
+                : `今日訪客免費體驗額度（${freeStatus.limit} 則）已用完，請點左下「登入」並開通雲端工作台服務費方案，或明日 00:00 後再試`,
+              code: "FREE_QUOTA_EXHAUSTED",
+            },
+            { status: 402 },
+          ),
         );
+      }
+      const bucketId = freeQuotaBucketId({
+        isGuest: !sessionUser,
+        userId,
+        ipBucketId: guest?.ipBucketId,
+      });
+      if (sharedLimiter.mode === "shared") {
+        const nowMs = deps.sharedRateLimit?.clock?.now() ?? Date.now();
+        const windowMs =
+          deps.sharedRateLimit?.windowMs ?? Math.max(1, freeStatus.resetAtMs - nowMs);
+        // 共享後端為視窗內扣用唯一真相（不疊加 ledger used，避免雙計）
+        const sharedResult = await sharedLimiter.tryConsume({
+          key: bucketId,
+          used: 0,
+          limit: freeStatus.limit,
+          windowMs,
+        });
+        if (!sharedResult.ok) {
+          if (
+            sharedResult.reason === "backend_missing" ||
+            sharedResult.reason === "backend_error"
+          ) {
+            return rejectBeforeStream(
+              Response.json(
+                {
+                  error: "共享額度服務暫時不可用，請稍後再試",
+                  code: "SHARED_RATE_LIMIT_UNAVAILABLE",
+                },
+                { status: 503 },
+              ),
+            );
+          }
+          return rejectBeforeStream(
+            Response.json(
+              {
+                error: sessionUser
+                  ? `今日免費體驗額度（${freeStatus.limit} 則）已用完，請點左下「＋擴充」開通雲端工作台服務費方案，或明日 00:00 後再試`
+                  : `今日訪客免費體驗額度（${freeStatus.limit} 則）已用完，請點左下「登入」並開通雲端工作台服務費方案，或明日 00:00 後再試`,
+                code: "FREE_QUOTA_EXHAUSTED",
+              },
+              { status: 402 },
+            ),
+          );
+        }
+        freeSlotReserved = true;
+        reservedBucketId = bucketId;
+        reservedViaShared = true;
+        reservedSharedWindowMs = windowMs;
+      } else {
+        const reserved = tryReserveFreeDailySlot(
+          { bucketId, used: freeStatus.used, limit: freeStatus.limit },
+          reservationDeps,
+        );
+        if (!reserved.ok) {
+          return rejectBeforeStream(
+            Response.json(
+              {
+                error: sessionUser
+                  ? `今日免費體驗額度（${freeStatus.limit} 則）已用完，請點左下「＋擴充」開通雲端工作台服務費方案，或明日 00:00 後再試`
+                  : `今日訪客免費體驗額度（${freeStatus.limit} 則）已用完，請點左下「登入」並開通雲端工作台服務費方案，或明日 00:00 後再試`,
+                code: "FREE_QUOTA_EXHAUSTED",
+              },
+              { status: 402 },
+            ),
+          );
+        }
+        freeSlotReserved = true;
+        reservedBucketId = bucketId;
       }
     }
 
@@ -149,9 +356,11 @@ export async function POST(req: Request) {
         forceMain: body.autoForce === "main",
         freeOnly: freeMode,
       };
-      autoDecision = await resolveAutoModel(autoInput);
+      autoDecision = await autoResolve(autoInput);
       if (!autoDecision) {
-        return Response.json({ error: "Auto 目前沒有可用模型，請稍後再試或手動選擇模型" }, { status: 503 });
+        return rejectBeforeStream(
+          Response.json({ error: "Auto 目前沒有可用模型，請稍後再試或手動選擇模型" }, { status: 503 }),
+        );
       }
       model = autoDecision.model;
       console.log("[auto-route]", {
@@ -169,10 +378,10 @@ export async function POST(req: Request) {
     const userModelTag = isAuto ? AUTO_MODEL_ID : model.id;
     let createdThisTurn = false;
     if (!convId) {
-      convId = await createConversation(userId, dbContent.slice(0, 30), userModelTag);
+      convId = await createConv(userId, dbContent.slice(0, 30), userModelTag);
       createdThisTurn = true;
     }
-    const userMsgId = await addUserMessage(convId, dbContent, userModelTag);
+    const userMsgId = await addUser(convId, dbContent, userModelTag);
 
     // 不再重讀 DB：用先前訊息＋本輪 user 組歷史
     const fullHistory: ChatMessage[] = alignedTail(
@@ -245,7 +454,7 @@ export async function POST(req: Request) {
 
         const loadDbContexts = async () => {
           try {
-            await applyPersonaFromUserMessage({
+            await applyPersona({
               userId: sessionUser ? userId : null,
               conversationId: convId,
               content: upstreamContent,
@@ -255,11 +464,11 @@ export async function POST(req: Request) {
             console.warn("[chat] persona remember failed", memErr instanceof Error ? memErr.message : memErr);
           }
           return Promise.all([
-            sessionUser ? buildUserMemoryContext(userId, convId).then((s) => s || "") : Promise.resolve(""),
-            buildStyleOverrideContext(sessionUser ? userId : null, convId),
-            buildConversationStateContext(convId),
+            sessionUser ? userMemory(userId, convId).then((s) => s || "") : Promise.resolve(""),
+            styleOverride(sessionUser ? userId : null, convId),
+            convStateCtx(convId),
             workspaceId
-              ? buildWorkspaceBrief(userId, workspaceId)
+              ? workspaceBrief(userId, workspaceId)
                   .then((r) =>
                     r.text
                       ? `【使用者附加的策略主體：以下是主體共用記憶與各會議室的最新摘要，回答相關問題時以此為準】\n${r.text}`
@@ -277,7 +486,7 @@ export async function POST(req: Request) {
           await Promise.all([
             loadDbContexts(),
             shouldRunSearch
-              ? preparePlatformResearch({
+              ? prepResearch({
                   messages: chatTurns,
                   supplyPath: "local",
                   signal: req.signal,
@@ -310,7 +519,7 @@ export async function POST(req: Request) {
           for (;;) {
             let streamed = false;
             try {
-              for await (const ev of routeChat(
+              for await (const ev of chatUpstream(
                 model,
                 history,
                 userId,
@@ -334,7 +543,7 @@ export async function POST(req: Request) {
                   send(ev);
                   continue;
                 }
-                await settleAssistantMessage({
+                await settle({
                   userId,
                   conversationId: convId!,
                   content: answer,
@@ -355,10 +564,11 @@ export async function POST(req: Request) {
                   ipBucketId: guest?.ipBucketId,
                 });
                 settled = true;
+                freeSlotSettled = true;
                 // 本串狀態筆記：吸收本輪＋視窗外舊訊（整則邊界）；失敗不擋回答
                 try {
-                  const latest = await listMessages(convId!);
-                  await updateConversationStateAfterTurn({
+                  const latest = await listMsgs(convId!);
+                  await updateConvState({
                     conversationId: convId!,
                     messages: latest,
                   });
@@ -368,7 +578,7 @@ export async function POST(req: Request) {
                     const bgUserId = userId;
                     after(async () => {
                       try {
-                        await refineConversationStateWithFlash({
+                        await refineFlash({
                           conversationId: bgConvId,
                           userId: bgUserId,
                           messages: latest,
@@ -384,8 +594,8 @@ export async function POST(req: Request) {
                     stateErr instanceof Error ? stateErr.message : stateErr,
                   );
                 }
-                const nextBal = sessionUser ? await balance(userId) : undefined;
-                const nextFree = await getFreeDailyStatus({
+                const nextBal = sessionUser ? await balanceOf(userId) : undefined;
+                const nextFree = await freeDaily({
                   userId,
                   isGuest: !sessionUser,
                   ipBucketId: guest?.ipBucketId,
@@ -406,7 +616,7 @@ export async function POST(req: Request) {
             } catch (e) {
               if (!autoInput || streamed || !(e instanceof ModelNotInCatalogError) || triedAutoModels.size >= 2) throw e;
               triedAutoModels.add(model.id);
-              const next = await resolveAutoModel({ ...autoInput, excludeModelIds: triedAutoModels });
+              const next = await autoResolve({ ...autoInput, excludeModelIds: triedAutoModels });
               if (!next) throw e;
               console.log("[auto-route] reroute", { from: model.id, to: next.model.id, reason: e.message });
               autoDecision = next;
@@ -427,7 +637,7 @@ export async function POST(req: Request) {
               const partial = answer.trim();
               if (partial) {
                 const note = `${partial}\n\n（連線中斷或已停止，回覆未完成）`;
-                await settleAssistantMessage({
+                await settle({
                   userId,
                   conversationId: convId!,
                   content: note,
@@ -441,6 +651,8 @@ export async function POST(req: Request) {
                   freeMode: true,
                   ipBucketId: guest?.ipBucketId,
                 });
+                settled = true;
+                freeSlotSettled = true;
                 try {
                   send({
                     type: "done",
@@ -455,9 +667,9 @@ export async function POST(req: Request) {
                   /* 客戶端已斷線時 enqueue 可能失敗，忽略 */
                 }
               } else if (createdThisTurn) {
-                await deleteConversation(userId, convId!);
+                await delConv(userId, convId!);
               } else {
-                await deleteMessage(convId!, userMsgId);
+                await delMsg(convId!, userMsgId);
               }
             } catch (rollbackErr) {
               console.warn(
@@ -466,6 +678,9 @@ export async function POST(req: Request) {
               );
             }
           }
+          // 預留僅防並行；永久記帳在 settle／ledger。成功或失敗皆釋放 in-flight。
+          releaseFreeSlotIfNeeded();
+          releaseChatSlotIfNeeded();
           controller.close();
         }
       },
@@ -478,6 +693,12 @@ export async function POST(req: Request) {
     if (guest?.setCookieHeader) headers.append("Set-Cookie", guest.setCookieHeader);
     return new Response(stream, { headers });
   } catch (e) {
+    releaseFreeSlotIfNeeded();
+    releaseChatSlotIfNeeded();
     return jsonError(e);
   }
+}
+
+export async function POST(req: Request) {
+  return handleChatPost(req);
 }

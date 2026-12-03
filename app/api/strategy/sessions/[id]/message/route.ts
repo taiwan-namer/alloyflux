@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { cloudDbProxy } from "@/lib/cloud-api";
-import { NoSourceError, routeChat } from "@/lib/gateway";
+import { NoSourceError, routeChat, type GatewayEvent } from "@/lib/gateway";
 import { findModel, type ModelInfo } from "@/lib/models";
 import { authenticateStrategyActor } from "@/lib/platform-api-auth";
 import { isAbortError, type ChatMessage } from "@/lib/providers";
@@ -101,6 +102,82 @@ import {
   mergeReportFocusIds,
 } from "@/lib/strategy-dispatch-filter";
 import { randomUUID } from "crypto";
+
+type MessageTurnHooks = {
+  balance: typeof balance;
+  acquireTurnLock: typeof acquireTurnLock;
+  refreshTurnLock: typeof refreshTurnLock;
+  releaseTurnLock: typeof releaseTurnLock;
+  routeChat: (
+    model: ModelInfo,
+    messages: ChatMessage[],
+    userId: string,
+    signal?: AbortSignal,
+    extraSystemContext?: string,
+    customSystemPrompt?: string,
+    styleOverrideContext?: string,
+    options?: Parameters<typeof routeChat>[7],
+  ) => AsyncGenerator<GatewayEvent>;
+  settleAssistantMessage: typeof settleAssistantMessage;
+  buildUpstream?: (
+    authUserId: string,
+    sessionId: string,
+    contextBlock: string,
+    content: string,
+    includeCurrentUserInHistory: boolean,
+    lastHostTurnAt: number,
+    lean?: boolean,
+    historyCtx?: {
+      excludeMessageId?: string;
+      hasLedgerItems?: boolean;
+      hasRoomMemorySummary?: boolean;
+      injectedReports?: InjectedReportRef[];
+    },
+  ) => Promise<ChatMessage[]>;
+  listSessionMessages: typeof listSessionMessages;
+  listSessionMessagesPage: typeof listSessionMessagesPage;
+  createConversation: typeof createConversation;
+  addUserMessage: typeof addUserMessage;
+  getStrategyTemplateById: typeof getStrategyTemplateById;
+  listSessionReports: typeof listSessionReports;
+  listRunsForSession: typeof listRunsForSession;
+  buildWorkspaceBrief: typeof buildWorkspaceBrief;
+  listSessionDispatch: typeof listSessionDispatch;
+  addDispatchItems: typeof addDispatchItems;
+  updateStrategySession: typeof updateStrategySession;
+  addSessionMessage: typeof addSessionMessage;
+  getStrategySession: typeof getStrategySession;
+  after: typeof after;
+};
+
+const messageTurnAls = new AsyncLocalStorage<MessageTurnHooks>();
+
+const PRODUCT_MESSAGE_HOOKS: MessageTurnHooks = {
+  balance,
+  acquireTurnLock,
+  refreshTurnLock,
+  releaseTurnLock,
+  routeChat,
+  settleAssistantMessage,
+  listSessionMessages,
+  listSessionMessagesPage,
+  createConversation,
+  addUserMessage,
+  getStrategyTemplateById,
+  listSessionReports,
+  listRunsForSession,
+  buildWorkspaceBrief,
+  listSessionDispatch,
+  addDispatchItems,
+  updateStrategySession,
+  addSessionMessage,
+  getStrategySession,
+  after,
+};
+
+function mh(): MessageTurnHooks {
+  return messageTurnAls.getStore() ?? PRODUCT_MESSAGE_HOOKS;
+}
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -240,7 +317,7 @@ async function buildContextBlock(
 
   if (lean) {
     // 精簡會議室：注入本機執行環境＋路線圖進度（無路線圖時提示產出路線圖）＋本工作包報告
-    const fresh = await listSessionReports(authUserId, session.id, 10);
+    const fresh = await mh().listSessionReports(authUserId, session.id, 10);
     const { bodies, injectedReports } = buildReportInjection(fresh, {
       lastHostTurnAt: ledger.lastHostTurn?.at ?? 0,
       focusIds: [],
@@ -262,13 +339,14 @@ async function buildContextBlock(
     return { contextBlock, dossier, injectedReports };
   }
 
+  const hooks = mh();
   const [reports, runs, wsBriefPack, dispatchList] = await Promise.all([
-    listSessionReports(authUserId, session.id, 30),
-    listRunsForSession(authUserId, session.id, 3),
-    buildWorkspaceBrief(authUserId, session.workspaceId, {
+    hooks.listSessionReports(authUserId, session.id, 30),
+    hooks.listRunsForSession(authUserId, session.id, 3),
+    hooks.buildWorkspaceBrief(authUserId, session.workspaceId, {
       excludeSessionId: session.id,
     }),
-    session.autoDispatch ? Promise.resolve([]) : listSessionDispatch(authUserId, session.id, 50),
+    session.autoDispatch ? Promise.resolve([]) : hooks.listSessionDispatch(authUserId, session.id, 50),
   ]);
   const { text: workspaceBrief } = wsBriefPack;
   const queryResults = readRoomQueryResults(session.meta);
@@ -345,9 +423,22 @@ async function buildUpstream(
     injectedReports?: InjectedReportRef[];
   },
 ): Promise<ChatMessage[]> {
+  const hooks = mh();
+  if (hooks.buildUpstream) {
+    return hooks.buildUpstream(
+      authUserId,
+      sessionId,
+      contextBlock,
+      content,
+      includeCurrentUserInHistory,
+      lastHostTurnAt,
+      lean,
+      historyCtx,
+    );
+  }
   // 起點對齊整房絕對序號的格線，連續幾回合開頭相同才吃得到 prompt cache
   // 錨點：Cursor 回報訊息進入近期對話（經 selectStrategyHistory；含 T1／T2／T4）
-  const page = await listSessionMessagesPage(authUserId, sessionId, { limit: L.historyFetchLimit });
+  const page = await hooks.listSessionMessagesPage(authUserId, sessionId, { limit: L.historyFetchLimit });
   const fetched = page.messages;
   const offset = Math.max(0, page.total - fetched.length);
   // C1：T1 排除本回合（id 優先，否則 content 全等最新一則）＋ T4 條件預算
@@ -412,7 +503,7 @@ const DUPLICATE_WINDOW_MS = 15 * 60_000;
 
 /** Cursor 重送同一則訊息（補送／重試）且上次已有主持人回覆 → 直接回傳上次結果，不再花一回合 */
 async function findRecentDuplicateTurn(userId: string, sessionId: string, content: string) {
-  const recent = await listSessionMessages(userId, sessionId, 12);
+  const recent = await mh().listSessionMessages(userId, sessionId, 12);
   const cutoff = Date.now() - DUPLICATE_WINDOW_MS;
   for (let i = recent.length - 1; i >= 0; i--) {
     const m = recent[i]!;
@@ -430,7 +521,7 @@ const WEB_REPEAT_WINDOW_MS = 2 * 60_000;
 
 /** 網頁短時間內重送一字不差的同一句、且上次已有完整回覆（畫面像卡住時重按）：不再多跑一回合 */
 async function findRecentWebRepeat(userId: string, sessionId: string, content: string): Promise<boolean> {
-  const recent = await listSessionMessages(userId, sessionId, 12);
+  const recent = await mh().listSessionMessages(userId, sessionId, 12);
   const cutoff = Date.now() - WEB_REPEAT_WINDOW_MS;
   for (let i = recent.length - 1; i >= 0; i--) {
     const m = recent[i]!;
@@ -508,27 +599,104 @@ function parseAssistantStructured(
 }
 
 async function resolveTemplateForSession(userId: string, session: StrategySession): Promise<StrategyTemplate> {
-  if (session.templateId) return getStrategyTemplateById(session.templateId);
+  const getTpl = mh().getStrategyTemplateById;
+  if (session.templateId) return getTpl(session.templateId);
   if (session.workspaceId) {
     const ws = await getStrategyWorkspace(userId, session.workspaceId);
-    if (ws?.templateId) return getStrategyTemplateById(ws.templateId);
+    if (ws?.templateId) return getTpl(ws.templateId);
   }
-  return getStrategyTemplateById("automax");
+  return getTpl("automax");
 }
 
-export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export type SessionMessagePostDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: typeof authenticateStrategyActor;
+  getStrategySession?: typeof getStrategySession;
+  ensureDefaultWorkspace?: typeof ensureDefaultWorkspace;
+  addSessionMessage?: typeof addSessionMessage;
+  /** 離線測試接點：攔截外連／正式 DB 的 UX9 gate（預設仍走產品 assessRunnerMessageDispatchGate） */
+  assessRunnerMessageDispatchGate?: typeof assessRunnerMessageDispatchGate;
+  /** 設為 true 時：通過歸屬後若 noReply／空內容驗證即返回，不進入模型回合（舊 F10 短路；契約測勿用） */
+  ownershipOnly?: boolean;
+  balance?: typeof balance;
+  acquireTurnLock?: typeof acquireTurnLock;
+  refreshTurnLock?: typeof refreshTurnLock;
+  releaseTurnLock?: typeof releaseTurnLock;
+  routeChat?: MessageTurnHooks["routeChat"];
+  settleAssistantMessage?: typeof settleAssistantMessage;
+  buildUpstream?: MessageTurnHooks["buildUpstream"];
+  listSessionMessages?: typeof listSessionMessages;
+  listSessionMessagesPage?: typeof listSessionMessagesPage;
+  createConversation?: typeof createConversation;
+  addUserMessage?: typeof addUserMessage;
+  getStrategyTemplateById?: typeof getStrategyTemplateById;
+  listSessionReports?: typeof listSessionReports;
+  listRunsForSession?: typeof listRunsForSession;
+  buildWorkspaceBrief?: typeof buildWorkspaceBrief;
+  listSessionDispatch?: typeof listSessionDispatch;
+  addDispatchItems?: typeof addDispatchItems;
+  updateStrategySession?: typeof updateStrategySession;
+  after?: typeof after;
+};
+
+function resolveMessageTurnHooks(deps: SessionMessagePostDeps): MessageTurnHooks {
+  return {
+    balance: deps.balance ?? PRODUCT_MESSAGE_HOOKS.balance,
+    acquireTurnLock: deps.acquireTurnLock ?? PRODUCT_MESSAGE_HOOKS.acquireTurnLock,
+    refreshTurnLock: deps.refreshTurnLock ?? PRODUCT_MESSAGE_HOOKS.refreshTurnLock,
+    releaseTurnLock: deps.releaseTurnLock ?? PRODUCT_MESSAGE_HOOKS.releaseTurnLock,
+    routeChat: deps.routeChat ?? PRODUCT_MESSAGE_HOOKS.routeChat,
+    settleAssistantMessage: deps.settleAssistantMessage ?? PRODUCT_MESSAGE_HOOKS.settleAssistantMessage,
+    buildUpstream: deps.buildUpstream,
+    listSessionMessages: deps.listSessionMessages ?? PRODUCT_MESSAGE_HOOKS.listSessionMessages,
+    listSessionMessagesPage: deps.listSessionMessagesPage ?? PRODUCT_MESSAGE_HOOKS.listSessionMessagesPage,
+    createConversation: deps.createConversation ?? PRODUCT_MESSAGE_HOOKS.createConversation,
+    addUserMessage: deps.addUserMessage ?? PRODUCT_MESSAGE_HOOKS.addUserMessage,
+    getStrategyTemplateById: deps.getStrategyTemplateById ?? PRODUCT_MESSAGE_HOOKS.getStrategyTemplateById,
+    listSessionReports: deps.listSessionReports ?? PRODUCT_MESSAGE_HOOKS.listSessionReports,
+    listRunsForSession: deps.listRunsForSession ?? PRODUCT_MESSAGE_HOOKS.listRunsForSession,
+    buildWorkspaceBrief: deps.buildWorkspaceBrief ?? PRODUCT_MESSAGE_HOOKS.buildWorkspaceBrief,
+    listSessionDispatch: deps.listSessionDispatch ?? PRODUCT_MESSAGE_HOOKS.listSessionDispatch,
+    addDispatchItems: deps.addDispatchItems ?? PRODUCT_MESSAGE_HOOKS.addDispatchItems,
+    updateStrategySession: deps.updateStrategySession ?? PRODUCT_MESSAGE_HOOKS.updateStrategySession,
+    addSessionMessage: deps.addSessionMessage ?? PRODUCT_MESSAGE_HOOKS.addSessionMessage,
+    getStrategySession: deps.getStrategySession ?? PRODUCT_MESSAGE_HOOKS.getStrategySession,
+    after: deps.after ?? PRODUCT_MESSAGE_HOOKS.after,
+  };
+}
+
+export async function handleSessionMessagePost(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: SessionMessagePostDeps = {},
+): Promise<Response> {
+  return messageTurnAls.run(resolveMessageTurnHooks(deps), () => handleSessionMessagePostInner(req, ctx, deps));
+}
+
+async function handleSessionMessagePostInner(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: SessionMessagePostDeps,
+): Promise<Response> {
+  const hooks = mh();
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActor(req);
+  const authenticate = deps.authenticate ?? authenticateStrategyActor;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const fromWeb = auth.via === "session";
+  const getSession = hooks.getStrategySession;
+  const ensureWs = deps.ensureDefaultWorkspace ?? ensureDefaultWorkspace;
+  const addMsg = hooks.addSessionMessage;
+  const assessGate = deps.assessRunnerMessageDispatchGate ?? assessRunnerMessageDispatchGate;
 
   const { id: sessionId } = await ctx.params;
-  let session = await getStrategySession(auth.user.id, sessionId);
+  let session = await getSession(auth.user.id, sessionId);
   if (!session) return Response.json({ error: "Not found" }, { status: 404 });
   if (!session.workspaceId) {
-    await ensureDefaultWorkspace(auth.user.id);
-    session = (await getStrategySession(auth.user.id, sessionId))!;
+    await ensureWs(auth.user.id);
+    session = (await getSession(auth.user.id, sessionId))!;
   }
   if (session.status === "closed") {
     return Response.json({ error: "Session closed" }, { status: 409 });
@@ -562,7 +730,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   const turnType = parseLeanTurnType(body.turnType);
   const saveNote = async (gated?: string) => {
-    await addSessionMessage({
+    await addMsg({
       sessionId,
       userId: auth.user.id,
       role: "user",
@@ -580,12 +748,18 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       ...(gated ? { gated } : {}),
       triggers: 0,
       modelCalls: 0,
-      session: await getStrategySession(auth.user.id, sessionId),
+      session: await getSession(auth.user.id, sessionId),
     });
   };
 
+  // F10：離線矩陣僅驗證歸屬＋noReply 寫入，不進入模型／帳本回合（契約測勿依賴此短路）
+  if (deps.ownershipOnly) {
+    if (body.noReply === true) return saveNote();
+    return Response.json({ error: "ownershipOnly requires noReply" }, { status: 400 });
+  }
+
   // UX9：runner 舊 dispatch 回報在觸發模型／帳本／WP 之前隔離；網頁訊息不攔截
-  const msgGate = await assessRunnerMessageDispatchGate(auth.user.id, sessionId, {
+  const msgGate = await assessGate(auth.user.id, sessionId, {
     fromWeb,
     dispatchId: body.dispatchId,
   });
@@ -597,7 +771,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
 
   if (lean && !fromWeb) {
     if (!turnType) return saveNote("not_turn_type");
-    const recent = await listSessionMessages(auth.user.id, sessionId, 60);
+    const recent = await hooks.listSessionMessages(auth.user.id, sessionId, 60);
     if (countCursorTurnsSinceWeb(recent) >= L.leanCursorTurnsPerTask) return saveNote("turn_budget");
   }
 
@@ -647,7 +821,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
         acceptApplied: 0,
         summaryDelivered: 0,
         dispatchCount: 0,
-        session: await getStrategySession(auth.user.id, sessionId),
+        session: await hooks.getStrategySession(auth.user.id, sessionId),
       });
     }
     closeoutKey = claim.key;
@@ -771,7 +945,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   const [dupTurn, webRepeat, userBalance, template] = await Promise.all([
     !fromWeb && !wantStream ? findRecentDuplicateTurn(auth.user.id, sessionId, content) : Promise.resolve(null),
     fromWeb ? findRecentWebRepeat(auth.user.id, sessionId, content) : Promise.resolve(false),
-    balance(auth.user.id),
+    hooks.balance(auth.user.id),
     resolveTemplateForSession(auth.user.id, session),
   ]);
 
@@ -791,7 +965,7 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       }).catch(() => undefined);
     }
     return Response.json({
-      session: await getStrategySession(auth.user.id, sessionId),
+      session: await hooks.getStrategySession(auth.user.id, sessionId),
       assistant: { ...dupTurn.structured, reply: dupTurn.content, duplicate: true },
       dossier: readDossier(session.meta),
       limits: L,
@@ -820,14 +994,14 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       await markCloseoutFailed("aborted_queue");
       return Response.json({ error: "aborted", aborted: true }, { status: 499 });
     }
-    session = (await getStrategySession(auth.user.id, sessionId)) ?? session;
+    session = (await hooks.getStrategySession(auth.user.id, sessionId)) ?? session;
   }
   const heartbeat = setInterval(() => {
-    void refreshTurnLock(auth.user.id, sessionId, lockToken).catch(() => {});
+    void hooks.refreshTurnLock(auth.user.id, sessionId, lockToken).catch(() => {});
   }, 20_000);
   const release = () => {
     clearInterval(heartbeat);
-    return releaseTurnLock(auth.user.id, sessionId, lockToken).catch((e) => {
+    return hooks.releaseTurnLock(auth.user.id, sessionId, lockToken).catch((e) => {
       console.warn("[strategy-turn-lock] release failed", e instanceof Error ? e.message : e);
     });
   };
@@ -883,11 +1057,15 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       await release();
       return res;
     }
-    after(() => settled);
+    hooks.after(() => settled);
     return res;
   } finally {
     if (!wantStream) await release();
   }
+}
+
+export async function POST(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleSessionMessagePost(req, ctx);
 }
 
 /** 上一則還沒結束就排隊等，等到能處理或連線中止。不回「正在回覆」把人拒掉。 */
@@ -900,7 +1078,7 @@ async function waitForRoomTurn(
   const deadline = Date.now() + 180_000;
   while (Date.now() < deadline) {
     if (signal.aborted) return false;
-    if (await acquireTurnLock(userId, sessionId, token)) return true;
+    if (await mh().acquireTurnLock(userId, sessionId, token)) return true;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         signal.removeEventListener("abort", onAbort);
@@ -918,7 +1096,7 @@ async function waitForRoomTurn(
     }).catch(() => undefined);
     if (signal.aborted) return false;
   }
-  return acquireTurnLock(userId, sessionId, token);
+  return mh().acquireTurnLock(userId, sessionId, token);
 }
 
 async function handleJsonMode(opts: {
@@ -940,6 +1118,7 @@ async function handleJsonMode(opts: {
   onCloseoutFailed?: (error: string) => Promise<void>;
 }) {
   const { req, authUserId, fromWeb, session, sessionId, content, template, members, lean, turnType } = opts;
+  const hooks = mh();
   const lead = members.find((m) => m.role === "lead") ?? members[0]!;
   const model = findModel(lead.modelId) || findModel("gemini-4-neon-high");
   if (!model) return Response.json({ error: `Unknown model: ${lead.modelId}` }, { status: 400 });
@@ -949,7 +1128,7 @@ async function handleJsonMode(opts: {
   const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const assembleStarted = Date.now();
   const [userMsg, { contextBlock, dossier, injectedReports }, convId] = await Promise.all([
-    addSessionMessage({
+    hooks.addSessionMessage({
       sessionId,
       userId: authUserId,
       role: "user",
@@ -960,7 +1139,7 @@ async function handleJsonMode(opts: {
       idempotent: true,
     }),
     buildContextBlock(authUserId, session, fromWeb, lean, content),
-    createConversation(authUserId, `strategy-session ${session.name}`, model.id, {
+    hooks.createConversation(authUserId, `strategy-session ${session.name}`, model.id, {
       hidden: true,
     }),
   ]);
@@ -974,7 +1153,7 @@ async function handleJsonMode(opts: {
   };
   const [upstream] = await Promise.all([
     buildUpstream(authUserId, sessionId, contextBlock, content, true, lastHostTurnAt, lean, historyCtx),
-    addUserMessage(convId, content, model.id),
+    hooks.addUserMessage(convId, content, model.id),
   ]);
   hostDurations.assemblePromptMs = Math.max(0, Date.now() - assembleStarted);
 
@@ -993,7 +1172,7 @@ async function handleJsonMode(opts: {
         while (pendingSnap) {
           const job = pendingSnap;
           pendingSnap = null;
-          await addSessionMessage({
+          await hooks.addSessionMessage({
             sessionId,
             userId: authUserId,
             role: "assistant",
@@ -1063,7 +1242,7 @@ async function handleJsonMode(opts: {
   let jsonReadyEarly = false;
   const modelStarted = Date.now();
   try {
-    for await (const ev of routeChat(
+    for await (const ev of hooks.routeChat(
       model,
       upstream,
       authUserId,
@@ -1138,7 +1317,7 @@ async function handleJsonMode(opts: {
     checkpointsClosed = true;
     pendingSnap = null;
     await drainCheckpoints();
-    await addSessionMessage({
+    await hooks.addSessionMessage({
       sessionId,
       userId: authUserId,
       role: "assistant",
@@ -1166,7 +1345,7 @@ async function handleJsonMode(opts: {
   await drainCheckpoints();
 
   if (doneEv) {
-    await settleAssistantMessage({
+    await hooks.settleAssistantMessage({
       userId: authUserId,
       conversationId: convId,
       content: answer,
@@ -1219,7 +1398,7 @@ async function handleJsonMode(opts: {
 
   await opts.onCloseoutSuccess?.(structured);
 
-  const updated = await getStrategySession(authUserId, sessionId);
+  const updated = await hooks.getStrategySession(authUserId, sessionId);
   return Response.json({ session: updated, assistant: structured, dossier: structured.nextDossier, limits: L });
 }
 
@@ -1425,7 +1604,8 @@ async function finalizeTurn(input: {
     }
   }
 
-  const freshSession = await getStrategySession(input.authUserId, input.sessionId);
+  const hooks = mh();
+  const freshSession = await hooks.getStrategySession(input.authUserId, input.sessionId);
   const baseMeta = freshSession?.meta ?? input.session.meta;
   const allowIrreversible = input.fromWeb && userAuthorizedIrreversible(input.content);
   const ledgerStarted = Date.now();
@@ -1507,7 +1687,7 @@ async function finalizeTurn(input: {
   }
 
   const dispatchIds = toDispatch.length
-    ? await addDispatchItems({
+    ? await hooks.addDispatchItems({
         userId: input.authUserId,
         sessionId: input.sessionId,
         items: toDispatch,
@@ -1516,7 +1696,7 @@ async function finalizeTurn(input: {
       })
     : [];
   const heldDispatchIds = held.length
-    ? await addDispatchItems({
+    ? await hooks.addDispatchItems({
         userId: input.authUserId,
         sessionId: input.sessionId,
         items: held.map((h) => ({ text: h.text, itemId: h.itemId, heldReason: h.reason })),
@@ -1528,7 +1708,7 @@ async function finalizeTurn(input: {
   const baseTs = input.baseTs ?? Date.now();
   let idx = 0;
   if (input.writeUser) {
-    await addSessionMessage({
+    await hooks.addSessionMessage({
       sessionId: input.sessionId,
       userId: input.authUserId,
       role: "user",
@@ -1541,7 +1721,7 @@ async function finalizeTurn(input: {
     idx += 1;
   }
   for (const a of input.advisorTexts) {
-    await addSessionMessage({
+    await hooks.addSessionMessage({
       sessionId: input.sessionId,
       userId: input.authUserId,
       role: "assistant",
@@ -1614,7 +1794,7 @@ async function finalizeTurn(input: {
     durations: { ...hostDurations },
   };
 
-  await addSessionMessage({
+  await hooks.addSessionMessage({
     sessionId: input.sessionId,
     userId: input.authUserId,
     role: "assistant",
@@ -1639,7 +1819,7 @@ async function finalizeTurn(input: {
       ...(ledgerResult ? { ledger: ledgerResult.ledger } : {}),
     };
     if (suggestedAsks.length) nextMeta.suggestedAsks = suggestedAsks;
-    await updateStrategySession(input.authUserId, input.sessionId, {
+    await hooks.updateStrategySession(input.authUserId, input.sessionId, {
       status: nextStatus,
       ...(shouldAutoDispatch ? { pendingInstructions: toDispatch } : {}),
       meta: nextMeta,
@@ -1650,9 +1830,9 @@ async function finalizeTurn(input: {
     const absorbUserId = input.authUserId;
     const absorbSessionId = input.sessionId;
     const absorbLean = false;
-    after(async () => {
+    hooks.after(async () => {
       try {
-        const latest = await getStrategySession(absorbUserId, absorbSessionId);
+        const latest = await hooks.getStrategySession(absorbUserId, absorbSessionId);
         if (!latest) return;
         const absorbedMeta = await absorbStrategyRoomMemory({
           userId: absorbUserId,
@@ -1660,13 +1840,13 @@ async function finalizeTurn(input: {
           meta: latest.meta,
           lean: absorbLean,
         });
-        await updateStrategySession(absorbUserId, absorbSessionId, { meta: absorbedMeta });
+        await hooks.updateStrategySession(absorbUserId, absorbSessionId, { meta: absorbedMeta });
       } catch (e) {
         console.warn("[strategy-memory] background absorb failed", e instanceof Error ? e.message : e);
       }
     });
   } else {
-    await updateStrategySession(input.authUserId, input.sessionId, {
+    await hooks.updateStrategySession(input.authUserId, input.sessionId, {
       model: input.leadModelId,
     });
   }

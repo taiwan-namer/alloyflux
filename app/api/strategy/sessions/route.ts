@@ -7,23 +7,47 @@ import {
   validateSessionModels,
   type StrategySessionStatus,
 } from "@/lib/strategy-loop";
+import type { User } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export type StrategySessionsRouteDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticateReader?: (req: Request) => Promise<{ user: User } | null>;
+  authenticateActor?: (
+    req: Request,
+  ) => Promise<{ user: User; via: "api_key" | "session" } | null>;
+  listStrategySessions?: typeof listStrategySessions;
+  createStrategySession?: typeof createStrategySession;
+  templateIdExists?: typeof templateIdExists;
+  validateSessionModels?: typeof validateSessionModels;
+};
+
+export async function handleStrategySessionsGet(
+  req: Request,
+  deps: StrategySessionsRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyReader(req);
+  const authenticate = deps.authenticateReader ?? authenticateStrategyReader;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const url = new URL(req.url);
   const limit = Number(url.searchParams.get("limit") || "20");
-  return Response.json({ sessions: await listStrategySessions(auth.user.id, limit) });
+  const list = deps.listStrategySessions ?? listStrategySessions;
+  return Response.json({ sessions: await list(auth.user.id, limit) });
 }
 
-export async function POST(req: Request) {
-  const proxied = await cloudDbProxy(req);
+export async function handleStrategySessionsPost(
+  req: Request,
+  deps: StrategySessionsRouteDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActor(req);
+  const authenticate = deps.authenticateActor ?? authenticateStrategyActor;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const fromWeb = auth.via === "session";
 
@@ -40,20 +64,24 @@ export async function POST(req: Request) {
       autoDispatch?: boolean;
       templateId?: string;
       models?: unknown;
+      userId?: string;
     };
     if (!body.name?.trim()) {
       return Response.json({ error: "name required" }, { status: 400 });
     }
-    if (body.templateId != null && body.templateId !== "" && !(await templateIdExists(body.templateId))) {
+    const tplExists = deps.templateIdExists ?? templateIdExists;
+    if (body.templateId != null && body.templateId !== "" && !(await tplExists(body.templateId))) {
       return Response.json({ error: "unknown templateId" }, { status: 400 });
     }
     let models;
     if (body.models !== undefined) {
-      const v = validateSessionModels(body.models);
+      const validate = deps.validateSessionModels ?? validateSessionModels;
+      const v = validate(body.models);
       if (!v.ok) return Response.json({ error: v.error }, { status: 400 });
       models = v.models;
     }
-    const created = await createStrategySession({
+    const create = deps.createStrategySession ?? createStrategySession;
+    const created = await create({
       userId: auth.user.id,
       name: body.name,
       profileId: body.profileId,
@@ -72,4 +100,12 @@ export async function POST(req: Request) {
     const msg = e instanceof Error ? e.message : String(e);
     return Response.json({ error: msg }, { status: msg === "workspace not found" ? 404 : 500 });
   }
+}
+
+export async function GET(req: Request) {
+  return handleStrategySessionsGet(req);
+}
+
+export async function POST(req: Request) {
+  return handleStrategySessionsPost(req);
 }

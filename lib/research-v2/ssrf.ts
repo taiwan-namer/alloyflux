@@ -1,10 +1,13 @@
 /**
- * SSRF 防護：每次 Redirect 都驗證目的地；無法安全展開時標記 unresolved／blocked_ssrf。
- * 注意：Node fetch 無法鎖定「解析 IP＝連線 IP」，DNS rebinding 為殘餘風險——
- * 因此預設僅允許 HTTPS 公開主機，並在每次 hop 重新解析檢查。
+ * SSRF 防護：每次 Redirect 都驗證目的地；通過檢查的公開 IP 綁定到實際連線 lookup／connector。
+ * Host／TLS servername 仍用原 hostname；連線不得回退未受約束的 global fetch。
+ * 離線測試可注入 lookup／pinnedConnect；省略時用 dns.promises.lookup＋node:https.request。
  */
 import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
+import type { IncomingMessage } from "node:http";
 import type { FetchStatus } from "./types";
 
 const MAX_REDIRECTS = 5;
@@ -24,6 +27,40 @@ const METADATA_HOSTS = new Set([
 export type SafeUrlCheck =
   | { ok: true; url: URL; resolvedIps: string[] }
   | { ok: false; reason: string; fetchStatus: FetchStatus };
+
+export type SsrfLookup = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<Array<{ address: string; family: number }>>;
+
+/** 產品／測試共用的釘選連線參數（IP 已驗證；Host／SNI 用原名） */
+export type SsrfPinnedConnectArgs = {
+  url: URL;
+  pinnedIp: string;
+  hostname: string;
+  servername: string;
+  port: number;
+  method: string;
+  headers: Record<string, string>;
+  signal?: AbortSignal;
+};
+
+export type SsrfPinnedConnectResult = {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+};
+
+export type SsrfPinnedConnect = (
+  args: SsrfPinnedConnectArgs,
+) => Promise<SsrfPinnedConnectResult>;
+
+/** 產品預設省略；離線測試注入 stub（不得以未消費 pinnedIps 的 fetch 冒充）。 */
+export type SsrfDeps = {
+  lookup?: SsrfLookup;
+  /** 實際出站 connector；預設 https.request＋lookup 僅回傳 pinnedIp */
+  pinnedConnect?: SsrfPinnedConnect;
+};
 
 export function isBlockedIp(ip: string): boolean {
   const v = net.isIP(ip);
@@ -64,7 +101,7 @@ export function isBlockedIp(ip: string): boolean {
   return false;
 }
 
-export async function validatePublicHttpsUrl(raw: string): Promise<SafeUrlCheck> {
+export async function validatePublicHttpsUrl(raw: string, deps: SsrfDeps = {}): Promise<SafeUrlCheck> {
   let url: URL;
   try {
     url = new URL(raw);
@@ -92,8 +129,9 @@ export async function validatePublicHttpsUrl(raw: string): Promise<SafeUrlCheck>
     return { ok: true, url, resolvedIps: [host] };
   }
 
+  const lookup = deps.lookup ?? ((h, o) => dns.lookup(h, o));
   try {
-    const records = await dns.lookup(host, { all: true, verbatim: true });
+    const records = await lookup(host, { all: true, verbatim: true });
     if (!records.length) {
       return { ok: false, reason: "dns_empty", fetchStatus: "unresolved" };
     }
@@ -107,6 +145,72 @@ export async function validatePublicHttpsUrl(raw: string): Promise<SafeUrlCheck>
   }
 }
 
+/**
+ * 產品預設 connector：TCP 目的僅用已驗證 pinnedIp（lookup 不再問系統 DNS），
+ * Host 與 TLS servername 保留原 hostname。
+ */
+export function createDefaultPinnedConnect(): SsrfPinnedConnect {
+  return (args) =>
+    new Promise<SsrfPinnedConnectResult>((resolve, reject) => {
+      if (!args.pinnedIp || isBlockedIp(args.pinnedIp) || METADATA_HOSTS.has(args.pinnedIp)) {
+        reject(new Error("pinned_ip_blocked"));
+        return;
+      }
+      const family = net.isIP(args.pinnedIp) === 6 ? 6 : 4;
+      const pathWithQuery = `${args.url.pathname}${args.url.search}`;
+      const headers: Record<string, string> = {
+        ...args.headers,
+        Host: args.hostname,
+      };
+
+      const req = https.request(
+        {
+          protocol: "https:",
+          hostname: args.hostname,
+          port: args.port,
+          path: pathWithQuery,
+          method: args.method,
+          servername: args.servername,
+          headers,
+          signal: args.signal,
+          lookup: (_hostname, _options, callback) => {
+            // 僅回傳驗證通過的公開 IP；不呼叫系統解析（防 rebinding）
+            callback(null, args.pinnedIp, family);
+          },
+        },
+        (res: IncomingMessage) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode ?? 0,
+              headers: res.headers,
+              body: Buffer.concat(chunks).toString("utf8"),
+            });
+          });
+          res.on("error", reject);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+}
+
+const defaultPinnedConnect = createDefaultPinnedConnect();
+
+function pickPinnedIp(resolvedIps: string[]): string | null {
+  for (const ip of resolvedIps) {
+    if (!isBlockedIp(ip) && !METADATA_HOSTS.has(ip) && net.isIP(ip)) return ip;
+  }
+  return null;
+}
+
+function headerGet(headers: http.IncomingHttpHeaders, name: string): string | null {
+  const raw = headers[name.toLowerCase()];
+  if (raw == null) return null;
+  return Array.isArray(raw) ? raw[0] ?? null : raw;
+}
+
 export type SafeFetchResult = {
   ok: boolean;
   originalUrl: string;
@@ -117,42 +221,122 @@ export type SafeFetchResult = {
   fetchStatus: FetchStatus;
   redirectHops: number;
   reason?: string;
+  /** 本 hop 實際綁定連線的公開 IP */
+  pinnedIps?: string[];
 };
 
+export type SafeFetchOnceResult =
+  | {
+      ok: true;
+      url: URL;
+      pinnedIp: string;
+      pinnedIps: string[];
+      status: number;
+      headers: http.IncomingHttpHeaders;
+      body: string;
+    }
+  | {
+      ok: false;
+      reason: string;
+      fetchStatus: FetchStatus;
+      pinnedIps?: string[];
+      url?: URL;
+    };
+
 /**
- * 手動跟隨 Redirect；每一 hop 重新做 HTTPS＋DNS＋私有 IP 檢查。
- * 不做不安全的 redirect:'follow'。
+ * 單次釘選 GET／HEAD：驗證 → 選公開 IP → connector 綁定該 IP（保留 Host／SNI）。
+ * 不做 redirect:'follow'；呼叫端自行處理 Location。
+ */
+export async function safeFetchOnce(
+  rawUrl: string,
+  opts?: {
+    signal?: AbortSignal;
+    deps?: SsrfDeps;
+    method?: string;
+    headers?: Record<string, string>;
+    maxBytes?: number;
+  },
+): Promise<SafeFetchOnceResult> {
+  const deps = opts?.deps ?? {};
+  const check = await validatePublicHttpsUrl(rawUrl, deps);
+  if (!check.ok) {
+    return { ok: false, reason: check.reason, fetchStatus: check.fetchStatus };
+  }
+
+  const pinnedIp = pickPinnedIp(check.resolvedIps);
+  if (!pinnedIp) {
+    return {
+      ok: false,
+      reason: "no_public_pinned_ip",
+      fetchStatus: "blocked_ssrf",
+      pinnedIps: check.resolvedIps,
+      url: check.url,
+    };
+  }
+
+  const hostname = check.url.hostname.replace(/^\[|\]$/g, "");
+  const port = check.url.port ? Number(check.url.port) : 443;
+  const connect = deps.pinnedConnect ?? defaultPinnedConnect;
+  const maxBytes = opts?.maxBytes ?? 500_000;
+
+  try {
+    const res = await connect({
+      url: check.url,
+      pinnedIp,
+      hostname,
+      servername: hostname,
+      port,
+      method: opts?.method ?? "GET",
+      headers: opts?.headers ?? {},
+      signal: opts?.signal,
+    });
+    return {
+      ok: true,
+      url: check.url,
+      pinnedIp,
+      pinnedIps: [pinnedIp],
+      status: res.status,
+      headers: res.headers,
+      body: res.body.slice(0, maxBytes),
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return {
+      ok: false,
+      reason: msg.slice(0, 120),
+      fetchStatus: /abort/i.test(msg) ? "failed" : "unresolved",
+      pinnedIps: [pinnedIp],
+      url: check.url,
+    };
+  }
+}
+
+/**
+ * 手動跟隨 Redirect；每一 hop 重新驗證並把通過檢查的 IP 綁到 connector。
+ * 禁止回退未受約束的 fetch。
  */
 export async function safeFetchText(
   originalUrl: string,
-  opts?: { signal?: AbortSignal; maxBytes?: number },
+  opts?: { signal?: AbortSignal; maxBytes?: number; deps?: SsrfDeps },
 ): Promise<SafeFetchResult> {
   const maxBytes = opts?.maxBytes ?? 500_000;
+  const deps = opts?.deps ?? {};
   let current = originalUrl;
   let hops = 0;
 
   for (;;) {
-    const check = await validatePublicHttpsUrl(current);
-    if (!check.ok) {
-      return {
-        ok: false,
-        originalUrl,
-        fetchStatus: check.fetchStatus,
-        redirectHops: hops,
-        reason: check.reason,
-      };
-    }
-
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
     const onAbort = () => ctrl.abort();
     opts?.signal?.addEventListener("abort", onAbort);
+    if (opts?.signal?.aborted) ctrl.abort();
 
     try {
-      const res = await fetch(check.url.toString(), {
-        method: "GET",
-        redirect: "manual",
+      const once = await safeFetchOnce(current, {
         signal: ctrl.signal,
+        deps,
+        method: "GET",
+        maxBytes,
         headers: {
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -161,71 +345,75 @@ export async function safeFetchText(
         },
       });
 
-      if (res.status >= 300 && res.status < 400) {
-        const loc = res.headers.get("location");
+      if (!once.ok) {
+        return {
+          ok: false,
+          originalUrl,
+          resolvedUrl: current,
+          fetchStatus: once.fetchStatus,
+          redirectHops: hops,
+          reason: once.reason,
+          pinnedIps: once.pinnedIps,
+        };
+      }
+
+      if (once.status >= 300 && once.status < 400) {
+        const loc = headerGet(once.headers, "location");
         if (!loc || hops >= MAX_REDIRECTS) {
           return {
             ok: false,
             originalUrl,
             resolvedUrl: current,
-            status: res.status,
+            status: once.status,
             fetchStatus: hops >= MAX_REDIRECTS ? "failed" : "unresolved",
             redirectHops: hops,
             reason: hops >= MAX_REDIRECTS ? "too_many_redirects" : "missing_location",
+            pinnedIps: once.pinnedIps,
           };
         }
         hops += 1;
-        current = new URL(loc, check.url).toString();
+        current = new URL(loc, once.url).toString();
         continue;
       }
 
-      if (!res.ok) {
+      if (once.status < 200 || once.status >= 300) {
         return {
           ok: false,
           originalUrl,
-          resolvedUrl: res.url || current,
-          status: res.status,
+          resolvedUrl: current,
+          status: once.status,
           fetchStatus: "failed",
           redirectHops: hops,
-          reason: `http_${res.status}`,
+          reason: `http_${once.status}`,
+          pinnedIps: once.pinnedIps,
         };
       }
 
-      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      const ctype = (headerGet(once.headers, "content-type") || "").toLowerCase();
       if (ctype && !/text\/html|text\/plain|application\/xhtml/i.test(ctype)) {
         return {
           ok: false,
           originalUrl,
-          resolvedUrl: res.url || current,
-          status: res.status,
+          resolvedUrl: current,
+          status: once.status,
           contentType: ctype,
           fetchStatus: "failed",
           redirectHops: hops,
           reason: "unsupported_content_type",
+          pinnedIps: once.pinnedIps,
         };
       }
 
-      const raw = await res.text();
-      const body = raw.slice(0, maxBytes);
       return {
         ok: true,
         originalUrl,
-        resolvedUrl: res.url || current,
-        status: res.status,
+        resolvedUrl: current,
+        status: once.status,
         contentType: ctype,
-        body,
+        body: once.body,
         fetchStatus: "ok",
         redirectHops: hops,
-      };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      return {
-        ok: false,
-        originalUrl,
-        resolvedUrl: current,
-        fetchStatus: /abort/i.test(msg) ? "failed" : "unresolved",
-        redirectHops: hops,
-        reason: msg.slice(0, 120),
+        pinnedIps: once.pinnedIps,
       };
     } finally {
       clearTimeout(timer);

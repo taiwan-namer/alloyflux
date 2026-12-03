@@ -29,17 +29,41 @@ import { normalizeReportFocusIds } from "@/lib/strategy-ux-c9";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export type StrategySessionGetDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: typeof authenticateStrategyActorId;
+  getStrategySession?: typeof getStrategySession;
+  listSessionMessagesPage?: typeof listSessionMessagesPage;
+  listRunsForSessionBrief?: typeof listRunsForSessionBrief;
+  listSessionReports?: typeof listSessionReports;
+  listSessionDispatch?: typeof listSessionDispatch;
+  readSessionLedgerRaw?: typeof readSessionLedgerRaw;
+};
+
+/** F10 remaining：完整 GET 資料組裝路徑（≠ AccessGet） */
+export async function handleStrategySessionGet(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: StrategySessionGetDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActorId(req);
+  const authenticate = deps.authenticate ?? authenticateStrategyActorId;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
   const url = new URL(req.url);
   const part = url.searchParams.get("part");
   const threadOnly = part === "thread";
+  const readLedgerRaw = deps.readSessionLedgerRaw ?? readSessionLedgerRaw;
+  const getSession = deps.getStrategySession ?? getStrategySession;
+  const listMsgs = deps.listSessionMessagesPage ?? listSessionMessagesPage;
+  const listRuns = deps.listRunsForSessionBrief ?? listRunsForSessionBrief;
+  const listReports = deps.listSessionReports ?? listSessionReports;
+  const listDispatch = deps.listSessionDispatch ?? listSessionDispatch;
   if (part === "ledger") {
-    const raw = await readSessionLedgerRaw(auth.userId, id);
+    const raw = await readLedgerRaw(auth.userId, id);
     if (!raw.found) return Response.json({ error: "Not found" }, { status: 404 });
     const ledger = readLedger(
       raw.ledger && typeof raw.ledger === "object" ? { ledger: raw.ledger } : null,
@@ -49,7 +73,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
       ledgerText: renderLedgerForHuman(ledger),
     });
   }
-  const session = await getStrategySession(auth.userId, id, threadOnly ? { omitMeta: true } : undefined);
+  const session = await getSession(auth.userId, id, threadOnly ? { omitMeta: true } : undefined);
   if (!session) return Response.json({ error: "Not found" }, { status: 404 });
   const withMessages = url.searchParams.get("messages") !== "0";
   const before = url.searchParams.get("before");
@@ -66,7 +90,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   // 路線圖另走 part=ledger，不要跟訊息綁在同一次回應
   const [page, runs, reportRows, dispatch] = await Promise.all([
     withMessages
-      ? listSessionMessagesPage(auth.userId, id, {
+      ? listMsgs(auth.userId, id, {
           limit,
           before: pageMode ? before : null,
           skipTotal: lite,
@@ -78,9 +102,9 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
           nextCursor: null as string | null,
           total: 0,
         }),
-    threadOnly ? Promise.resolve([]) : listRunsForSessionBrief(auth.userId, id, lite ? 5 : 10),
-    threadOnly ? Promise.resolve([]) : listSessionReports(auth.userId, id, lite ? 20 : 30, { includeContent: false }),
-    threadOnly ? Promise.resolve([]) : listSessionDispatch(auth.userId, id, lite ? 30 : 50),
+    threadOnly ? Promise.resolve([]) : listRuns(auth.userId, id, lite ? 5 : 10),
+    threadOnly ? Promise.resolve([]) : listReports(auth.userId, id, lite ? 20 : 30, { includeContent: false }),
+    threadOnly ? Promise.resolve([]) : listDispatch(auth.userId, id, lite ? 30 : 50),
   ]);
 
   const reports = reportRows.map((r) => ({
@@ -145,12 +169,37 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   });
 }
 
-export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleStrategySessionGet(req, ctx);
+}
+
+export type StrategySessionPatchDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: typeof authenticateStrategyActorId;
+  getStrategySession?: typeof getStrategySession;
+  updateStrategySession?: typeof updateStrategySession;
+  applySessionPauseAction?: typeof applySessionPauseAction;
+  patchRunnerTargetDirAtomic?: typeof patchRunnerTargetDirAtomic;
+  templateIdExists?: typeof templateIdExists;
+};
+
+export async function handleStrategySessionPatch(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: StrategySessionPatchDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActorId(req);
+  const authenticate = deps.authenticate ?? authenticateStrategyActorId;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
+  const getSession = deps.getStrategySession ?? getStrategySession;
+  const updateSession = deps.updateStrategySession ?? updateStrategySession;
+  const pauseActionFn = deps.applySessionPauseAction ?? applySessionPauseAction;
+  const patchTarget = deps.patchRunnerTargetDirAtomic ?? patchRunnerTargetDirAtomic;
+  const templateExists = deps.templateIdExists ?? templateIdExists;
   const body = (await req.json().catch(() => ({}))) as {
     status?: StrategySessionStatus;
     pendingInstructions?: unknown[];
@@ -184,16 +233,12 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
         { status: 400 },
       );
     }
-    const cur = await getStrategySession(auth.userId, id);
+    const cur = await getSession(auth.userId, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
     // UX9：選夾變更與 claim 共享 FOR UPDATE 臨界區（patchRunnerTargetDirAtomic）
     let nextMeta: Record<string, unknown> = { ...cur.meta };
     if (body.runnerTargetDir !== undefined) {
-      const atomic = await patchRunnerTargetDirAtomic(
-        auth.userId,
-        id,
-        String(body.runnerTargetDir),
-      );
+      const atomic = await patchTarget(auth.userId, id, String(body.runnerTargetDir));
       if (!atomic.ok || !atomic.meta) return Response.json({ error: "Not found" }, { status: 404 });
       nextMeta = { ...atomic.meta };
     }
@@ -216,7 +261,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
       body.runnerModel === undefined &&
       typeof body.autopilot !== "boolean";
     if (!onlyTarget) {
-      const ok = await updateStrategySession(auth.userId, id, patchPatch);
+      const ok = await updateSession(auth.userId, id, patchPatch);
       if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
     }
     return Response.json({
@@ -238,23 +283,23 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
   }
 
   if (body.mode !== undefined) {
-    const cur = await getStrategySession(auth.userId, id);
+    const cur = await getSession(auth.userId, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
-    const ok = await updateStrategySession(auth.userId, id, { meta: { ...cur.meta, mode: "classic" } });
+    const ok = await updateSession(auth.userId, id, { meta: { ...cur.meta, mode: "classic" } });
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
-    return Response.json({ session: await getStrategySession(auth.userId, id), mode: "classic" });
+    return Response.json({ session: await getSession(auth.userId, id), mode: "classic" });
   }
 
   if (body.ledger !== undefined) {
     const checked = validateLedgerInput(body.ledger);
     if (!checked.ok) return Response.json({ error: checked.error }, { status: 400 });
-    const cur = await getStrategySession(auth.userId, id);
+    const cur = await getSession(auth.userId, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
-    const ok = await updateStrategySession(auth.userId, id, {
+    const ok = await updateSession(auth.userId, id, {
       meta: { ...cur.meta, ledger: checked.ledger },
     });
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
-    const session = await getStrategySession(auth.userId, id);
+    const session = await getSession(auth.userId, id);
     return Response.json({
       session,
       ledger: checked.ledger,
@@ -268,10 +313,10 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     if (nextFocus == null) {
       return Response.json({ error: "reportFocus 須為字串陣列（srep_…）" }, { status: 400 });
     }
-    const cur = await getStrategySession(auth.userId, id);
+    const cur = await getSession(auth.userId, id);
     if (!cur) return Response.json({ error: "Not found" }, { status: 404 });
     const nextMeta: Record<string, unknown> = { ...cur.meta, reportFocus: nextFocus };
-    const ok = await updateStrategySession(auth.userId, id, { meta: nextMeta });
+    const ok = await updateSession(auth.userId, id, { meta: nextMeta });
     if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
     return Response.json({
       session: { ...cur, meta: nextMeta, reportFocus: nextFocus },
@@ -293,11 +338,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
         { status: 400 },
       );
     }
-    const pauseResult = await applySessionPauseAction(
-      auth.userId,
-      id,
-      body.pauseAction as PauseAction,
-    );
+    const pauseResult = await pauseActionFn(auth.userId, id, body.pauseAction as PauseAction);
     if (!pauseResult) return Response.json({ error: "Not found" }, { status: 404 });
     return Response.json({ session: pauseResult.session, pauseResult });
   }
@@ -311,7 +352,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     modelsPatch = validateSessionModels(body.models);
     if (!modelsPatch.ok) return Response.json({ error: modelsPatch.error }, { status: 400 });
   }
-  if (body.templateId !== undefined && body.templateId !== "" && !(await templateIdExists(body.templateId))) {
+  if (body.templateId !== undefined && body.templateId !== "" && !(await templateExists(body.templateId))) {
     return Response.json({ error: "unknown templateId" }, { status: 400 });
   }
 
@@ -336,20 +377,64 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
           models: modelsPatch?.ok ? modelsPatch.models : undefined,
           templateId: typeof body.templateId === "string" ? body.templateId : undefined,
         };
-  const ok = await updateStrategySession(auth.userId, id, patch);
+  const ok = await updateSession(auth.userId, id, patch);
   if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
-  const session = await getStrategySession(auth.userId, id);
+  const session = await getSession(auth.userId, id);
+  return Response.json({ session });
+}
+
+export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleStrategySessionPatch(req, ctx);
+}
+
+export type StrategySessionAccessDeps = {
+  cloudDbProxy?: (req: Request) => Promise<Response | null>;
+  authenticate?: typeof authenticateStrategyActorId;
+  getStrategySession?: typeof getStrategySession;
+  softDeleteStrategySession?: typeof softDeleteStrategySession;
+};
+
+/**
+ * F10 可注入：GET 所有權閘（回傳 session 本體；巢狀列表由完整 GET 負責）。
+ * 產品完整 GET 仍走下方 export；本 handler 供離線矩陣與閘道複用。
+ */
+export async function handleStrategySessionAccessGet(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: StrategySessionAccessDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
+  if (proxied) return proxied;
+  const authenticate = deps.authenticate ?? authenticateStrategyActorId;
+  const auth = await authenticate(req);
+  if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
+  const { id } = await ctx.params;
+  const getSession = deps.getStrategySession ?? getStrategySession;
+  const session = await getSession(auth.userId, id);
+  if (!session) return Response.json({ error: "Not found" }, { status: 404 });
   return Response.json({ session });
 }
 
 /** 軟刪會議室：側欄消失；訊息仍留庫（與對話垃圾桶同概念，暫無還原 UI） */
-export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
-  const proxied = await cloudDbProxy(req);
+export async function handleStrategySessionDelete(
+  req: Request,
+  ctx: { params: Promise<{ id: string }> },
+  deps: StrategySessionAccessDeps = {},
+): Promise<Response> {
+  const proxy = deps.cloudDbProxy ?? cloudDbProxy;
+  const proxied = await proxy(req);
   if (proxied) return proxied;
-  const auth = await authenticateStrategyActorId(req);
+  const authenticate = deps.authenticate ?? authenticateStrategyActorId;
+  const auth = await authenticate(req);
   if (!auth) return Response.json({ error: "Unauthorized" }, { status: 401 });
   const { id } = await ctx.params;
-  const ok = await softDeleteStrategySession(auth.userId, id);
+  const softDel = deps.softDeleteStrategySession ?? softDeleteStrategySession;
+  const ok = await softDel(auth.userId, id);
   if (!ok) return Response.json({ error: "Not found" }, { status: 404 });
   return Response.json({ ok: true });
+}
+
+export async function DELETE(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  return handleStrategySessionDelete(req, ctx);
 }

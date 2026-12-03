@@ -132,12 +132,30 @@ export async function getNode(id: string): Promise<SupplierNode | null> {
   return row ? mapNode(row) : null;
 }
 
-export async function authenticateNode(credential: string): Promise<SupplierNode | null> {
+export type AuthenticateNodeDeps = {
+  /**
+   * 以產品 `hashCredential` 結果查找「未撤銷」節點。
+   * 預設：DB `credential_hash = ? AND status != 'revoked'` 再 mapNode。
+   * 注入實作須同樣排除 revoked（對齊產品 SQL），不得改雜湊／撤銷語意。
+   */
+  findActiveByCredentialHash?: (credentialHash: string) => Promise<SupplierNode | null>;
+};
+
+export async function authenticateNode(
+  credential: string,
+  deps: AuthenticateNodeDeps = {},
+): Promise<SupplierNode | null> {
   if (!credential?.startsWith("na_")) return null;
-  const row = (await db()
-    .prepare(`${NODE_SELECT} WHERE n.credential_hash = ? AND n.status != 'revoked'`)
-    .get(hashCredential(credential))) as Parameters<typeof mapNode>[0] | undefined;
-  return row ? mapNode(row) : null;
+  const credentialHash = hashCredential(credential);
+  const findActive =
+    deps.findActiveByCredentialHash ??
+    (async (hash: string) => {
+      const row = (await db()
+        .prepare(`${NODE_SELECT} WHERE n.credential_hash = ? AND n.status != 'revoked'`)
+        .get(hash)) as Parameters<typeof mapNode>[0] | undefined;
+      return row ? mapNode(row) : null;
+    });
+  return findActive(credentialHash);
 }
 
 export async function getOrCreateLocalSupplierAccount(displayName = "本機供給者"): Promise<string> {

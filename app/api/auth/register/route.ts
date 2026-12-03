@@ -5,13 +5,22 @@ import {
   jsonError,
   publicUser,
   sessionCookieHeader,
+  type User,
   type UserRole,
 } from "@/lib/auth";
 import { balance } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
 
-export async function POST(req: Request) {
+export type RegisterRouteDeps = {
+  createUser?: typeof createUser;
+  balanceOf?: (userId: string) => Promise<number>;
+};
+
+export async function handleRegisterPost(
+  req: Request,
+  deps: RegisterRouteDeps = {},
+): Promise<Response> {
   try {
     const body = (await req.json()) as {
       email?: string;
@@ -23,18 +32,20 @@ export async function POST(req: Request) {
       return Response.json({ error: "請填 Email 與密碼" }, { status: 400 });
     }
     const role: UserRole = body.role === "supplier" ? "supplier" : "buyer";
-    const user = await createUser({
+    const create = deps.createUser ?? createUser;
+    const user = await create({
       email: body.email,
       password: body.password,
       name: body.name,
       role,
     });
     const token = issueSessionToken(user.id);
+    const balanceOf = deps.balanceOf ?? balance;
     return new Response(
       JSON.stringify({
         ok: true,
         user: publicUser(user),
-        balance: await balance(user.id),
+        balance: await balanceOf(user.id),
         redirect: homePathFor(user),
       }),
       {
@@ -48,4 +59,8 @@ export async function POST(req: Request) {
   } catch (e) {
     return jsonError(e);
   }
+}
+
+export async function POST(req: Request) {
+  return handleRegisterPost(req);
 }

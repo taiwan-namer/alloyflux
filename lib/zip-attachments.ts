@@ -1,6 +1,7 @@
 /**
  * 瀏覽器端解壓 ZIP，抽取文字／Office 內容，合成單一對話附件。
- * 防護：檔案數、壓縮前總量、路徑穿越、略過巢狀 zip／系統垃圾檔。
+ * 防護：檔案數、壓縮前總量、實際解壓總量、路徑穿越／絕對路徑、略過巢狀 zip／系統垃圾檔。
+ * 僅記憶體解壓（fflate），不寫入檔案系統。
  */
 
 import { unzipSync, strFromU8 } from "fflate";
@@ -16,6 +17,9 @@ export const MAX_ZIP_ENTRIES = 100;
 export const MAX_ZIP_UNCOMPRESSED_BYTES = 200 * 1024 * 1024;
 export const ZIP_FILE_RE = /\.zip$/i;
 
+/** 產品契約：不解壓到檔案系統；根目錄外寫入恒為 0 */
+export const ZIP_EXTRACT_USES_FILESYSTEM = false;
+
 const ZIP_MIME = new Set(["application/zip", "application/x-zip-compressed", "multipart/x-zip"]);
 
 /** 與對話欄文字附件對齊的可讀副檔名 */
@@ -24,6 +28,18 @@ export const ZIP_TEXT_FILE_RE =
 
 const SKIP_PATH_RE =
   /(^|\/)(__MACOSX|\.git|node_modules|\.svn|\.hg)(\/|$)/i;
+
+export type ZipExtractLimits = {
+  maxFileBytes: number;
+  maxEntries: number;
+  maxUncompressedBytes: number;
+};
+
+export const DEFAULT_ZIP_EXTRACT_LIMITS: ZipExtractLimits = {
+  maxFileBytes: MAX_ZIP_FILE_BYTES,
+  maxEntries: MAX_ZIP_ENTRIES,
+  maxUncompressedBytes: MAX_ZIP_UNCOMPRESSED_BYTES,
+};
 
 export function isZipAttachment(file: File): boolean {
   if (ZIP_FILE_RE.test(file.name)) return true;
@@ -37,14 +53,53 @@ function truncateText(text: string, maxChars: number): string {
   return `${cleaned.slice(0, maxChars)}\n...[檔案過長已截斷]`;
 }
 
-function normalizeZipPath(raw: string): string | null {
-  const path = raw.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!path || path.endsWith("/")) return null;
-  if (path.includes("..")) return null;
-  if (SKIP_PATH_RE.test(path)) return null;
-  const base = path.split("/").pop() ?? "";
-  if (!base || base.startsWith(".")) return null;
-  return path;
+export type ZipPathClass =
+  | { kind: "skip" }
+  | { kind: "unsafe"; reason: "traversal" | "absolute" }
+  | { kind: "ok"; path: string };
+
+/**
+ * 分類 ZIP 條目路徑。非法（穿越／絕對）須由接點拒絕整檔，不得寫出解壓根之外。
+ */
+export function classifyZipPath(raw: string): ZipPathClass {
+  const unified = raw.replace(/\\/g, "/");
+  if (!unified || unified.endsWith("/")) return { kind: "skip" };
+  // 絕對路徑：Unix 根或 Windows 磁碟機
+  if (unified.startsWith("/") || /^[a-zA-Z]:\//.test(unified) || /^[a-zA-Z]:$/.test(unified)) {
+    return { kind: "unsafe", reason: "absolute" };
+  }
+  if (unified.includes("..")) {
+    return { kind: "unsafe", reason: "traversal" };
+  }
+  if (SKIP_PATH_RE.test(unified)) return { kind: "skip" };
+  const base = unified.split("/").pop() ?? "";
+  if (!base || base.startsWith(".")) return { kind: "skip" };
+  return { kind: "ok", path: unified };
+}
+
+/** @deprecated 內部相容；請用 classifyZipPath */
+export function normalizeZipPath(raw: string): string | null {
+  const c = classifyZipPath(raw);
+  return c.kind === "ok" ? c.path : null;
+}
+
+/** 實際解壓位元組預算（不得只信 ZIP 宣告 originalSize） */
+export function assertUncompressedBudget(
+  nextTotal: number,
+  limit: number = MAX_ZIP_UNCOMPRESSED_BYTES,
+): void {
+  if (nextTotal > limit) {
+    throw new Error(`ZIP 解壓後總量超過 ${limit} bytes 上限`);
+  }
+}
+
+export function assertZipEntryCount(
+  count: number,
+  limit: number = MAX_ZIP_ENTRIES,
+): void {
+  if (count > limit) {
+    throw new Error(`ZIP 項目數超過 ${limit} 個上限`);
+  }
 }
 
 function looksLikeBinary(bytes: Uint8Array): boolean {
@@ -59,7 +114,6 @@ function looksLikeBinary(bytes: Uint8Array): boolean {
 }
 
 function decodeTextBytes(bytes: Uint8Array): string {
-  // 先 UTF-8；若大量替換字元再試 Big5（本機常見中文壓縮檔）
   const utf8 = strFromU8(bytes);
   const bad = (utf8.match(/\uFFFD/g) || []).length;
   if (bad === 0 || bad / Math.max(utf8.length, 1) < 0.02) return utf8;
@@ -74,33 +128,77 @@ export type ZipExtractResult = {
   text: string;
   fileCount: number;
   skipped: string[];
+  /** 本解壓寫入解壓根目錄外的次數（記憶體模式恒 0） */
+  outsideRootWrites: number;
 };
+
+export type ZipExtractDeps = {
+  limits?: Partial<ZipExtractLimits>;
+  /** 受控注入：略過真實 unzip，直接提供條目（測試用小型／超限 fixtures） */
+  unzipEntries?: (data: Uint8Array) => Record<string, Uint8Array>;
+};
+
+function resolveLimits(partial?: Partial<ZipExtractLimits>): ZipExtractLimits {
+  return {
+    maxFileBytes: partial?.maxFileBytes ?? DEFAULT_ZIP_EXTRACT_LIMITS.maxFileBytes,
+    maxEntries: partial?.maxEntries ?? DEFAULT_ZIP_EXTRACT_LIMITS.maxEntries,
+    maxUncompressedBytes:
+      partial?.maxUncompressedBytes ?? DEFAULT_ZIP_EXTRACT_LIMITS.maxUncompressedBytes,
+  };
+}
 
 /**
  * 解壓 ZIP 並合併可讀內容。office 檔（pdf/docx/xlsx）會再走既有抽取。
+ * 非法路徑、項目數／解壓總量超限 → throw（產品接點拒絕）。
  */
 export async function extractZipAttachmentText(
   file: File,
   maxChars: number,
+  deps: ZipExtractDeps = {},
 ): Promise<ZipExtractResult> {
-  if (file.size > MAX_ZIP_FILE_BYTES) {
-    throw new Error(`「${file.name}」超過 ${Math.round(MAX_ZIP_FILE_BYTES / (1024 * 1024))}MB 上限`);
+  const limits = resolveLimits(deps.limits);
+  if (file.size > limits.maxFileBytes) {
+    throw new Error(`「${file.name}」超過 ${Math.round(limits.maxFileBytes / (1024 * 1024))}MB 上限`);
   }
 
   const data = new Uint8Array(await file.arrayBuffer());
   let entries: Record<string, Uint8Array>;
   try {
-    entries = unzipSync(data, {
-      filter: (file) => {
-        if (file.originalSize > MAX_ZIP_UNCOMPRESSED_BYTES) return false;
-        return true;
-      },
-    });
-  } catch {
+    if (deps.unzipEntries) {
+      entries = deps.unzipEntries(data);
+    } else {
+      // filter：宣告 oversized 先擋一刀；最終仍以實際 byteLength 為準
+      entries = unzipSync(data, {
+        filter: (fileMeta) => {
+          if (fileMeta.originalSize > limits.maxUncompressedBytes) return false;
+          return true;
+        },
+      });
+    }
+  } catch (e) {
+    if (e instanceof Error && /超過|上限|路徑|項目/.test(e.message)) throw e;
     throw new Error(`「${file.name}」不是有效的 ZIP，或已損壞`);
   }
 
-  const names = Object.keys(entries).sort((a, b) => a.localeCompare(b, "zh-Hant"));
+  const rawNames = Object.keys(entries);
+  const fileEntryNames = rawNames.filter((n) => {
+    const u = n.replace(/\\/g, "/");
+    return Boolean(u) && !u.endsWith("/");
+  });
+  assertZipEntryCount(fileEntryNames.length, limits.maxEntries);
+
+  for (const rawName of fileEntryNames) {
+    const classified = classifyZipPath(rawName);
+    if (classified.kind === "unsafe") {
+      throw new Error(
+        classified.reason === "absolute"
+          ? `「${file.name}」含絕對路徑條目，已拒絕`
+          : `「${file.name}」含路徑穿越條目，已拒絕`,
+      );
+    }
+  }
+
+  const names = fileEntryNames.sort((a, b) => a.localeCompare(b, "zh-Hant"));
   if (names.length === 0) {
     throw new Error(`「${file.name}」是空的壓縮檔`);
   }
@@ -112,20 +210,18 @@ export async function extractZipAttachmentText(
   let uncompressed = 0;
 
   for (const rawName of names) {
-    if (fileCount >= MAX_ZIP_ENTRIES) {
-      skipped.push(`…其餘略過（最多 ${MAX_ZIP_ENTRIES} 個檔）`);
-      break;
+    const classified = classifyZipPath(rawName);
+    if (classified.kind !== "ok") {
+      if (classified.kind === "skip") continue;
+      throw new Error(`「${file.name}」含非法路徑，已拒絕`);
     }
-    const path = normalizeZipPath(rawName);
-    if (!path) continue;
+    const path = classified.path;
 
     const bytes = entries[rawName];
     if (!bytes) continue;
+    // 以實際解壓長度計入（不得只信宣告大小）
     uncompressed += bytes.byteLength;
-    if (uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
-      skipped.push("…解壓總量超限，其餘略過");
-      break;
-    }
+    assertUncompressedBudget(uncompressed, limits.maxUncompressedBytes);
 
     const lower = path.toLowerCase();
     if (lower.endsWith(".zip")) {
@@ -147,7 +243,6 @@ export async function extractZipAttachmentText(
         const inner = new File([copy], path.split("/").pop() || path, {
           type: "application/octet-stream",
         });
-        // 內層 office 各留一段額度，避免單一檔吃光
         const budget = Math.max(2_000, Math.floor((maxChars - used) / 2));
         body = await extractOfficeAttachmentText(inner, budget);
       } catch (e) {
@@ -189,5 +284,6 @@ export async function extractZipAttachmentText(
     text: truncateText(text, maxChars),
     fileCount,
     skipped: skipped.slice(0, 12),
+    outsideRootWrites: ZIP_EXTRACT_USES_FILESYSTEM ? -1 : 0,
   };
 }
