@@ -31,6 +31,7 @@ import {
   refreshTurnLock,
   releaseTurnLock,
   addDispatchItems,
+  closeNoOpDispatched,
   addSessionMessage,
   buildReportInjection,
   buildWorkspaceBrief,
@@ -91,6 +92,13 @@ import {
   failCloseoutDelivery,
   resolveCloseoutWorkPackageId,
 } from "@/lib/ux6-closeout-idempotency";
+import {
+  dispatchInstructionText,
+  extractReportFocusIdsFromText,
+  isNoOpDispatchInstruction,
+  isPlatformSelfReadInstruction,
+  mergeReportFocusIds,
+} from "@/lib/strategy-dispatch-filter";
 import { randomUUID } from "crypto";
 
 export const dynamic = "force-dynamic";
@@ -123,22 +131,6 @@ function readRoomQueryResults(meta: Record<string, unknown>): RoomQueryResult[] 
   if (!Array.isArray(raw)) return [];
   return raw.filter(
     (r): r is RoomQueryResult => !!r && typeof r === "object" && typeof (r as RoomQueryResult).snippet === "string",
-  );
-}
-
-/** 過濾主導在「僅彙總／達上限不派工」時誤填入 instructions 的無效說明句，避免汙染待派送清單 */
-function isNoOpDispatchInstruction(item: unknown): boolean {
-  const raw =
-    typeof item === "string"
-      ? item.trim()
-      : item && typeof item === "object" && typeof (item as { text?: unknown }).text === "string"
-        ? String((item as { text: string }).text).trim()
-        : "";
-  if (!raw) return true;
-  if (raw.length > 140) return false;
-  if (/(?:^|\s)(?:npm|pnpm|yarn|node|npx|vitest|git|mkdir|cd|powershell|python)\b/i.test(raw)) return false;
-  return /(?:無新增|不新增|沒有新增|無需新增|暫無新增|暫不新增|不再新增|不再自動)(?:任何)?(?:自動)?(?:派工|派送|工作包|執行命令|指令|任務)|僅(?:向發起人)?(?:彙總|總結)[^。]*[，,、]?(?:不|無)(?:再)?(?:自動)?(?:派工|新增)|^(?:無|無指令|無需派工|none|n\/a)[。.\s]*$/i.test(
-    raw,
   );
 }
 
@@ -307,7 +299,7 @@ async function buildContextBlock(
       ? `## 等待使用者確認派送的指令（${awaitingApproval.length} 項）\n${JSON.stringify(awaitingApproval.map((d) => d.instruction)).slice(0, 2000)}`
       : "",
     reportIndex
-      ? `## 報告索引（正文未注入；要看就填 reportFocus）\n${reportIndex}`
+      ? `## 報告索引（正文未注入；要看就填 JSON reportFocus，禁止把「平台調閱／不新增 Cursor」寫進 instructions）\n${reportIndex}`
       : reports.length
         ? ""
         : "## 尚未收到任何報告",
@@ -1176,7 +1168,7 @@ async function handleJsonMode(opts: {
 
   const jsonRaw = tail.getJsonRaw();
   const stalledWithoutJson = Boolean(cutoff) && !extractJsonObject(jsonRaw || answer);
-  const structured = await finalizeTurn({
+  let structured = await finalizeTurn({
     authUserId,
     session,
     sessionId,
@@ -1195,10 +1187,168 @@ async function handleJsonMode(opts: {
     hostDurations,
   });
 
+  if (structured.platformReportContinuation && !req.signal.aborted && !stalledWithoutJson) {
+    const cont = await continueAfterPlatformReportFocus({
+      req,
+      authUserId,
+      sessionId,
+      template,
+      members,
+      lean,
+      fromWeb,
+      leadModelId: model.id,
+      reportIds: structured.reportFocus ?? [],
+    });
+    if (cont) structured = cont;
+  }
+
   await opts.onCloseoutSuccess?.(structured);
 
   const updated = await getStrategySession(authUserId, sessionId);
   return Response.json({ session: updated, assistant: structured, dossier: structured.nextDossier, limits: L });
+}
+
+/** 主持人誤開「平台調閱」假派工時：同請求注入 reportFocus 後立刻再跑一回合驗收／派下一包 */
+async function continueAfterPlatformReportFocus(opts: {
+  req: Request;
+  authUserId: string;
+  sessionId: string;
+  template: StrategyTemplate;
+  members: SessionMember[];
+  lean: boolean;
+  fromWeb: boolean;
+  leadModelId: string;
+  reportIds: string[];
+}) {
+  const { req, authUserId, sessionId, template, members, lean, fromWeb, leadModelId, reportIds } = opts;
+  const session = await getStrategySession(authUserId, sessionId);
+  if (!session) return null;
+  const lead = members.find((m) => m.role === "lead") ?? members[0]!;
+  const model = findModel(leadModelId) || findModel(lead.modelId) || findModel("gemini-4-neon-low");
+  if (!model) return null;
+
+  const focusNote = reportIds.length ? reportIds.join("、") : "指名報告";
+  const content =
+    `[平台] 已依 reportFocus 注入報告正文（${focusNote}）。請依正文完成驗收判定；若通過且有下一項，直接給可執行交付命令與 instructions，禁止再寫「平台調閱／不新增 Cursor」。`;
+  const startedAt = Date.now();
+  const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const userMsg = await addSessionMessage({
+    sessionId,
+    userId: authUserId,
+    role: "user",
+    content,
+    structured: { source: "platform", turnId, turnType: "report", kind: "platform_report_focus" },
+    createdAt: startedAt,
+    turnId,
+    idempotent: true,
+  });
+  const built = await buildContextBlock(authUserId, session, fromWeb, lean, content);
+  const contextBlock = built.contextBlock;
+  const dossier = built.dossier;
+  const ledger = readLedger(session.meta);
+  const historyCtx = {
+    excludeMessageId: userMsg?.id,
+    hasLedgerItems: ledger.items.length > 0,
+    hasRoomMemorySummary: Boolean(formatStrategyRoomMemory(session.meta, session.id).trim()),
+    injectedReports: built.injectedReports,
+  };
+
+  const convId = await createConversation(authUserId, `strategy-session ${session.name}`, model.id, {
+    hidden: true,
+  });
+  await addUserMessage(convId, content, model.id);
+  const upstream = await buildUpstream(
+    authUserId,
+    sessionId,
+    contextBlock,
+    content,
+    true,
+    ledger.lastHostTurn?.at ?? 0,
+    lean,
+    historyCtx,
+  );
+
+  let answer = "";
+  let doneEv: DoneBill | null = null;
+  const tail = new StrategyJsonTailBuffer(STRATEGY_STATE_DELIMITER);
+  const upstreamAbort = new AbortController();
+  const relayClientAbort = () => upstreamAbort.abort();
+  if (req.signal.aborted) upstreamAbort.abort();
+  else req.signal.addEventListener("abort", relayClientAbort, { once: true });
+  try {
+    for await (const ev of routeChat(
+      model,
+      upstream,
+      authUserId,
+      upstreamAbort.signal,
+      undefined,
+      jsonOnlySystem(template, lean, getExecutorLabel(session.meta)),
+      undefined,
+      { researchQuery: "", cacheAffinityId: sessionId },
+    )) {
+      if (ev.type === "text") {
+        answer += ev.text;
+        tail.push(ev.text);
+        if (tail.getMode() === "after_delim" && extractJsonObject(tail.getJsonRaw())) {
+          upstreamAbort.abort();
+          break;
+        }
+      }
+      if (ev.type === "done") {
+        doneEv = {
+          usage: ev.usage,
+          officialCostPoints: ev.officialCostPoints,
+          chargedPoints: ev.chargedPoints,
+          sourceId: ev.sourceId,
+          jobId: ev.jobId,
+        };
+      }
+    }
+  } catch (e) {
+    if (!(isAbortError(e) || req.signal.aborted)) {
+      console.warn(
+        "[strategy] platform reportFocus continuation failed",
+        e instanceof Error ? e.message : e,
+      );
+      return null;
+    }
+  } finally {
+    req.signal.removeEventListener("abort", relayClientAbort);
+  }
+
+  if (doneEv) {
+    await settleAssistantMessage({
+      userId: authUserId,
+      conversationId: convId,
+      content: answer,
+      model: model.id,
+      sourceId: doneEv.sourceId,
+      inputTokens: doneEv.usage.inputTokens,
+      cachedInputTokens: doneEv.usage.cachedInputTokens,
+      outputTokens: doneEv.usage.outputTokens,
+      officialCostPoints: doneEv.officialCostPoints,
+      chargedPoints: doneEv.chargedPoints,
+      jobId: doneEv.jobId,
+    });
+  }
+
+  return finalizeTurn({
+    authUserId,
+    session,
+    sessionId,
+    dossier,
+    contextChars: contextBlock.length,
+    answer: tail.getJsonRaw() || answer,
+    leadModelId: model.id,
+    writeUser: false,
+    content,
+    fromWeb,
+    advisorTexts: [],
+    visibleText: tail.getVisibleText() || answer,
+    turnId,
+    skipPlatformReportContinuation: true,
+    completionStatus: "ok",
+  });
 }
 
 async function finalizeTurn(input: {
@@ -1215,6 +1365,8 @@ async function finalizeTurn(input: {
   advisorTexts: { member: SessionMember; text: string }[];
   baseTs?: number;
   skipMemoryAndDispatch?: boolean;
+  /** 已在同請求做過平台報告續跑，避免無限迴圈 */
+  skipPlatformReportContinuation?: boolean;
   /** stream 分隔線前可見正文；優先於 JSON reply 落庫 */
   visibleText?: string;
   turnId?: string | null;
@@ -1294,9 +1446,11 @@ async function finalizeTurn(input: {
         suppressClearForRevokeDispatch,
       });
   hostDurations.writeLedgerMs = Math.max(0, Date.now() - ledgerStarted);
-  const allowedInstructions = (ledgerResult?.allowedInstructions ?? []).filter(
-    (item) => !isNoOpDispatchInstruction(item),
-  );
+  const rawAllowed = ledgerResult?.allowedInstructions ?? [];
+  const platformReadFocus = rawAllowed
+    .filter((item) => isPlatformSelfReadInstruction(item))
+    .flatMap((item) => extractReportFocusIdsFromText(dispatchInstructionText(item)));
+  const allowedInstructions = rawAllowed.filter((item) => !isNoOpDispatchInstruction(item));
   const allowedReportRequests = ledgerResult?.allowedReportRequests ?? [];
   const held: HeldInstruction[] = (ledgerResult?.held ?? []).filter(
     (h) => !isNoOpDispatchInstruction(h.text),
@@ -1307,6 +1461,17 @@ async function finalizeTurn(input: {
     ledgerResult?.ledger.currentPackage ?? null,
   );
   const toDispatch = [...dispatchInstructions, ...allowedReportRequests];
+  const mergedReportFocus = mergeReportFocusIds(
+    readReportFocus({ reportFocus: parsedPack.parsed.reportFocus }),
+    platformReadFocus,
+    extractReportFocusIdsFromText(reply),
+  );
+  const filteredPlatformReadOnly =
+    !skipLedger &&
+    rawAllowed.length > 0 &&
+    allowedInstructions.length === 0 &&
+    allowedReportRequests.length === 0 &&
+    rawAllowed.every((item) => isNoOpDispatchInstruction(item));
   const autopilotEnabled = Boolean(baseMeta?.autopilot);
   const prevAutopilotStreak = Number(baseMeta?.autopilotStreak || 0);
   const autopilotHitCap = !input.fromWeb && autopilotEnabled && prevAutopilotStreak >= AUTOPILOT_MAX_STREAK;
@@ -1321,6 +1486,10 @@ async function finalizeTurn(input: {
     !autopilotHitCap &&
     (freshSession?.pauseState ?? "none") === "none" &&
     Boolean(freshSession?.autoDispatch);
+
+  if (!skipLedger) {
+    await closeNoOpDispatched(input.authUserId, input.sessionId).catch(() => 0);
+  }
 
   const dispatchIds = toDispatch.length
     ? await addDispatchItems({
@@ -1393,6 +1562,11 @@ async function finalizeTurn(input: {
     });
   }
 
+  const platformReportContinuation =
+    !input.skipPlatformReportContinuation &&
+    filteredPlatformReadOnly &&
+    mergedReportFocus.length > 0;
+
   const structured = {
     reply,
     phase: nextStatus,
@@ -1419,6 +1593,8 @@ async function finalizeTurn(input: {
     nextDossier: skipLedger ? input.dossier : nextDossier,
     completionStatus,
     turnId: input.turnId ?? undefined,
+    platformReportContinuation,
+    reportFocus: mergedReportFocus,
     /** S2：寫進既有 structured（非新 DB 欄） */
     durations: { ...hostDurations },
   };
@@ -1443,7 +1619,7 @@ async function finalizeTurn(input: {
       ...baseMeta,
       dossier: nextDossier,
       roomQueryResults: nextQueryResults,
-      reportFocus: readReportFocus({ reportFocus: parsedPack.parsed.reportFocus }),
+      reportFocus: mergedReportFocus,
       autopilotStreak: nextAutopilotStreak,
       ...(ledgerResult ? { ledger: ledgerResult.ledger } : {}),
     };
