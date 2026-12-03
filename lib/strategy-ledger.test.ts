@@ -543,6 +543,67 @@ describe("renderLedgerAnchor", () => {
   });
 });
 
+describe("連續唯讀／核對包平台閘門", () => {
+  const evidencePkg = (id: string) => ({
+    id,
+    itemId: "4B",
+    goal: "唯讀盤點：補摘錄與口徑核對",
+    scope: ["不改碼，僅用訊息回覆"],
+    acceptance: ["交齊摘錄與靜態斷言"],
+    stopConditions: ["需要改產品碼"],
+  });
+
+  it("同一項目第 3 個唯讀包被擋下並暫扣指令；施工包可重開", () => {
+    let l = applyLedgerTurn(seeded(), { workPackage: evidencePkg("wp-e1"), instructions: ["交摘錄"], reportRequests: [] }, NOW)
+      .ledger;
+    assert.equal(l.evidenceOnlyStreak, 1);
+    l = applyLedgerTurn(
+      l,
+      { verdict: "accept", conclusion: "摘錄齊", workPackage: evidencePkg("wp-e2"), instructions: ["再核對"], reportRequests: [] },
+      NOW + 1,
+    ).ledger;
+    assert.equal(l.evidenceOnlyStreak, 2);
+    assert.equal(l.currentPackage?.id, "wp-e2");
+
+    const blocked = applyLedgerTurn(
+      l,
+      {
+        verdict: "accept",
+        conclusion: "核對完",
+        workPackage: evidencePkg("wp-e3"),
+        instructions: ["再盤點一次"],
+        reportRequests: [],
+      },
+      NOW + 2,
+    );
+    assert.equal(blocked.ledger.evidenceOnlyStreak, 2);
+    assert.notEqual(blocked.ledger.currentPackage?.id, "wp-e3");
+    assert.equal(blocked.allowedInstructions.length, 0);
+    assert.ok(blocked.held.some((h) => /唯讀／核對包/.test(h.reason)));
+    assert.ok(blocked.events.some((e) => /擋下 wp-e3/.test(e)));
+
+    const construct = applyLedgerTurn(
+      blocked.ledger,
+      {
+        workPackage: {
+          id: "wp-fix-1",
+          itemId: "4B",
+          goal: "修好秒停",
+          scope: ["components/StrategyRoomView.tsx"],
+          acceptance: ["按停止 1 秒內停止吐字"],
+          stopConditions: ["需改後端"],
+        },
+        instructions: ["改秒停並自測"],
+        reportRequests: [],
+      },
+      NOW + 3,
+    );
+    assert.equal(construct.ledger.evidenceOnlyStreak, 0);
+    assert.equal(construct.ledger.currentPackage?.id, "wp-fix-1");
+    assert.equal(construct.allowedInstructions.length, 1);
+  });
+});
+
 describe("userAuthorizedIrreversible 發起人本輪授權部署放行", () => {
   it("明確要求部署／push 放行，禁令句仍不放行", () => {
     assert.equal(userAuthorizedIrreversible("幫我部屬到正式環境"), true);

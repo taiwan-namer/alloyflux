@@ -24,6 +24,7 @@ import {
   emptyHostTurnDurations,
   type HostTurnDurations,
 } from "@/lib/strategy-speed-telemetry";
+import { gptHostStyleBlock, isGptStyleHostModel } from "@/lib/strategy-gpt-host";
 import { after } from "next/server";
 import {
   AUTOPILOT_MAX_STREAK,
@@ -159,13 +160,27 @@ function leanSopBlock(execLabel = "Cursor"): string {
 reply 控制在 800 字內。你擁有完整路線圖管理權限，改右邊路線圖必須在 JSON 輸出 ledgerOps 陣列，格式：[{"op":"add","id":"P1","title":"…"},{"op":"update","id":"P1","title":"…","note":"…"},{"op":"remove","id":"P2","reason":"…"},{"op":"clear","reason":"…"},{"op":"reorder","ids":["P1","P2"]},{"op":"setStatus","id":"P1","status":"todo|in_progress|parked|blocked|done"},{"op":"setCurrent","id":"P1"},{"op":"complete","id":"P1","conclusion":"…"}]（只寫文字不輸出 ledgerOps 不會生效）。`;
 }
 
-function jsonOnlySystem(template: StrategyTemplate, lean: boolean, execLabel = "Cursor"): string {
+function jsonOnlySystem(
+  template: StrategyTemplate,
+  lean: boolean,
+  execLabel = "Cursor",
+  leadModel?: ModelInfo | null,
+): string {
   // S3：不變段固定為 systemPrompt→limits→協定（見 buildStableJsonSystemPrefix）
-  return buildJsonOnlySystem(template, lean, execLabel, leanSopBlock(execLabel));
+  const base = buildJsonOnlySystem(template, lean, execLabel, leanSopBlock(execLabel));
+  if (!isGptStyleHostModel(leadModel)) return base;
+  return `${base}\n\n${gptHostStyleBlock(execLabel)}`;
 }
 
-function streamLeadSystem(template: StrategyTemplate, lean: boolean, execLabel = "Cursor"): string {
-  return buildStreamLeadSystem(template, lean, execLabel, leanSopBlock(execLabel));
+function streamLeadSystem(
+  template: StrategyTemplate,
+  lean: boolean,
+  execLabel = "Cursor",
+  leadModel?: ModelInfo | null,
+): string {
+  const base = buildStreamLeadSystem(template, lean, execLabel, leanSopBlock(execLabel));
+  if (!isGptStyleHostModel(leadModel)) return base;
+  return `${base}\n\n${gptHostStyleBlock(execLabel)}`;
 }
 
 function advisorSystem(label: string, role?: string): string {
@@ -1054,7 +1069,7 @@ async function handleJsonMode(opts: {
       authUserId,
       upstreamAbort.signal,
       undefined,
-      jsonOnlySystem(template, lean, getExecutorLabel(session.meta)),
+      jsonOnlySystem(template, lean, getExecutorLabel(session.meta), model),
       undefined,
       { researchQuery: fromWeb ? content : "", cacheAffinityId: sessionId },
     )) {
@@ -1282,7 +1297,7 @@ async function continueAfterPlatformReportFocus(opts: {
       authUserId,
       upstreamAbort.signal,
       undefined,
-      jsonOnlySystem(template, lean, getExecutorLabel(session.meta)),
+      jsonOnlySystem(template, lean, getExecutorLabel(session.meta), model),
       undefined,
       { researchQuery: "", cacheAffinityId: sessionId },
     )) {
@@ -2210,7 +2225,7 @@ async function handleStreamMode(opts: {
             authUserId,
             upstream.signal,
             undefined,
-            streamLeadSystem(template, lean, getExecutorLabel(session.meta)),
+            streamLeadSystem(template, lean, getExecutorLabel(session.meta), leadModel),
             undefined,
             researchOpts,
           )) {

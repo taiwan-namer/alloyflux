@@ -6,6 +6,10 @@
 
 import { gapFingerprint, isSameGap } from "./gap-fingerprint";
 import { validateLedgerBatch, type LedgerBatchError } from "./ledger-batch";
+import {
+  EVIDENCE_ONLY_STREAK_MAX,
+  isEvidenceOnlyWorkPackage,
+} from "./strategy-gpt-host";
 
 export type LedgerItemStatus = "todo" | "in_progress" | "done" | "parked" | "blocked";
 
@@ -68,6 +72,9 @@ export type StrategyLedger = {
   } | null;
   /** 帳本變更紀錄（最新在後，保留 12 筆） */
   log: string[];
+  /** 同一項目連續開出的唯讀／核對包數（平台閘門） */
+  evidenceOnlyStreak: number;
+  evidenceOnlyItemId: string | null;
 };
 
 export const LEDGER_LIMITS = {
@@ -157,7 +164,16 @@ function strList(v: unknown, maxItems: number, maxChars: number): string[] {
 }
 
 export function emptyLedger(): StrategyLedger {
-  return { brief: null, items: [], currentItemId: null, currentPackage: null, lastHostTurn: null, log: [] };
+  return {
+    brief: null,
+    items: [],
+    currentItemId: null,
+    currentPackage: null,
+    lastHostTurn: null,
+    log: [],
+    evidenceOnlyStreak: 0,
+    evidenceOnlyItemId: null,
+  };
 }
 
 function normalizeBrief(raw: unknown, now: number): ProjectBrief | null {
@@ -279,6 +295,7 @@ export function readLedger(meta: Record<string, unknown> | null | undefined, now
             .slice(0, LEDGER_LIMITS.lastTurnMaxItems),
         }
       : null;
+  const evidenceOnlyItemId = str(r.evidenceOnlyItemId);
   return {
     brief: normalizeBrief(r.brief, now),
     items,
@@ -286,6 +303,8 @@ export function readLedger(meta: Record<string, unknown> | null | undefined, now
     currentPackage: normalizePackage(r.currentPackage, now),
     lastHostTurn,
     log: strList(r.log, LEDGER_LIMITS.logMax, 200),
+    evidenceOnlyStreak: Math.max(0, Math.floor(Number(r.evidenceOnlyStreak) || 0)),
+    evidenceOnlyItemId: evidenceOnlyItemId || null,
   };
 }
 
@@ -664,6 +683,8 @@ function applyOps(ledger: StrategyLedger, opsRaw: unknown, now: number, events: 
       ledger.items = [];
       ledger.currentItemId = null;
       ledger.currentPackage = null;
+      ledger.evidenceOnlyStreak = 0;
+      ledger.evidenceOnlyItemId = null;
       const reason = str(op.reason);
       events.push(`清空全部路線圖項目（共 ${count} 項）${reason ? `（${clip(reason, 60)}）` : ""}`);
       continue;
@@ -785,11 +806,14 @@ export function applyLedgerTurn(
     currentPackage: current.currentPackage ? { ...current.currentPackage } : null,
     lastHostTurn: current.lastHostTurn,
     log: [...current.log],
+    evidenceOnlyStreak: current.evidenceOnlyStreak ?? 0,
+    evidenceOnlyItemId: current.evidenceOnlyItemId ?? null,
   };
   const events: string[] = [];
   const held: HeldInstruction[] = [];
   const wasEscalated = ledger.currentPackage?.status === "escalated";
   let batchErrors: LedgerBatchError[] = [];
+  let evidenceCapBlocked = false;
 
   // 方案 C：撤銷派送意圖時先擋 clear（不得以清路線圖替代）；其餘 ops 照常
   const revokeClearGate = stripClearOpsOnRevokeDispatch(
@@ -972,17 +996,42 @@ export function applyLedgerTurn(
       now,
     );
     if (pkg && (!isLedgerActive(ledger) || ledger.items.some((i) => i.id === pkg.itemId))) {
-      ledger.currentPackage = pkg;
-      if (isLedgerActive(ledger) && ledger.currentItemId !== pkg.itemId) {
-        ledger.currentItemId = pkg.itemId;
-        const item = ledger.items.find((i) => i.id === pkg.itemId);
-        if (item && (item.status === "todo" || item.status === "parked")) {
-          item.status = "in_progress";
-          delete item.parkedReason;
-          item.updatedAt = now;
+      const evidenceOnly = isEvidenceOnlyWorkPackage(pkg);
+      if (!sameOpen && evidenceOnly) {
+        const streak =
+          ledger.evidenceOnlyItemId === pkg.itemId ? ledger.evidenceOnlyStreak : 0;
+        if (streak >= EVIDENCE_ONLY_STREAK_MAX) {
+          evidenceCapBlocked = true;
+          events.push(
+            `連續唯讀／核對包已達 ${streak} 個（項目 ${pkg.itemId}），擋下 ${pkg.id}；請改派施工包或給發起人 A/B/C`,
+          );
         }
       }
-      events.push(`新工作包 ${pkg.id}（${pkg.itemId}）：${clip(pkg.goal, 80)}`);
+      if (!evidenceCapBlocked) {
+        if (!sameOpen) {
+          if (evidenceOnly) {
+            if (ledger.evidenceOnlyItemId === pkg.itemId) ledger.evidenceOnlyStreak += 1;
+            else {
+              ledger.evidenceOnlyItemId = pkg.itemId;
+              ledger.evidenceOnlyStreak = 1;
+            }
+          } else {
+            ledger.evidenceOnlyStreak = 0;
+            ledger.evidenceOnlyItemId = null;
+          }
+        }
+        ledger.currentPackage = pkg;
+        if (isLedgerActive(ledger) && ledger.currentItemId !== pkg.itemId) {
+          ledger.currentItemId = pkg.itemId;
+          const item = ledger.items.find((i) => i.id === pkg.itemId);
+          if (item && (item.status === "todo" || item.status === "parked")) {
+            item.status = "in_progress";
+            delete item.parkedReason;
+            item.updatedAt = now;
+          }
+        }
+        events.push(`新工作包 ${pkg.id}（${pkg.itemId}）：${clip(pkg.goal, 80)}`);
+      }
     } else if (pkg) {
       events.push(`工作包 ${pkg.id} 的 itemId「${pkg.itemId}」不在帳本中，已忽略`);
     }
@@ -1009,6 +1058,14 @@ export function applyLedgerTurn(
     }
     if (escalated) {
       held.push({ text: clip(text, 400), itemId, reason: "工作包僵局中，需先做 escalationDecision" });
+      continue;
+    }
+    if (evidenceCapBlocked) {
+      held.push({
+        text: clip(text, 400),
+        itemId,
+        reason: `連續唯讀／核對包已達 ${EVIDENCE_ONLY_STREAK_MAX} 個上限；改派施工包或給發起人 A/B/C`,
+      });
       continue;
     }
     if (active && itemId && scopeItemId && !isWithinItem(ledger, itemId, scopeItemId)) {
@@ -1145,6 +1202,14 @@ export function renderLedgerForHost(ledger: StrategyLedger): string {
   } else if (isLedgerActive(ledger) && !curItem && pickNextItem(ledger)) {
     parts.push("## ⚠ 沒有目前項目\n用 setCurrent 選路線圖下一項並給 workPackage。");
   }
+  if (
+    ledger.evidenceOnlyStreak >= EVIDENCE_ONLY_STREAK_MAX &&
+    ledger.evidenceOnlyItemId
+  ) {
+    parts.push(
+      `## ⚠ 唯讀／核對包已達上限（${ledger.evidenceOnlyStreak}/${EVIDENCE_ONLY_STREAK_MAX}｜項目 ${ledger.evidenceOnlyItemId}）\n下一包必須是可改碼／可跑測的施工包，或給發起人 A／B／C；再開唯讀／核對／盤點／不改碼包會被平台擋下並暫扣指令。殘留缺口寫進 conclusion，不要當 blocker。`,
+    );
+  }
   if (pkg) {
     parts.push(
       [
@@ -1209,6 +1274,7 @@ export function ledgerProtocolBlock(executorLabel = "Cursor"): string {
 - 暫扣只給真的 git push／vercel --prod／部署到正式／正式資料庫寫入。本機改碼、測試、持久化例外、副本掛接不要標成不可逆。
 - 驗收通過（verdict "accept"）時必填 "conclusion"（放在判定段，3–5 行：做了什麼、驗收結果、數字、這次不代表什麼）。程式會結案並切到下一項；同一回合若有下一項，給 workPackage 與對應交付命令；若沒有下一項或下一項仍 parked／需使用者決定，不要發明 hold 包。workPackage：{"id":"wp-…","itemId":"目前項目 id","goal":"…","scope":["允許改的檔案／模組"],"acceptance":["可用測試輸出判定的條件，不要形容詞"],"stopConditions":["遇到就停下回報的情況"]}。一個工作包要能一次做完再回報。
 - 還差一項：帳本用 verdict "reject"（附 verdictReason）＋一條修正命令，把要改的點和要重測的證據寫完。可見回覆禁止寫「不通過」「待改碼」「await_code」，改寫「還差：一句話」然後接交付命令；phase 必須填 reviewing。有 instructions 時禁止把 phase 設成 await_code。同一工作包退回 ${LEDGER_LIMITS.rejectEscalateAt} 次會進入僵局：本回合必須 escalationDecision（narrow|alternate|park）＋新 workPackage＋完整 instructions；平台同回合放行，不要變成等網頁批准。若同回合已給不同 id 的新工作包與非空 instructions，即使漏寫 escalationDecision 也視為 narrow 放行。
+- 原 workPackage.acceptance 才是 blocker；回合中新發現標 residual，寫進 conclusion「這次不代表…」，可過並排下一包，禁止拿來擋本包或連開唯讀核對包。同一項目最多連續 ${EVIDENCE_ONLY_STREAK_MAX} 個唯讀／核對／盤點／不改碼／reconcile 工作包；第 ${EVIDENCE_ONLY_STREAK_MAX + 1} 個會被平台擋下並暫扣指令——改派施工包或給發起人 A／B／C。
 - 本回合訊息來自 ${exec} 時應驗收並決定下一步（accept 接下一項、reject 一條修正、或 reportRequests 指名缺的證據）。不要只回覆使用者；但結案且無下一項時可不派工。同一缺口不要連發多次「再回一次訊息」。
 - instructions 可寫字串或 {"itemId":"…","text":"…"}；itemId 與目前項目不同會被保留不派送。只有 git push／vercel --prod／部署到正式／正式資料庫寫入保留給發起人。
 - 要看程式碼時，指名函式或行號範圍（每段 ≤150 行）；不要要求整份檔案。
