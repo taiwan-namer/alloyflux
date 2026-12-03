@@ -309,6 +309,7 @@ CREATE TABLE IF NOT EXISTS strategy_loop_runs (
   session_id TEXT NOT NULL DEFAULT '',
   created_at BIGINT NOT NULL
 );
+ALTER TABLE strategy_loop_runs ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_strategy_loop_runs_user
   ON strategy_loop_runs(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_strategy_loop_runs_session
@@ -339,6 +340,11 @@ CREATE TABLE IF NOT EXISTS strategy_session_messages (
   structured_json TEXT NOT NULL DEFAULT '{}',
   created_at BIGINT NOT NULL
 );
+ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS speaker_model TEXT;
+ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS speaker_role TEXT;
+ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS speaker_label TEXT;
+ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS turn_id TEXT;
+ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS completion_status TEXT;
 CREATE INDEX IF NOT EXISTS idx_strategy_session_messages_sess
   ON strategy_session_messages(session_id, created_at ASC);
 
@@ -360,6 +366,12 @@ ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS topic TEXT NOT NULL DEFAU
 ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS summary TEXT NOT NULL DEFAULT '';
 ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS summary_updated_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS auto_dispatch INT NOT NULL DEFAULT 1;
+ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS pause_state TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS models_json TEXT;
+ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS template_id TEXT;
+ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
+ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS turn_lock TEXT;
+ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS turn_lock_at BIGINT;
 CREATE INDEX IF NOT EXISTS idx_strategy_sessions_workspace
   ON strategy_sessions(workspace_id, updated_at DESC);
 
@@ -424,3 +436,54 @@ CREATE TABLE IF NOT EXISTS strategy_loop_retros (
 );
 CREATE INDEX IF NOT EXISTS idx_strategy_loop_retros_user
   ON strategy_loop_retros(user_id, created_at DESC);
+
+-- Runner heartbeat／選夾（runtime：lib/local-runner.ts）
+CREATE TABLE IF NOT EXISTS local_runners (
+  user_id TEXT PRIMARY KEY,
+  hostname TEXT NOT NULL DEFAULT '',
+  root_dirs TEXT NOT NULL DEFAULT '[]',
+  folders TEXT NOT NULL DEFAULT '[]',
+  executors TEXT NOT NULL DEFAULT '[]',
+  last_seen_at BIGINT NOT NULL DEFAULT 0,
+  pending_setup TEXT NOT NULL DEFAULT '',
+  setup_status TEXT NOT NULL DEFAULT ''
+);
+ALTER TABLE local_runners ADD COLUMN IF NOT EXISTS pending_setup TEXT NOT NULL DEFAULT '';
+ALTER TABLE local_runners ADD COLUMN IF NOT EXISTS setup_status TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS strategy_session_reports (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  request_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'analysis',
+  title TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  chars INT NOT NULL DEFAULT 0,
+  created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_strategy_session_reports_sess
+  ON strategy_session_reports(session_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS strategy_templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  stages_json TEXT NOT NULL DEFAULT '[]',
+  quick_prompts_json TEXT NOT NULL DEFAULT '[]',
+  recommended_models_json TEXT NOT NULL DEFAULT '[]',
+  system_prompt TEXT NOT NULL DEFAULT '',
+  stream_lead_preface TEXT NOT NULL DEFAULT '',
+  enabled INT NOT NULL DEFAULT 1,
+  sort_order INT NOT NULL DEFAULT 100,
+  is_builtin INT NOT NULL DEFAULT 0,
+  created_at BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prompt_cache_sticky (
+  sticky_key TEXT PRIMARY KEY,
+  preferred_source_id TEXT,
+  turn_state TEXT,
+  updated_at BIGINT NOT NULL
+);

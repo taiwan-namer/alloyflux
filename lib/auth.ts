@@ -10,7 +10,7 @@ import {
   verifyPassword,
 } from "./crypto";
 import { isPlaintextCompatEnabled } from "./user-api-key-lifecycle";
-import { topUp } from "./store";
+import { ensureUserApiKeysSchema, topUp } from "./store";
 
 export const SESSION_COOKIE = "aup_session";
 
@@ -102,6 +102,7 @@ export async function findUserByApiKey(apiKey: string): Promise<User | null> {
   if (!apiKey?.startsWith("sk_")) return null;
   const hashed = hashApiKey(apiKey);
   const allowPlain = isPlaintextCompatEnabled();
+  await ensureUserApiKeysSchema();
 
   // 優先：user_api_keys（雜湊；可選明文相容窗）；排除已撤銷
   const viaKeys = (await db()

@@ -852,8 +852,59 @@ export interface UserApiKeyPublic {
   apiKey?: string;
 }
 
+let userApiKeysSchemaReady = false;
+let userApiKeysSchemaPromise: Promise<void> | null = null;
+
+/**
+ * SEC8 F7：warm DB 若缺 status／revoked_at，CREATE IF NOT EXISTS 不會補欄 → 列表／撤銷 500。
+ * 熱路徑 probe；缺欄才 ALTER（與 conversations／strategy probe 同模式）。
+ */
+export function ensureUserApiKeysSchema(): Promise<void> {
+  if (userApiKeysSchemaReady) return Promise.resolve();
+  if (!userApiKeysSchemaPromise) {
+    userApiKeysSchemaPromise = ensureUserApiKeysSchemaInner().catch((e) => {
+      userApiKeysSchemaPromise = null;
+      throw e;
+    });
+  }
+  return userApiKeysSchemaPromise;
+}
+
+async function ensureUserApiKeysSchemaInner(): Promise<void> {
+  if (userApiKeysSchemaReady) return;
+  try {
+    await db()
+      .prepare(`SELECT status, revoked_at FROM user_api_keys LIMIT 0`)
+      .all();
+    userApiKeysSchemaReady = true;
+    return;
+  } catch {
+    // 表或缺欄
+  }
+  await db().exec(`
+    CREATE TABLE IF NOT EXISTS user_api_keys (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      label TEXT NOT NULL DEFAULT '',
+      api_key TEXT NOT NULL UNIQUE,
+      key_hint TEXT NOT NULL,
+      created_at BIGINT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      revoked_at BIGINT
+    )
+  `);
+  await db().exec(
+    `ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'`,
+  );
+  await db().exec(
+    `ALTER TABLE user_api_keys ADD COLUMN IF NOT EXISTS revoked_at BIGINT`,
+  );
+  userApiKeysSchemaReady = true;
+}
+
 /** 列表只回 hint／元資料；不含完整密鑰或雜湊 */
 export async function listUserApiKeys(userId: string): Promise<UserApiKeyPublic[]> {
+  await ensureUserApiKeysSchema();
   return (await db()
     .prepare(
       `SELECT id, label, key_hint AS "keyHint", created_at AS "createdAt",
@@ -870,6 +921,7 @@ export async function listUserApiKeys(userId: string): Promise<UserApiKeyPublic[
  * 雜湊列無法重複揭示——與 F7 單向儲存一致；授權政策未改（仍須本人 session）。
  */
 export async function getUserApiKeySecret(userId: string, keyId: string): Promise<string | null> {
+  await ensureUserApiKeysSchema();
   const row = (await db()
     .prepare(
       `SELECT api_key FROM user_api_keys
@@ -903,6 +955,7 @@ export async function createUserApiKey(
   label?: string,
   opts?: { deferLegacySync?: boolean },
 ): Promise<UserApiKeyPublic & { apiKey: string }> {
+  await ensureUserApiKeysSchema();
   const id = newId();
   const apiKey = `sk_live_${randomToken(24)}`;
   const keyHint = hintOf(apiKey);
@@ -1017,6 +1070,7 @@ export async function deleteUserApiKey(
   keyId: string,
   opts?: { deferLegacySync?: boolean },
 ): Promise<{ deleted: boolean; deletedApiKey?: string }> {
+  await ensureUserApiKeysSchema();
   const existing = (await db()
     .prepare(
       `SELECT api_key, COALESCE(status, 'active') AS status

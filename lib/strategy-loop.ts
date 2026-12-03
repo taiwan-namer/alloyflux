@@ -700,13 +700,22 @@ function ensureTables(): Promise<void> {
 export const STRATEGY_SCHEMA_PROBE_SQL = `SELECT
            (SELECT deleted_at FROM strategy_sessions LIMIT 1) AS _a,
            (SELECT turn_lock FROM strategy_sessions LIMIT 1) AS _b,
+           (SELECT turn_lock_at FROM strategy_sessions LIMIT 1) AS _b2,
+           (SELECT pause_state FROM strategy_sessions LIMIT 1) AS _b3,
+           (SELECT models_json FROM strategy_sessions LIMIT 1) AS _b4,
+           (SELECT template_id FROM strategy_sessions LIMIT 1) AS _b5,
+           (SELECT workspace_id FROM strategy_sessions LIMIT 1) AS _b6,
            (SELECT turn_id FROM strategy_session_messages LIMIT 1) AS _c,
+           (SELECT speaker_model FROM strategy_session_messages LIMIT 1) AS _c2,
+           (SELECT completion_status FROM strategy_session_messages LIMIT 1) AS _c3,
            (SELECT id FROM strategy_templates LIMIT 1) AS _d,
            (SELECT id FROM strategy_dispatch_items LIMIT 1) AS _e,
            (SELECT started_at FROM strategy_dispatch_items LIMIT 1) AS _e_started,
            (SELECT executing_at FROM strategy_dispatch_items LIMIT 1) AS _e_executing,
            (SELECT reported_at FROM strategy_dispatch_items LIMIT 1) AS _e_reported,
-           (SELECT id FROM strategy_workspaces LIMIT 1) AS _f`;
+           (SELECT id FROM strategy_workspaces LIMIT 1) AS _f,
+           (SELECT session_id FROM strategy_loop_runs LIMIT 1) AS _g,
+           (SELECT id FROM strategy_session_reports LIMIT 1) AS _h`;
 
 async function prepareTables(): Promise<void> {
   // 熱路徑：單一唯讀 probe 確認所有必要表與最新欄位存在（0 個 ALTER TABLE / 0 個鎖表 / 不塞爆 max:1 連線）
@@ -858,6 +867,8 @@ async function createTables(): Promise<void> {
     `ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS models_json TEXT`,
     `ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS template_id TEXT`,
     `ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS deleted_at BIGINT`,
+    `ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS turn_lock TEXT`,
+    `ALTER TABLE strategy_sessions ADD COLUMN IF NOT EXISTS turn_lock_at BIGINT`,
     `ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS speaker_model TEXT`,
     `ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS speaker_role TEXT`,
     `ALTER TABLE strategy_session_messages ADD COLUMN IF NOT EXISTS speaker_label TEXT`,
