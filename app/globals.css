@@ -3145,6 +3145,93 @@ th {
   padding: 0 12px 10px;
 }
 
+.gpt-source-cards {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px 12px;
+}
+
+.gpt-source-card {
+  display: grid;
+  grid-template-columns: 1fr minmax(96px, 140px);
+  gap: 10px;
+  align-items: start;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+}
+
+.gpt-source-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.gpt-source-card-domain {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.gpt-source-card-link {
+  display: inline-block;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.gpt-source-card-link-dead {
+  color: var(--muted);
+  text-decoration: none;
+  cursor: default;
+}
+
+.gpt-source-card-media {
+  min-height: 72px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel) 70%, var(--border));
+  overflow: hidden;
+}
+
+.gpt-source-card-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 96px;
+  object-fit: cover;
+}
+
+.gpt-source-card-placeholder-label,
+.gpt-source-card-fallback-text {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  padding: 0 6px;
+  word-break: break-word;
+}
+
+.gpt-source-card-load-btn {
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.gpt-source-cards-omit {
+  padding: 0 12px 10px;
+}
+
 .md-link-chip {
   display: inline-flex;
   align-items: center;

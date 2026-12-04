@@ -42,6 +42,22 @@ import {
   applySyncPatchMonotonic,
   isStrategySnapshotAtLeastAsFresh,
 } from "@/lib/strategy-open-cache";
+import {
+  formatGptDepthLabel,
+  gptDepthMenuLabel,
+  gptDepthMenuValues,
+  isGptDepthCategory,
+  isGptSupportedDepth,
+  resolveGptCatalogModelId,
+  serializeGptDepth,
+  type GptDepth,
+} from "@/lib/gpt-depth-contract";
+import { isGptArtifactsEnabled } from "@/lib/gpt-artifact-contract";
+import { presentGptArtifactCodeBlock } from "@/lib/gpt-artifact-present";
+import { GptArtifactFallback, GptArtifactView } from "@/components/gpt-artifact";
+import { isGptSourceCardsEnabled } from "@/lib/gpt-source-card-contract";
+import { presentGptSourceCardsForMessage } from "@/lib/gpt-source-card-present";
+import { GptSourceCardsPanel } from "@/components/gpt-source-cards";
 
 type Effort = "low" | "medium" | "high";
 type Brand = "gpt" | "claude" | "gemini" | "grok";
@@ -414,7 +430,13 @@ interface Message {
   upstreamModelId?: string;
   upstreamModelVersion?: string;
   viaDailyBypass?: boolean;
-  groundingSources?: { title: string; uri: string }[];
+  groundingSources?: {
+    title: string;
+    uri: string;
+    sourceId?: string;
+    imageUrl?: string;
+    imageAlt?: string;
+  }[];
   webSearchQueries?: string[];
   /** Research V2：complete｜truncated｜failed｜unknown */
   completionStatus?: "complete" | "truncated" | "failed" | "unknown";
@@ -434,6 +456,8 @@ interface Message {
   /** 實際思考檔（深度思考後可能是 medium） */
   effort?: Effort | null;
   deepThink?: boolean;
+  /** GPT 深度：僅上游確認後為 true；未確認不得顯示已確認生效 */
+  effortConfirmed?: boolean;
 }
 
 interface Wallet {
@@ -564,15 +588,35 @@ function splitModelId(id: string): { familyId: string; effort: Effort | null } {
   return { familyId: id, effort: null };
 }
 
-/** 頁腳模型名：medium／深度思考時顯示「深度思考」，勿卡在占位的 Low */
+/** 頁腳模型名：medium／深度思考時顯示「深度思考」，勿卡在占位的 Low；GPT 走集中深度標籤 */
 function footerModelLabel(
   modelId: string | null | undefined,
   catalog: ModelOption[],
-  opts?: { effort?: Effort | null; deepThink?: boolean; autoRouted?: boolean },
+  opts?: {
+    effort?: Effort | null;
+    deepThink?: boolean;
+    autoRouted?: boolean;
+    category?: string | null;
+    effortConfirmed?: boolean;
+  },
 ): string {
   const raw = catalog.find((x) => x.id === modelId)?.label ?? modelId ?? "助理";
   const fromId = modelId ? splitModelId(modelId).effort : null;
   const effort = opts?.effort ?? fromId;
+  const cat =
+    opts?.category ?? catalog.find((x) => x.id === modelId)?.category ?? null;
+  if (isGptDepthCategory(cat) && isGptSupportedDepth(effort)) {
+    const base = raw
+      .replace(/\s*·\s*(Low|Medium|High)\s*/gi, "")
+      .replace(/\s*\((?:low|medium|high)\)\s*/gi, "")
+      .trim();
+    if (opts?.autoRouted) return base;
+    const depthLabel = formatGptDepthLabel({
+      depth: effort,
+      confirmation: opts?.effortConfirmed ? "confirmed" : "unconfirmed",
+    });
+    return `${base} · ${depthLabel.text}`;
+  }
   const deep = opts?.deepThink || effort === "medium" || effort === "high";
   if (!deep) return raw;
   const base = raw
@@ -907,11 +951,14 @@ function LightMarkdown({
   thinking,
   thinkingLabel,
   streaming,
+  enableGptArtifacts,
 }: {
   content: string;
   thinking?: boolean;
   thinkingLabel?: string;
   streaming?: boolean;
+  /** 僅 GPT assistant 呈現分支開啟；不替換全域 renderer */
+  enableGptArtifacts?: boolean;
 }) {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   /** undefined = 串流結束後預設預覽；false = 使用者切回原始碼 */
@@ -1073,6 +1120,29 @@ function LightMarkdown({
     <div className={`md${streaming ? " is-streaming-md" : ""}`}>
       {blocks.map((b, i) => {
         if (b.type === "code") {
+          const presented = presentGptArtifactCodeBlock({
+            lang: b.lang || "",
+            body: b.body,
+            open: b.open,
+            enableGptArtifacts: Boolean(enableGptArtifacts),
+          });
+          if (presented.mode === "artifact") {
+            return (
+              <div className="md-gpt-artifact" key={i}>
+                <GptArtifactView artifact={presented.artifact} />
+              </div>
+            );
+          }
+          if (presented.mode === "fallback") {
+            return (
+              <GptArtifactFallback
+                key={i}
+                reason={presented.reason}
+                raw={presented.raw}
+                open={presented.open}
+              />
+            );
+          }
           const meta = parseCodeFenceMeta(b.lang || "");
           const previewable = isHtmlPreviewable(meta);
           const inPreview = previewable && !b.open && previewOn[i] !== false;
@@ -1481,6 +1551,8 @@ export default function ChatPage() {
   const [familyId, setFamilyId] = useState(AUTO_FAMILY_ID);
   /** 僅手動選 top 模型時可開；預設關閉 */
   const [deepThink, setDeepThink] = useState(false);
+  /** GPT（chatgpt）集中深度選單；非 GPT 不使用 */
+  const [gptDepth, setGptDepth] = useState<GptDepth>("low");
   const [webSearchMode, setWebSearchMode] = useState<"auto" | "force" | "off">("auto");
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -2202,14 +2274,31 @@ export default function ChatPage() {
   const anyAvailable = models.some((m) => m.category !== "node-agent" && m.available);
   const currentFamily = isAuto ? undefined : familyOptions.find((f) => f.familyId === familyId);
   const currentLocked = Boolean(!isAuto && currentFamily && !hasPaidAccess && !currentFamily.freeTier);
-  // 網頁版一律送 low 變體；深度思考由 deepThink 旗標交給後端換 medium
-  const baseEffort: Effort | null = currentFamily?.efforts.length
-    ? currentFamily.efforts.includes("low")
-      ? "low"
-      : currentFamily.efforts[0]
-    : null;
+  const isGptFamily = !isAuto && isGptDepthCategory(currentFamily?.category);
+  const gptMenuDepths = isGptFamily ? gptDepthMenuValues(currentFamily?.efforts ?? []) : [];
+  // 非 GPT：網頁版一律送 low 變體；深度思考由 deepThink 旗標交給後端換 medium
+  // GPT：選單低／中／高與序列化／adapter 同值（集中契約）
+  const baseEffort: Effort | null = isGptFamily
+    ? gptMenuDepths.includes(gptDepth)
+      ? gptDepth
+      : gptMenuDepths[0] ?? null
+    : currentFamily?.efforts.length
+      ? currentFamily.efforts.includes("low")
+        ? "low"
+        : currentFamily.efforts[0]
+      : null;
 
-  const modelId = isAuto ? AUTO_FAMILY_ID : baseEffort ? `${familyId}-${baseEffort}` : familyId;
+  const gptCatalogIds = useMemo(
+    () => models.filter((m) => m.category === "chatgpt").map((m) => m.id),
+    [models],
+  );
+  const modelId = isAuto
+    ? AUTO_FAMILY_ID
+    : isGptFamily && baseEffort && isGptSupportedDepth(baseEffort)
+      ? resolveGptCatalogModelId(familyId, baseEffort, gptCatalogIds)
+      : baseEffort
+        ? `${familyId}-${baseEffort}`
+        : familyId;
   const currentModel: ModelOption | undefined = isAuto
     ? {
         id: AUTO_FAMILY_ID,
@@ -2221,10 +2310,19 @@ export default function ChatPage() {
       }
     : (models.find((m) => m.id === modelId) ?? models.find((m) => m.familyId === familyId));
   const brand = brandFromModel(familyId, currentModel?.provider ?? currentFamily?.provider, currentFamily?.category);
-  const showDeepThink = !isAuto && hasPaidAccess && currentFamily?.tier === "top";
+  const showDeepThink = !isAuto && !isGptFamily && hasPaidAccess && currentFamily?.tier === "top";
+  const showGptDepth = Boolean(isGptFamily && gptMenuDepths.length > 0 && hasPaidAccess);
+  const gptSerialized = isGptFamily && baseEffort && isGptSupportedDepth(baseEffort)
+    ? serializeGptDepth(baseEffort)
+    : null;
 
   useEffect(() => {
     setDeepThink(false);
+    if (gptMenuDepths.length > 0) {
+      setGptDepth(gptMenuDepths.includes("low") ? "low" : gptMenuDepths[0]!);
+    } else {
+      setGptDepth("low");
+    }
   }, [familyId]);
 
   // 選到的模型已從選單拿掉（目錄未開／無貨源）→ 退回 Auto
@@ -3623,8 +3721,9 @@ export default function ChatPage() {
         createdAt: now + 1,
         model: isAuto ? null : modelId,
         autoRouted: isAuto,
-        deepThink: showDeepThink && deepThink,
-        effort: showDeepThink && deepThink ? "medium" : baseEffort,
+        deepThink: gptSerialized ? gptSerialized.deepThink : showDeepThink && deepThink,
+        effort: gptSerialized ? gptSerialized.effort : showDeepThink && deepThink ? "medium" : baseEffort,
+        effortConfirmed: false,
         notices: [],
       },
     ]);
@@ -3650,7 +3749,8 @@ export default function ChatPage() {
           model: modelId,
           content: content || "（見附圖）",
           images: imgs.map((img) => ({ mimeType: img.mimeType, data: img.data })),
-          deepThink: showDeepThink && deepThink,
+          deepThink: gptSerialized ? gptSerialized.deepThink : showDeepThink && deepThink,
+          effort: gptSerialized ? gptSerialized.effort : undefined,
           webSearchMode,
           autoForce: isAuto && opts?.forceMain ? "main" : undefined,
           strategyWorkspaceId: authUser && attachedWorkspaceId ? attachedWorkspaceId : undefined,
@@ -3717,6 +3817,7 @@ export default function ChatPage() {
               model: typeof ev.modelId === "string" ? ev.modelId : m.model,
               effort: (ev.effort as Effort | null | undefined) ?? m.effort ?? splitModelId(ev.modelId ?? m.model ?? "").effort,
               deepThink: Boolean(ev.deepThink) || m.deepThink,
+              effortConfirmed: Boolean(ev.effortConfirmed),
               inputTokens: ev.usage.inputTokens,
               outputTokens: ev.usage.outputTokens,
               officialCostPoints: ev.officialCostPoints,
@@ -4407,6 +4508,10 @@ export default function ChatPage() {
                         thinking={!m.content && !m.error && isStreaming}
                         thinkingLabel={m.stageLabel}
                         streaming={isStreaming}
+                        enableGptArtifacts={
+                          isGptArtifactsEnabled() &&
+                          isGptDepthCategory(models.find((x) => x.id === m.model)?.category)
+                        }
                       />
                       {isStreaming && m.content && brand !== "grok" ? (
                         <span className="stream-caret" aria-hidden />
@@ -4447,8 +4552,8 @@ export default function ChatPage() {
                     )}
                     <span className="muted">
                       {m.autoRouted
-                        ? `⚡ Auto（由 ${footerModelLabel(m.model, models, { effort: m.effort, deepThink: m.deepThink, autoRouted: true })} 回答）`
-                        : footerModelLabel(m.model, models, { effort: m.effort, deepThink: m.deepThink })}
+                        ? `⚡ Auto（由 ${footerModelLabel(m.model, models, { effort: m.effort, deepThink: m.deepThink, autoRouted: true, effortConfirmed: m.effortConfirmed })} 回答）`
+                        : footerModelLabel(m.model, models, { effort: m.effort, deepThink: m.deepThink, effortConfirmed: m.effortConfirmed })}
                       {m.chargedPoints != null
                         ? m.chargedPoints > 0
                           ? ` · 本次消耗 ${fmt(m.chargedPoints, 2)} 額度`
@@ -4465,30 +4570,49 @@ export default function ChatPage() {
                     </span>
                   </div>
                 )}
-                {m.role === "assistant" && m.groundingSources && m.groundingSources.length > 0 && (
-                  <details className="grounding-box">
-                    <summary className="grounding-title">
-                      參考來源（{Math.min(m.groundingSources.length, 8)}）
-                      {m.completionStatus && m.completionStatus !== "complete"
-                        ? ` · ${m.completionStatus}`
-                        : ""}
-                    </summary>
-                    <div className="grounding-chips">
-                      {m.groundingSources.slice(0, 8).map((s) => (
-                        <SourceChip
-                          key={s.uri}
-                          href={s.uri}
-                          label={s.title && !/^https?:\/\//i.test(s.title) ? s.title : hostnameOfUrl(s.uri)}
-                        />
-                      ))}
-                    </div>
-                    {m.webSearchQueries && m.webSearchQueries.length > 0 && (
-                      <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
-                        搜尋詞：{m.webSearchQueries.join(" · ")}
+                {m.role === "assistant" && m.groundingSources && m.groundingSources.length > 0 && (() => {
+                  const srcPresent = presentGptSourceCardsForMessage({
+                    messageId: m.id,
+                    category: models.find((x) => x.id === m.model)?.category,
+                    groundingSources: m.groundingSources,
+                    enableGptSourceCards: isGptSourceCardsEnabled(),
+                  });
+                  if (srcPresent.mode === "gpt-cards") {
+                    return (
+                      <GptSourceCardsPanel
+                        messageId={m.id}
+                        cards={srcPresent.cards}
+                        omitHint={srcPresent.omitHint}
+                        completionStatus={m.completionStatus}
+                        webSearchQueries={m.webSearchQueries}
+                      />
+                    );
+                  }
+                  return (
+                    <details className="grounding-box">
+                      <summary className="grounding-title">
+                        參考來源（{Math.min(m.groundingSources.length, 8)}）
+                        {m.completionStatus && m.completionStatus !== "complete"
+                          ? ` · ${m.completionStatus}`
+                          : ""}
+                      </summary>
+                      <div className="grounding-chips">
+                        {m.groundingSources.slice(0, 8).map((s) => (
+                          <SourceChip
+                            key={s.uri}
+                            href={s.uri}
+                            label={s.title && !/^https?:\/\//i.test(s.title) ? s.title : hostnameOfUrl(s.uri)}
+                          />
+                        ))}
                       </div>
-                    )}
-                  </details>
-                )}
+                      {m.webSearchQueries && m.webSearchQueries.length > 0 && (
+                        <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
+                          搜尋詞：{m.webSearchQueries.join(" · ")}
+                        </div>
+                      )}
+                    </details>
+                  );
+                })()}
                 {authUser?.isAdmin && m.role === "assistant" && (m.sourceLabel || m.chargedPoints != null) && (
                   <div className="meta">
                     {(m.upstreamModelVersion || m.upstreamModelId) && (
@@ -4751,6 +4875,25 @@ export default function ChatPage() {
                   </optgroup>
                 ))}
               </select>
+              {showGptDepth && (
+                <select
+                  className="composer-model-select"
+                  value={gptMenuDepths.includes(gptDepth) ? gptDepth : gptMenuDepths[0]}
+                  disabled={busy}
+                  aria-label="GPT 思考深度"
+                  title="GPT 低／中／高集中深度（與上游 reasoning.effort 對齊；未獲上游確認前不標已確認生效）"
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (isGptSupportedDepth(v)) setGptDepth(v);
+                  }}
+                >
+                  {gptMenuDepths.map((d) => (
+                    <option key={d} value={d}>
+                      {gptDepthMenuLabel(d)}
+                    </option>
+                  ))}
+                </select>
+              )}
               {showDeepThink && (
                 <label
                   className="deep-think-toggle"

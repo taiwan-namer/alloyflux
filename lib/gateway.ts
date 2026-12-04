@@ -14,6 +14,7 @@ import { enqueueInferenceJob, streamJobResult, sweepStaleJobs } from "./inferenc
 import { listOnlineNodesForModel } from "./node-registry";
 import { releaseSourceLock, tryAcquireSourceLock } from "./source-lock";
 import { slideMessagesForUpstream } from "./context-window";
+import { selectUpstreamMessagesForModel, toChatMessages } from "./gpt-context";
 import { listSources } from "./sources";
 import {
   attachResearchToDone,
@@ -251,7 +252,11 @@ export async function* routeChat(
   styleOverrideContext?: string,
   options?: RouteChatOptions,
 ): AsyncGenerator<GatewayEvent> {
-  const upstreamMessages = slideMessagesForUpstream(messages);
+  // GPT4：chatgpt 啟用專屬上下文；避免再套用全域 8 輪截斷抵銷選取結果
+  const gptCtx = selectUpstreamMessagesForModel(model.category, messages);
+  const upstreamMessages = gptCtx
+    ? toChatMessages(gptCtx.messages)
+    : slideMessagesForUpstream(messages);
   const ctx = extraSystemContext?.trim() || undefined;
   const customSys = customSystemPrompt?.trim() || undefined;
   const styleCtx = styleOverrideContext?.trim() || undefined;

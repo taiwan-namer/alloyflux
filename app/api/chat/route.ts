@@ -1,6 +1,14 @@
 import { after } from "next/server";
-import { findModel, type ModelInfo } from "@/lib/models";
+import { MODELS, findModel, type ModelInfo } from "@/lib/models";
 import { routeChat } from "@/lib/gateway";
+import {
+  GPT_DEPTH_UNSUPPORTED_CODE,
+  confirmGptDepthFromUpstream,
+  isGptDepthCategory,
+  resolveGptCatalogModelId,
+  resolveGptDepth,
+  serializeGptDepth,
+} from "@/lib/gpt-depth-contract";
 import {
   modelNeedsPlatformResearch,
   planResearch,
@@ -16,6 +24,7 @@ import {
   updateConversationStateAfterTurn,
 } from "@/lib/conversation-state";
 import { alignedTail, slideMessagesForUpstream } from "@/lib/context-window";
+import { selectUpstreamMessagesForModel, toChatMessages } from "@/lib/gpt-context";
 import { getSessionUser, jsonError, type User } from "@/lib/auth";
 import { cloudDbProxy } from "@/lib/cloud-api";
 import {
@@ -37,6 +46,12 @@ import {
   createSharedRateLimiter,
   type SharedRateLimiterDeps,
 } from "@/lib/shared-rate-limiter";
+import {
+  HIGH_COST_TEMPORARILY_DISABLED,
+  isHighCostChatEmergencyActive,
+  type HighCostEmergencyControl,
+} from "@/lib/chat-high-cost-emergency";
+import { emitProductAlert, type AlertLocal } from "@/lib/alert-local";
 import {
   addUserMessage,
   applyPersonaFromUserMessage,
@@ -101,6 +116,10 @@ export type ChatRouteDeps = {
   chatConcurrency?: ChatConcurrencyDeps;
   /** 顯式 shared 模式時走 SharedRateLimitBackend；缺失／出錯不得退回程序內額度 */
   sharedRateLimit?: SharedRateLimiterDeps;
+  /** 程序內高成本緊急關閉；未注入＝不阻擋（產品預設） */
+  highCostEmergency?: HighCostEmergencyControl | null;
+  /** 本機／可注入告警；未注入或停用＝不送（產品預設） */
+  alerts?: AlertLocal | null;
 };
 
 /**
@@ -174,8 +193,15 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
       : createGuest(req, deps.resolveGuestSource ? { resolveSource: deps.resolveGuestSource } : undefined);
     const userId = sessionUser ? sessionUser.id : guest!.guestUserId;
 
+    const alertSourceId = guest?.sourceId ?? `user:${userId}`;
+
     const acquired = tryAcquireChatSlot(userId, concurrencyDeps);
     if (!acquired.ok) {
+      await emitProductAlert(deps.alerts, {
+        category: "traffic",
+        sourceId: alertSourceId,
+        code: "CHAT_CONCURRENCY_LIMIT",
+      });
       return Response.json(
         {
           error: "同時進行中的對話請求過多，請稍候再送",
@@ -193,8 +219,10 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
       model: string;
       content?: string;
       images?: unknown;
-      /** 僅 top 模型有效：改走 medium（單次 Cap 45） */
+      /** 僅 top 模型有效：改走 medium（單次 Cap 45）；GPT 路徑優先讀 effort */
       deepThink?: boolean;
+      /** GPT（chatgpt）集中深度：low｜medium｜high；不支援值具名拒絕 */
+      effort?: string;
       /** Auto 專用：「改用主力模型重答」 */
       autoForce?: "main";
       /** 附加策略主體：注入主體共用記憶與各會議室摘要 */
@@ -262,6 +290,11 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
         ipBucketId: guest?.ipBucketId,
       });
       if (freeStatus.remaining <= 0) {
+        await emitProductAlert(deps.alerts, {
+          category: "cost",
+          sourceId: alertSourceId,
+          code: "FREE_QUOTA_EXHAUSTED",
+        });
         return rejectBeforeStream(
           Response.json(
             {
@@ -295,6 +328,11 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
             sharedResult.reason === "backend_missing" ||
             sharedResult.reason === "backend_error"
           ) {
+            await emitProductAlert(deps.alerts, {
+              category: "error_rate",
+              sourceId: alertSourceId,
+              code: "SHARED_RATE_LIMIT_UNAVAILABLE",
+            });
             return rejectBeforeStream(
               Response.json(
                 {
@@ -305,6 +343,11 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
               ),
             );
           }
+          await emitProductAlert(deps.alerts, {
+            category: "cost",
+            sourceId: alertSourceId,
+            code: "FREE_QUOTA_EXHAUSTED",
+          });
           return rejectBeforeStream(
             Response.json(
               {
@@ -327,6 +370,11 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
           reservationDeps,
         );
         if (!reserved.ok) {
+          await emitProductAlert(deps.alerts, {
+            category: "cost",
+            sourceId: alertSourceId,
+            code: "FREE_QUOTA_EXHAUSTED",
+          });
           return rejectBeforeStream(
             Response.json(
               {
@@ -347,6 +395,7 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
     let model: ModelInfo;
     let autoDecision: AutoDecision | null = null;
     let autoInput: Parameters<typeof resolveAutoModel>[0] | null = null;
+    let gptDepthSent: "low" | "medium" | "high" | null = null;
     if (isAuto) {
       const lastAssistant = [...prior].reverse().find((m) => m.role === "assistant");
       autoInput = {
@@ -370,10 +419,48 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
         freeMode,
         reason: autoDecision.reason,
       });
+    } else if (isGptDepthCategory(picked!.category)) {
+      // GPT3 集中深度契約：選單／序列化／adapter 同值；不支援則 400，不打上游
+      const gptResolved = resolveGptDepth({
+        effort: body.effort,
+        deepThink: freeMode ? false : Boolean(body.deepThink),
+        modelEffort: picked!.effort,
+      });
+      if (!gptResolved.ok) {
+        return rejectBeforeStream(
+          Response.json(
+            { error: gptResolved.message, code: gptResolved.code ?? GPT_DEPTH_UNSUPPORTED_CODE },
+            { status: 400 },
+          ),
+        );
+      }
+      const familyId = picked!.effort
+        ? picked!.id.replace(/-(low|medium|high|xhigh)$/i, "")
+        : picked!.id;
+      const gptCatalogIds = MODELS.filter((m) => m.category === "chatgpt").map((m) => m.id);
+      const wantId = resolveGptCatalogModelId(familyId, gptResolved.depth, gptCatalogIds);
+      model = findModel(wantId) ?? { ...picked!, effort: gptResolved.depth };
+      gptDepthSent = gptResolved.depth;
     } else {
       model = applyDeepThink(picked!, freeMode ? false : Boolean(body.deepThink));
     }
-    const deepThinkApplied = !freeMode && !isAuto && Boolean(body.deepThink) && model.effort === "medium";
+    const gptSerialized = gptDepthSent ? serializeGptDepth(gptDepthSent) : null;
+    const deepThinkApplied = gptSerialized
+      ? gptSerialized.deepThink
+      : !freeMode && !isAuto && Boolean(body.deepThink) && model.effort === "medium";
+
+    // 高成本緊急關閉：模型解析後、建對話／寫入／上游呼叫前；未注入控制＝不擋
+    if (!isFreeTierModel(model) && isHighCostChatEmergencyActive(deps.highCostEmergency)) {
+      return rejectBeforeStream(
+        Response.json(
+          {
+            error: "高成本模型暫時關閉，請稍後再試或改用免費入門模型",
+            code: HIGH_COST_TEMPORARILY_DISABLED,
+          },
+          { status: 503 },
+        ),
+      );
+    }
 
     const userModelTag = isAuto ? AUTO_MODEL_ID : model.id;
     let createdThisTurn = false;
@@ -393,7 +480,13 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
       ],
       DB_HISTORY_READ,
     );
-    const history = slideMessagesForUpstream(fullHistory);
+    // GPT4：啟用時用專屬上下文（最多 16 user-led 組／24k 字）；關閉則既有 slide
+    const gptHistory = isGptDepthCategory(model.category)
+      ? selectUpstreamMessagesForModel(model.category, fullHistory)
+      : null;
+    const history = gptHistory
+      ? toChatMessages(gptHistory.messages)
+      : slideMessagesForUpstream(fullHistory);
     // 視窗外的較早訊息：供本輪「同串關鍵詞回溯」使用（0 額外 DB 查詢）
     const priorOutsideWindowCount = Math.max(0, prior.length - Math.max(0, history.length - 1));
     const recallCtx =
@@ -600,6 +693,12 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
                   isGuest: !sessionUser,
                   ipBucketId: guest?.ipBucketId,
                 });
+                // 現況 Codex 串流未回報 reasoning.effort → 不得標已確認生效
+                const effortOut = gptDepthSent ?? model.effort ?? null;
+                const effortConfirmed =
+                  gptDepthSent != null
+                    ? confirmGptDepthFromUpstream(gptDepthSent, undefined) === "confirmed"
+                    : false;
                 send({
                   ...ev,
                   chargedPoints: freeMode ? 0 : ev.chargedPoints,
@@ -608,8 +707,9 @@ export async function handleChatPost(req: Request, deps: ChatRouteDeps = {}): Pr
                   freeQuota: nextFree,
                   freeMode,
                   modelId: model.id,
-                  effort: model.effort ?? null,
+                  effort: effortOut,
                   deepThink: deepThinkApplied,
+                  effortConfirmed,
                 });
               }
               break;

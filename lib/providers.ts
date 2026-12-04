@@ -33,6 +33,8 @@ import {
 import { appendStyleOverride } from "./persona-style";
 import { loadCodexTurnState, saveCodexTurnState } from "./prompt-cache-sticky";
 import { assertE2EOrPass } from "@/lib/e2e-isolation";
+import { buildGptCodexReasoning, resolveGptDepth } from "./gpt-depth-contract";
+import { applyGptAnswerPolicyToPromptParts } from "./gpt-answer-policy";
 export interface ChatImage {
   mimeType: string;
   data: string; // 純 base64，不含 data: prefix
@@ -701,7 +703,7 @@ function mergeGroundingMetadata(
 
 function mergeGroundingSources(
   usage: Usage,
-  sources: { title: string; uri: string }[],
+  sources: { title: string; uri: string; sourceId?: string; imageUrl?: string; imageAlt?: string }[],
   queries?: string[],
 ) {
   if (sources.length) {
@@ -709,7 +711,14 @@ function mergeGroundingSources(
     for (const s of sources) {
       const uri = s.uri?.trim();
       if (!uri) continue;
-      map.set(uri, { uri, title: (s.title || uri).trim() });
+      const prev = map.get(uri);
+      map.set(uri, {
+        uri,
+        title: (s.title || uri).trim(),
+        sourceId: s.sourceId ?? prev?.sourceId,
+        imageUrl: s.imageUrl ?? prev?.imageUrl,
+        imageAlt: s.imageAlt ?? prev?.imageAlt,
+      });
     }
     usage.groundingSources = [...map.values()];
   }
@@ -1029,7 +1038,7 @@ async function* chatgptSubscriptionStream(
       content: responsesContentForMessage(m, model),
     }),
   );
-  const { stable, volatile } = splitSystemPromptForCache(
+  const split = splitSystemPromptForCache(
     model,
     upstreamModel,
     extraSystemContext,
@@ -1037,6 +1046,29 @@ async function* chatgptSubscriptionStream(
     styleOverrideContext,
     research,
   );
+  const lastUserMsg = [...messages].reverse().find((m) => m.role === "user");
+  const researchRec = research as {
+    sources?: unknown[];
+    injectionText?: string;
+    verdict?: { sources?: unknown[]; injectionText?: string } | null;
+  } | null;
+  const researchHasEvidence = Boolean(
+    (researchRec?.sources?.length ?? 0) > 0 ||
+      (researchRec?.verdict?.sources?.length ?? 0) > 0 ||
+      researchRec?.injectionText?.trim() ||
+      researchRec?.verdict?.injectionText?.trim(),
+  );
+  // GPT4 回答策略：僅 chatgpt＋開關開啟時注入；關閉則與施工前相同
+  const withPolicy = applyGptAnswerPolicyToPromptParts({
+    category: model.category,
+    userText: lastUserMsg?.content ?? "",
+    hasImages: Boolean(lastUserMsg?.images?.length),
+    hasSearchEvidence: researchHasEvidence,
+    stable: split.stable,
+    volatile: split.volatile,
+  });
+  const stable = withPolicy.stable;
+  const volatile = withPolicy.volatile;
 
   // ChatGPT Codex：快取親和看 HTTP `session-id`（連字號），不是 body 的 prompt_cache_key
   const cacheKey = resolvePromptCacheKey(
@@ -1049,13 +1081,19 @@ async function* chatgptSubscriptionStream(
   const priorTurnState = await loadCodexTurnState(cacheKey, c.source.id);
   if (priorTurnState) headers["x-codex-turn-state"] = priorTurnState;
 
+  // GPT3 集中深度契約：僅 low｜medium｜high；不支援則具名拒絕、不打上游
+  const gptDepth = resolveGptDepth({ modelEffort: model.effort });
+  if (!gptDepth.ok) {
+    throw new UpstreamError(400, `${gptDepth.code}: ${gptDepth.message}`);
+  }
+
   const body: Record<string, unknown> = {
     model: upstreamModel,
     instructions: stable,
     input: volatile ? withDeveloperContextBeforeLast(input, volatile) : input,
     stream: true,
     store: false, // 強制無痕：絕不寫入供給者的 ChatGPT 歷史對話列表
-    reasoning: { effort: reasoningEffortFor(model.effort), summary: "auto" },
+    reasoning: buildGptCodexReasoning(gptDepth.depth),
     prompt_cache_key: cacheKey,
   };
 

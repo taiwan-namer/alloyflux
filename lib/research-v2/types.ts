@@ -56,6 +56,12 @@ export interface ResearchSource {
   /** 抓到的 HTML 快照相對檔名 */
   htmlPath?: string;
   htmlSha256?: string;
+  /**
+   * 可選來源頁配圖（非模型產圖）。
+   * 現況 collector／搜尋供應端多未填；保留欄位供端到端傳遞與缺圖分支驗證。
+   */
+  imageUrl?: string;
+  imageAlt?: string;
 }
 
 export interface ResearchClaim {
@@ -150,7 +156,15 @@ export interface ResearchVerdict {
   plan: ResearchPlan;
   corpus: ResearchCorpus | null;
   injectionText: string;
-  sources: { title: string; uri: string; originalUrl?: string; resolvedUrl?: string }[];
+  sources: {
+    title: string;
+    uri: string;
+    originalUrl?: string;
+    resolvedUrl?: string;
+    sourceId?: string;
+    imageUrl?: string;
+    imageAlt?: string;
+  }[];
   webSearchQueries: string[];
   warnings: string[];
   showVerifiedBadge: boolean;

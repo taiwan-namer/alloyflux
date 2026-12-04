@@ -14,7 +14,13 @@ import {
 } from "./oauth";
 import { listSources, readOAuthCreds, saveUpdatedOAuthCreds } from "./sources";
 
-export type ResearchSource = { title: string; uri: string };
+export type ResearchSource = {
+  title: string;
+  uri: string;
+  sourceId?: string;
+  imageUrl?: string;
+  imageAlt?: string;
+};
 export type ResearchPage = {
   title: string;
   uri: string;

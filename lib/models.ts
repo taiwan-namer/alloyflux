@@ -813,6 +813,15 @@ export function findModel(id: string): ModelInfo | undefined {
 export interface GroundingSource {
   title: string;
   uri: string;
+  /** 可選來源識別（Research sourceId）；缺則勿填造 */
+  sourceId?: string;
+  /**
+   * 可選來源頁配圖 URL（非模型產圖）。
+   * 目前本機搜尋供應端多數僅提供 title／uri；有值才傳遞，缺圖走 UI 回退。
+   */
+  imageUrl?: string;
+  /** 可選圖片說明文字 */
+  imageAlt?: string;
 }
 
 export interface Usage {

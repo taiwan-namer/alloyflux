@@ -368,7 +368,13 @@ export function verdictToLegacyBundle(verdict: ResearchVerdict): ResearchBundle 
   const c = verdict.corpus;
   return {
     brief: c.events.map((e) => e.title).join("；").slice(0, 500) || "（結構化事件）",
-    sources: c.sources.map((s) => ({ title: s.title, uri: s.uri })),
+    sources: c.sources.map((s) => ({
+      title: s.title,
+      uri: s.uri,
+      ...(s.imageUrl ? { imageUrl: s.imageUrl } : {}),
+      ...(s.imageAlt ? { imageAlt: s.imageAlt } : {}),
+      ...(s.sourceId ? { sourceId: s.sourceId } : {}),
+    })),
     queries: c.queriesUsed,
     pages: c.sources
       .filter((s) => s.excerpt)

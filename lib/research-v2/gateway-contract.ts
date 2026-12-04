@@ -46,7 +46,10 @@ export function attachResearchToDone<T extends { type: string }>(
       showVerifiedBadge: false,
     } as T;
   }
-  const merged = new Map<string, { title: string; uri: string }>();
+  const merged = new Map<
+    string,
+    { title: string; uri: string; sourceId?: string; imageUrl?: string; imageAlt?: string }
+  >();
   for (const s of done.groundingSources ?? []) {
     // 拒絕含省略號的壞連結
     if (!s.uri || s.uri.includes("…")) continue;
@@ -55,7 +58,14 @@ export function attachResearchToDone<T extends { type: string }>(
   for (const s of verdict.sources) {
     const uri = s.resolvedUrl || s.uri;
     if (!uri || uri.includes("…")) continue;
-    merged.set(uri, { title: s.title, uri });
+    const prev = merged.get(uri);
+    merged.set(uri, {
+      title: s.title,
+      uri,
+      sourceId: s.sourceId ?? prev?.sourceId,
+      imageUrl: s.imageUrl ?? prev?.imageUrl,
+      imageAlt: s.imageAlt ?? prev?.imageAlt,
+    });
   }
   return {
     ...done,

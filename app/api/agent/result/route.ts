@@ -98,11 +98,38 @@ export async function handleAgentResultPost(
     const sanitizedSources = Array.isArray(body.usage?.groundingSources)
       ? body.usage.groundingSources
           .filter(
-            (s): s is { title: string; uri: string } =>
-              Boolean(s && typeof s.uri === "string" && /^https?:\/\//i.test(s.uri)),
+            (s): s is {
+              title: string;
+              uri: string;
+              sourceId?: string;
+              imageUrl?: string;
+              imageAlt?: string;
+            } => Boolean(s && typeof s.uri === "string" && /^https?:\/\//i.test(s.uri)),
           )
           .slice(0, 16)
-          .map((s) => ({ title: String(s.title || s.uri).slice(0, 200), uri: s.uri.slice(0, 2048) }))
+          .map((s) => {
+            const out: {
+              title: string;
+              uri: string;
+              sourceId?: string;
+              imageUrl?: string;
+              imageAlt?: string;
+            } = {
+              title: String(s.title || s.uri).slice(0, 200),
+              uri: s.uri.slice(0, 2048),
+            };
+            if (typeof s.sourceId === "string" && s.sourceId.trim()) {
+              out.sourceId = s.sourceId.trim().slice(0, 128);
+            }
+            // 可選配圖欄：僅傳遞字串，合法性由 GPT 來源卡契約驗證；不代理、不抓圖
+            if (typeof s.imageUrl === "string" && s.imageUrl.trim()) {
+              out.imageUrl = s.imageUrl.trim().slice(0, 2048);
+            }
+            if (typeof s.imageAlt === "string" && s.imageAlt.trim()) {
+              out.imageAlt = s.imageAlt.trim().slice(0, 200);
+            }
+            return out;
+          })
       : undefined;
     const sanitizedQueries = Array.isArray(body.usage?.webSearchQueries)
       ? body.usage.webSearchQueries
