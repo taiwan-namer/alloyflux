@@ -226,7 +226,10 @@ export function GptArtifactView({ artifact }: { artifact: GptArtifact }): ReactN
   if (artifact.type === "table") {
     return <TableView artifact={artifact} />;
   }
-  return <GptCalcArtifact artifact={artifact} />;
+  if (artifact.type === "calc") {
+    return <GptCalcArtifact artifact={artifact} />;
+  }
+  return null;
 }
 
 export function GptArtifactFallback({
@@ -262,6 +265,9 @@ export function describeGptArtifactForTest(artifact: GptArtifact): {
   }
   if (artifact.type === "table") {
     return { kind: "table", rows: artifact.rows };
+  }
+  if (artifact.type !== "calc") {
+    return { kind: "unknown", calcValue: null, calcError: "unsupported artifact" };
   }
   const built = buildVarMap(artifact.variables);
   if (!built.ok) return { kind: "calc", calcValue: null, calcError: built.message };
