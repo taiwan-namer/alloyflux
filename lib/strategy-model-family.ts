@@ -1,7 +1,7 @@
 import type { StrategyModelOption } from "@/components/strategy-types";
 
-/** 會議室 4C：UI 只暴露 low／medium／high（xhigh 不進選單） */
-export type EffortPick = "low" | "medium" | "high";
+/** 會議室／聊天 UI：只暴露 low／medium（high／xhigh 不進選單） */
+export type EffortPick = "low" | "medium";
 
 export type ModelFamilyOption = {
   familyId: string;
@@ -9,7 +9,7 @@ export type ModelFamilyOption = {
   categoryLabel: string;
   available: boolean;
   note?: string;
-  /** 可勾選的強度（不含 xhigh） */
+  /** 可勾選的強度（僅 low／medium） */
   efforts: EffortPick[];
   byEffort: Partial<Record<EffortPick, StrategyModelOption>>;
   /** 無強度尾綴的單一模型 */
@@ -24,24 +24,25 @@ export function familyIdOf(opt: StrategyModelOption): string {
   return (opt.familyId || stripEffortSuffix(opt.id)).trim() || opt.id;
 }
 
-export function effortOf(opt: StrategyModelOption): EffortPick | "xhigh" | null {
+export function effortOf(opt: StrategyModelOption): EffortPick | "high" | "xhigh" | null {
   const raw = (opt.effort || "").toLowerCase();
   if (raw === "low" || raw === "medium" || raw === "high" || raw === "xhigh") return raw;
   const m = opt.id.match(/-(low|medium|high|xhigh)$/i);
-  return m ? (m[1].toLowerCase() as EffortPick | "xhigh") : null;
+  return m ? (m[1].toLowerCase() as EffortPick | "high" | "xhigh") : null;
 }
 
-/** 顯示／勾選用：xhigh 視同 High（選單不暴露 Extra High） */
+/** 顯示／勾選用：high／xhigh 一律視同 medium（UI 無 High） */
 export function uiEffortOf(opt: StrategyModelOption | undefined, modelId: string): EffortPick | null {
   if (opt) {
     const e = effortOf(opt);
-    if (e === "xhigh") return "high";
-    if (e === "low" || e === "medium" || e === "high") return e;
+    if (e === "low" || e === "medium") return e;
+    if (e === "high" || e === "xhigh") return "medium";
   }
   const m = modelId.match(/-(low|medium|high|xhigh)$/i);
   if (!m) return null;
   const e = m[1].toLowerCase();
-  return e === "xhigh" ? "high" : (e as EffortPick);
+  if (e === "low" || e === "medium") return e;
+  return "medium";
 }
 
 export function buildModelFamilies(models: StrategyModelOption[]): ModelFamilyOption[] {
@@ -50,7 +51,7 @@ export function buildModelFamilies(models: StrategyModelOption[]): ModelFamilyOp
 
   for (const opt of models) {
     const e = effortOf(opt);
-    if (e === "xhigh") continue; // 不進選單
+    if (e === "high" || e === "xhigh") continue; // 不進選單
     const familyId = familyIdOf(opt);
     let fam = map.get(familyId);
     if (!fam) {
@@ -70,7 +71,7 @@ export function buildModelFamilies(models: StrategyModelOption[]): ModelFamilyOp
       map.set(familyId, fam);
       order.push(familyId);
     }
-    if (e === "low" || e === "medium" || e === "high") {
+    if (e === "low" || e === "medium") {
       if (!fam.byEffort[e]) {
         fam.byEffort[e] = opt;
         fam.efforts.push(e);
@@ -84,7 +85,7 @@ export function buildModelFamilies(models: StrategyModelOption[]): ModelFamilyOp
     if (!fam.available && opt.note?.trim()) fam.note = opt.note.trim();
   }
 
-  const rank: Record<EffortPick, number> = { low: 0, medium: 1, high: 2 };
+  const rank: Record<EffortPick, number> = { low: 0, medium: 1 };
   for (const fam of map.values()) {
     fam.efforts.sort((a, b) => rank[a] - rank[b]);
   }
@@ -94,7 +95,7 @@ export function buildModelFamilies(models: StrategyModelOption[]): ModelFamilyOp
 export function preferredEffort(fam: ModelFamilyOption, want: EffortPick | null): EffortPick | null {
   if (fam.singleton && fam.efforts.length === 0) return null;
   if (want && fam.byEffort[want]) return want;
-  for (const e of ["low", "medium", "high"] as EffortPick[]) {
+  for (const e of ["low", "medium"] as EffortPick[]) {
     if (fam.byEffort[e]) return e;
   }
   return null;
@@ -114,7 +115,7 @@ export function familyOptionText(fam: ModelFamilyOption): string {
 }
 
 export function familyOptionTitle(fam: ModelFamilyOption): string {
-  const sample = fam.byEffort.low || fam.byEffort.medium || fam.byEffort.high || fam.singleton;
+  const sample = fam.byEffort.low || fam.byEffort.medium || fam.singleton;
   const parts = [fam.familyLabel];
   if (fam.categoryLabel) parts.push(fam.categoryLabel);
   if (!fam.available) parts.push(fam.note?.trim() || "暫不可用");

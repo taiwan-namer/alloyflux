@@ -2092,8 +2092,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                 familiesForSelect(m.modelId).find((f) => f.familyId === familyId);
               const uiEffort = uiEffortOf(cur, m.modelId);
               const canMedium = Boolean(fam?.byEffort.medium);
-              const canHigh = Boolean(fam?.byEffort.high);
-              const showEffortToggles = Boolean(fam && fam.efforts.length >= 2);
+              const showEffortToggles = Boolean(fam && fam.efforts.includes("medium"));
               return (
               <li key={`${m.modelId}-${i}`}>
                 <select
@@ -2118,40 +2117,23 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                     </optgroup>
                   ))}
                 </select>
-                <div className="strategy-effort-toggles" title="預設 Low；Medium／High 互斥">
+                <div className="strategy-effort-toggles" title="預設 Low；打勾＝Medium（無 High）">
                   {showEffortToggles ? (
-                    <>
-                      <label className={!canMedium ? "is-disabled" : undefined}>
-                        <input
-                          type="checkbox"
-                          checked={uiEffort === "medium"}
-                          disabled={metaSaving || streaming || !canMedium || !fam}
-                          onChange={(e) => {
-                            if (!fam) return;
-                            patchMemberModel(
-                              i,
-                              resolveFamilyModelId(fam, e.target.checked ? "medium" : "low"),
-                            );
-                          }}
-                        />
-                        <span>Medium</span>
-                      </label>
-                      <label className={!canHigh ? "is-disabled" : undefined}>
-                        <input
-                          type="checkbox"
-                          checked={uiEffort === "high"}
-                          disabled={metaSaving || streaming || !canHigh || !fam}
-                          onChange={(e) => {
-                            if (!fam) return;
-                            patchMemberModel(
-                              i,
-                              resolveFamilyModelId(fam, e.target.checked ? "high" : "low"),
-                            );
-                          }}
-                        />
-                        <span>High</span>
-                      </label>
-                    </>
+                    <label className={!canMedium ? "is-disabled" : undefined}>
+                      <input
+                        type="checkbox"
+                        checked={uiEffort === "medium"}
+                        disabled={metaSaving || streaming || !canMedium || !fam}
+                        onChange={(e) => {
+                          if (!fam) return;
+                          patchMemberModel(
+                            i,
+                            resolveFamilyModelId(fam, e.target.checked ? "medium" : "low"),
+                          );
+                        }}
+                      />
+                      <span>Medium</span>
+                    </label>
                   ) : (
                     <span className="muted strategy-effort-fixed">
                       {uiEffort ? uiEffort : "—"}

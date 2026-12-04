@@ -4763,7 +4763,7 @@ export default function ChatPage() {
                     onChange={(e) => setDeepThink(e.target.checked)}
                   />
                   <span>🧠 深度思考</span>
-                  <span className="deep-think-warn">高 token</span>
+                  <span className="deep-think-warn">中檔 · 上限45</span>
                 </label>
               )}
               <select

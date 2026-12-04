@@ -20,7 +20,7 @@ function opt(partial: Partial<StrategyModelOption> & Pick<StrategyModelOption, "
 }
 
 describe("strategy-model-family 4C", () => {
-  it("把同家族 Low/Medium/High 收成一列，並排除 xhigh", () => {
+  it("把同家族 Low/Medium 收成一列，並排除 high／xhigh", () => {
     const families = buildModelFamilies([
       opt({
         id: "gemini-4-neon-low",
@@ -53,12 +53,13 @@ describe("strategy-model-family 4C", () => {
     ]);
     assert.equal(families.length, 1);
     assert.equal(families[0]!.familyId, "gemini-4-neon");
-    assert.deepEqual(families[0]!.efforts, ["low", "medium", "high"]);
+    assert.deepEqual(families[0]!.efforts, ["low", "medium"]);
     assert.equal(families[0]!.byEffort.low?.id, "gemini-4-neon-low");
-    assert.equal(families[0]!.byEffort.high?.id, "gemini-4-neon-high");
+    assert.equal(families[0]!.byEffort.medium?.id, "gemini-4-neon-medium");
+    assert.equal(Object.keys(families[0]!.byEffort).sort().join(","), "low,medium");
   });
 
-  it("換家族預設 Low；Medium／High 解析互斥", () => {
+  it("換家族預設 Low；打勾 Medium；取消回 Low", () => {
     const fam = buildModelFamilies([
       opt({
         id: "agy-claude-sonnet-5-5-low",
@@ -88,7 +89,6 @@ describe("strategy-model-family 4C", () => {
 
     assert.equal(resolveFamilyModelId(fam, "low"), "agy-claude-sonnet-5-5-low");
     assert.equal(resolveFamilyModelId(fam, "medium"), "agy-claude-sonnet-5-5-medium");
-    assert.equal(resolveFamilyModelId(fam, "high"), "agy-claude-sonnet-5-5-high");
     // 取消勾選 → 回 Low
     assert.equal(resolveFamilyModelId(fam, "low"), "agy-claude-sonnet-5-5-low");
   });
@@ -108,7 +108,7 @@ describe("strategy-model-family 4C", () => {
     assert.equal(resolveFamilyModelId(fam, "low"), "agy-gpt-oss-120b-medium");
   });
 
-  it("無強度模型維持 singleton；xhigh 顯示為 High", () => {
+  it("無強度模型維持 singleton；high／xhigh 顯示為 medium", () => {
     const fam = buildModelFamilies([
       opt({
         id: "gemini-3.1-pro",
@@ -131,7 +131,19 @@ describe("strategy-model-family 4C", () => {
         }),
         "gemini-4-neon-xhigh",
       ),
-      "high",
+      "medium",
+    );
+    assert.equal(
+      uiEffortOf(
+        opt({
+          id: "gemini-4-neon-high",
+          label: "Gemini 4 Neon · High",
+          familyId: "gemini-4-neon",
+          effort: "high",
+        }),
+        "gemini-4-neon-high",
+      ),
+      "medium",
     );
   });
 });
