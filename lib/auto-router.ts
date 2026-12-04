@@ -178,6 +178,6 @@ export function applyDeepThink(model: ModelInfo, deepThink: boolean): ModelInfo 
     if (family) return findModel(`${family}-medium`) ?? model;
     return { ...model, effort: "medium" };
   }
-  if (family && model.effort !== "low") return findModel(`${family}-low`) ?? model;
+  if (family && model.effort !== "low") return findModel(`${family}-low`) ?? findModel(family) ?? model;
   return model;
 }

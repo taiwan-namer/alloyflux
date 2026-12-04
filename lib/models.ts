@@ -451,26 +451,81 @@ export const MODELS: ModelInfo[] = [
 
   // === ChatGPT 訂閱／OpenAI（Codex /codex/models，client_version≥0.159）===
   // gpt-5.5 已於 ChatGPT 登入路徑下架；改以 6.x 目錄為準
+  // 上游同一個 codexId；Low／Medium／High 對應 reasoning.effort，會議室主導可開 Medium／High 釋放完整推理深度
   {
     id: "gpt-6-astra",
-    label: "GPT-6 Astra",
-    blurb: "最強全能",
+    label: "GPT-6 Astra · Low",
+    blurb: "最強全能｜快速",
     provider: "openai",
     category: "chatgpt",
     quotaPool: "chatgpt",
     tier: "top",
+    effort: "low",
+    price: { input: 3.0, cachedInput: 0.3, output: 15.0 },
+    codexId: "gpt-6-astra",
+    openrouterId: "openai/gpt-5.4",
+  },
+  {
+    id: "gpt-6-astra-medium",
+    label: "GPT-6 Astra · Medium",
+    blurb: "最強全能｜均衡深思",
+    provider: "openai",
+    category: "chatgpt",
+    quotaPool: "chatgpt",
+    tier: "top",
+    effort: "medium",
+    price: { input: 3.0, cachedInput: 0.3, output: 15.0 },
+    codexId: "gpt-6-astra",
+    openrouterId: "openai/gpt-5.4",
+  },
+  {
+    id: "gpt-6-astra-high",
+    label: "GPT-6 Astra · High",
+    blurb: "最強全能｜最高深度",
+    provider: "openai",
+    category: "chatgpt",
+    quotaPool: "chatgpt",
+    tier: "top",
+    effort: "high",
     price: { input: 3.0, cachedInput: 0.3, output: 15.0 },
     codexId: "gpt-6-astra",
     openrouterId: "openai/gpt-5.4",
   },
   {
     id: "gpt-6.1-sol",
-    label: "GPT-6.1 Sol",
-    blurb: "近 Astra、較省",
+    label: "GPT-6.1 Sol · Low",
+    blurb: "近 Astra｜快速",
     provider: "openai",
     category: "chatgpt",
     quotaPool: "chatgpt",
     tier: "top",
+    effort: "low",
+    price: { input: 3.0, cachedInput: 0.3, output: 15.0 },
+    codexId: "gpt-6.1-sol",
+    openrouterId: "openai/gpt-5.4",
+  },
+  {
+    id: "gpt-6.1-sol-medium",
+    label: "GPT-6.1 Sol · Medium",
+    blurb: "近 Astra｜均衡深思",
+    provider: "openai",
+    category: "chatgpt",
+    quotaPool: "chatgpt",
+    tier: "top",
+    effort: "medium",
+    price: { input: 3.0, cachedInput: 0.3, output: 15.0 },
+    codexId: "gpt-6.1-sol",
+    openrouterId: "openai/gpt-5.4",
+  },
+  {
+    id: "gpt-6.1-sol-high",
+    label: "GPT-6.1 Sol · High",
+    blurb: "近 Astra｜最高深度",
+    provider: "openai",
+    category: "chatgpt",
+    quotaPool: "chatgpt",
+    tier: "top",
+    effort: "high",
     price: { input: 3.0, cachedInput: 0.3, output: 15.0 },
     codexId: "gpt-6.1-sol",
     openrouterId: "openai/gpt-5.4",
@@ -745,6 +800,8 @@ export function findModel(id: string): ModelInfo | undefined {
     (id === "claude-opus-5-5" ? MODELS.find((m) => m.id === "claude-opus-5-5-low") : undefined) ??
     (id === "claude-sonnet-5-5" ? MODELS.find((m) => m.id === "claude-sonnet-5-5-low") : undefined) ??
     (id === "claude-fable-5-2" ? MODELS.find((m) => m.id === "claude-fable-5-2-low") : undefined) ??
+    (id === "gpt-6-astra-low" ? MODELS.find((m) => m.id === "gpt-6-astra") : undefined) ??
+    (id === "gpt-6.1-sol-low" ? MODELS.find((m) => m.id === "gpt-6.1-sol") : undefined) ??
     (id === "gemini-4-neon" ? MODELS.find((m) => m.id === "gemini-4-neon-high") : undefined) ??
     (id === "gemini-4-carbon" ? MODELS.find((m) => m.id === "gemini-4-carbon-high") : undefined) ??
     (id === "gemini-4-hydrogen" ? MODELS.find((m) => m.id === "gemini-4-hydrogen-high") : undefined) ??
