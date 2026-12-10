@@ -391,7 +391,9 @@ async function* routeLocalCandidates(
     if (signal?.aborted) throw new ClientAbortError();
 
     const needsLock = c.source.authType === "oauth_sub";
-    if (needsLock && !(await tryAcquireSourceLockBriefly(c.source.id, signal))) {
+    // 僅剩單一水庫無備援時排隊等最多 30 秒（支援中途 abort），避免 1.2 秒直接 503
+    const lockAttempts = candidates.length === 1 ? 600 : 24;
+    if (needsLock && !(await tryAcquireSourceLockBriefly(c.source.id, signal, lockAttempts, 50))) {
       if (signal?.aborted) throw new ClientAbortError();
       yield { type: "failover", from: c.source.label, reason: "busy" };
       continue;
