@@ -395,6 +395,7 @@ async function* routeLocalCandidates(
     const lockAttempts = candidates.length === 1 ? 600 : 24;
     if (needsLock && !(await tryAcquireSourceLockBriefly(c.source.id, signal, lockAttempts, 50))) {
       if (signal?.aborted) throw new ClientAbortError();
+      lastError = `${c.source.label}：水庫忙碌中（busy）`;
       yield { type: "failover", from: c.source.label, reason: "busy" };
       continue;
     }
