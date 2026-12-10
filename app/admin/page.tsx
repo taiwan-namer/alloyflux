@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AdminStrategyTemplate } from "@/components/strategy-types";
 
 /* ───────── 型別 ───────── */
@@ -531,10 +531,17 @@ export default function AdminPage() {
     }
   }, []);
 
+  const overviewInFlight = useRef(false);
   const refreshOverview = useCallback(async () => {
+    // 上一輪未回來就不疊加請求，否則慢回應會在單一 DB 連線上越排越長
+    if (overviewInFlight.current) return;
+    overviewInFlight.current = true;
     setLoadingOv(true);
     try {
-      const res = await fetch("/api/admin/overview", { cache: "no-store" });
+      const res = await fetch("/api/admin/overview", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(20_000),
+      });
       const data = await res.json();
       if (res.ok) {
         setOv(data as Overview);
@@ -573,7 +580,7 @@ export default function AdminPage() {
       setOvErr(data.error || "載入總覽失敗");
     } catch {
       try {
-        const sRes = await fetch("/api/sources", { cache: "no-store" });
+        const sRes = await fetch("/api/sources", { cache: "no-store", signal: AbortSignal.timeout(15_000) });
         const sData = await sRes.json();
         if (sRes.ok && Array.isArray(sData)) {
           setOv({
@@ -606,6 +613,7 @@ export default function AdminPage() {
       }
       setOvErr("網路錯誤，無法載入總覽");
     } finally {
+      overviewInFlight.current = false;
       setLoadingOv(false);
     }
   }, []);
