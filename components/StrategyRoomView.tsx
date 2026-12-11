@@ -877,7 +877,32 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     return [] as { title: string; status: "pending" | "in_progress" | "done" | "failed" }[];
   }, [detail.messages]);
 
-  const isActivelyWorking = streaming || dispatchedCount > 0;
+  const lastMsg = detail.messages.length > 0 ? detail.messages[detail.messages.length - 1] : null;
+  const awaitingLeadAfterReport = Boolean(
+    !streaming &&
+      dispatchedCount === 0 &&
+      lastMsg &&
+      lastMsg.role === "user" &&
+      (lastMsg.structured?.source === "cursor" ||
+        lastMsg.content.startsWith("【direct 本機自動執行回報")) &&
+      Date.now() - (lastMsg.createdAt || 0) < 180_000,
+  );
+  const lastAssistantHasInstructions = Boolean(
+    lastMsg &&
+      lastMsg.role === "assistant" &&
+      Array.isArray((lastMsg.structured as Record<string, unknown> | null | undefined)?.instructions) &&
+      ((lastMsg.structured as Record<string, unknown>).instructions as unknown[]).length > 0,
+  );
+  const awaitingRunnerPickup = Boolean(
+    !streaming &&
+      dispatchedCount === 0 &&
+      lastAssistantHasInstructions &&
+      lastMsg &&
+      Date.now() - (lastMsg.createdAt || 0) < 60_000,
+  );
+
+  const isActivelyWorking =
+    streaming || dispatchedCount > 0 || awaitingLeadAfterReport || awaitingRunnerPickup;
   useEffect(() => {
     if (isActivelyWorking) {
       if (workStartedAtRef.current === null) {
@@ -2824,7 +2849,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                         ⚡ <strong>已工作 {workElapsedSec} 秒</strong> ·{" "}
                         {streaming
                           ? "主導 AI 思考與生成中…"
-                          : `本機 ${executorLabel} 執行／回報中（${dispatchedCount} 項）…`}
+                          : dispatchedCount > 0
+                            ? `本機終端機執行工具中（${dispatchedCount} 項）…`
+                            : awaitingLeadAfterReport
+                              ? "終端機已回報，主導 AI 正在分析結果並進行下一步…"
+                              : "已派送給本機終端機，等待接單執行…"}
                       </>
                     ) : (
                       <>
