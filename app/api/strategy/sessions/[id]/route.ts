@@ -229,7 +229,7 @@ export async function handleStrategySessionPatch(
   ) {
     if (body.runnerExecutor !== undefined && !isValidRunnerExecutor(body.runnerExecutor)) {
       return Response.json(
-        { error: "runnerExecutor 只能是 alloyflux / cursor / antigravity / codex / claude" },
+        { error: "runnerExecutor 只能是 direct / alloyflux / cursor / antigravity / codex / claude" },
         { status: 400 },
       );
     }

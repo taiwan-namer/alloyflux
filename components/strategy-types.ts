@@ -83,7 +83,7 @@ export type StreamingMemberBubble = {
   done: boolean;
 };
 
-export type RunnerExecutorId = "alloyflux" | "cursor" | "antigravity" | "codex" | "claude";
+export type RunnerExecutorId = "direct" | "alloyflux" | "cursor" | "antigravity" | "codex" | "claude";
 
 export type RunnerSetupStatus = {
   id: string;

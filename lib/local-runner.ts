@@ -5,9 +5,10 @@
  */
 import { db } from "./db";
 
-export type RunnerExecutorId = "alloyflux" | "cursor" | "antigravity" | "codex" | "claude";
+export type RunnerExecutorId = "direct" | "alloyflux" | "cursor" | "antigravity" | "codex" | "claude";
 
 export const RUNNER_EXECUTOR_IDS: RunnerExecutorId[] = [
+  "direct",
   "alloyflux",
   "cursor",
   "antigravity",
@@ -61,6 +62,7 @@ export type LocalRunnerState = {
 const ONLINE_TTL_MS = 15_000;
 const SETUP_STATUS_TTL_MS = 30 * 60_000;
 const EXECUTOR_LABELS: Record<RunnerExecutorId, string> = {
+  direct: "⚡ 主導直改（純手腳）",
   alloyflux: "AlloyFlux 內建",
   cursor: "Cursor",
   antigravity: "Antigravity",
@@ -125,12 +127,14 @@ function sanitizeFolders(raw: unknown): RunnerFolder[] {
 
 function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
   const defaults: Record<RunnerExecutorId, string> = {
+    direct: "⚡ 主導直改（純手腳）",
     alloyflux: "AlloyFlux 內建",
     cursor: "Cursor",
     antigravity: "Antigravity",
     codex: "Codex",
     claude: "Claude",
   };
+  const isBuiltinReady = (id: RunnerExecutorId) => id === "direct" || id === "alloyflux";
   const byId = new Map<RunnerExecutorId, RunnerExecutorInfo>();
   if (Array.isArray(raw)) {
     for (const item of raw) {
@@ -146,9 +150,9 @@ function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
       byId.set(rec.id, {
         id: rec.id,
         label: String(rec.label ?? defaults[rec.id]).trim().slice(0, 40) || defaults[rec.id],
-        mode: rec.id === "alloyflux" ? "cli" : rec.mode === "cli" ? "cli" : "mailbox",
-        available: rec.id === "alloyflux" ? true : Boolean(rec.available),
-        authenticated: rec.id === "alloyflux" ? true : Boolean(rec.authenticated),
+        mode: isBuiltinReady(rec.id) ? "cli" : rec.mode === "cli" ? "cli" : "mailbox",
+        available: isBuiltinReady(rec.id) ? true : Boolean(rec.available),
+        authenticated: isBuiltinReady(rec.id) ? true : Boolean(rec.authenticated),
       });
     }
   }
@@ -157,9 +161,9 @@ function sanitizeExecutors(raw: unknown): RunnerExecutorInfo[] {
       byId.get(id) ?? {
         id,
         label: defaults[id],
-        mode: id === "alloyflux" ? "cli" : "mailbox",
-        available: id === "alloyflux",
-        authenticated: id === "alloyflux",
+        mode: isBuiltinReady(id) ? "cli" : "mailbox",
+        available: isBuiltinReady(id),
+        authenticated: isBuiltinReady(id),
       },
   );
 }

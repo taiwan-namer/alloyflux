@@ -14,7 +14,7 @@
  *   ALLOYFLUX_OPEN_IDE  設為 1 時，Cursor 信箱模式會順便呼叫 `cursor <資料夾>` 開啟專案
  *   DISPATCH_WAIT_MS    長輪詢秒數（預設 25000）
  */
-import { appendFile, lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -400,7 +400,7 @@ function checkCursorAuth(force = false) {
 }
 
 function checkExecutorAuth(id, hasBinary, force = false) {
-  if (id === "alloyflux") return true;
+  if (id === "direct" || id === "alloyflux") return true;
   if (!hasBinary) return false;
   const home = os.homedir();
   if (id === "cursor") return checkCursorAuth(force);
@@ -430,6 +430,13 @@ function detectExecutors(readRegistry = false, forceAuthCheck = false) {
   const hasCodex = hasCli("codex");
   const hasClaude = hasCli("claude");
   return [
+    {
+      id: "direct",
+      label: "⚡ 主導直改（純手腳）",
+      mode: "cli",
+      available: true,
+      authenticated: true,
+    },
     {
       id: "alloyflux",
       label: "AlloyFlux 內建",
@@ -556,6 +563,7 @@ function instructionText(raw) {
   if (typeof raw === "string") return raw.trim();
   if (raw && typeof raw === "object") {
     const o = raw;
+    if (typeof o.text === "string") return o.text.trim();
     if (typeof o.action === "string") return o.action.trim();
     if (typeof o.spec === "string") return `${o.title ? `【${o.title}】\n` : ""}${o.spec}`.trim();
   }
@@ -833,7 +841,7 @@ function runCommandCapture(cmd, args, cwd) {
     let out = "";
     const push = (chunk) => {
       out += chunk.toString("utf8");
-      if (out.length > 8_000) out = out.slice(-8_000);
+      if (out.length > 24_000) out = out.slice(-24_000);
     };
     child.stdout?.on("data", push);
     child.stderr?.on("data", push);
@@ -999,7 +1007,7 @@ function runShellInCwd(command, cwd, timeoutMs = 30_000) {
     }, timeoutMs);
     const push = (chunk) => {
       out += chunk.toString("utf8");
-      if (out.length > 8_000) out = out.slice(-8_000);
+      if (out.length > 24_000) out = out.slice(-24_000);
     };
     child.stdout?.on("data", push);
     child.stderr?.on("data", push);
@@ -1017,28 +1025,129 @@ function runShellInCwd(command, cwd, timeoutMs = 30_000) {
   });
 }
 
+async function searchFilesInDir(baseDir, currentDir, queryLower, hits, maxResults) {
+  if (hits.length >= maxResults) return;
+  let entries;
+  try {
+    entries = await readdir(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (hits.length >= maxResults) break;
+    if (IGNORE_DIRS.has(e.name)) continue;
+    const full = path.join(currentDir, e.name);
+    if (e.isDirectory()) {
+      await searchFilesInDir(baseDir, full, queryLower, hits, maxResults);
+      continue;
+    }
+    if (/\.(png|jpg|jpeg|gif|webp|ico|pdf|zip|tgz|gz|exe|dll|wasm|mp4|woff2?)$/i.test(e.name)) continue;
+    try {
+      const raw = await readFile(full, "utf8");
+      if (raw.length > 512 * 1024) continue;
+      const lines = raw.split(/\r?\n/);
+      const rel = path.relative(baseDir, full).replace(/\\/g, "/");
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].toLowerCase().includes(queryLower)) {
+          hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
+          if (hits.length >= maxResults) break;
+        }
+      }
+    } catch {
+      /* ignore unreadable */
+    }
+  }
+}
+
+async function listDirDepth(baseDir, currentDir, depth, maxDepth, lines, limit = 200) {
+  if (lines.length >= limit) return;
+  const entries = await readdir(currentDir, { withFileTypes: true });
+  for (const e of entries) {
+    if (lines.length >= limit) break;
+    if (IGNORE_DIRS.has(e.name)) continue;
+    const full = path.join(currentDir, e.name);
+    const rel = path.relative(baseDir, full).replace(/\\/g, "/");
+    lines.push(`${e.isDirectory() ? "[DIR]" : "[FILE]"} ${rel}`);
+    if (e.isDirectory() && depth < maxDepth) {
+      await listDirDepth(baseDir, full, depth + 1, maxDepth, lines, limit);
+    }
+  }
+}
+
+function globToRegExp(pattern) {
+  const escaped = String(pattern || "*")
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*\*/g, "___DS___")
+    .replace(/\*/g, "[^/]*")
+    .replace(/\?/g, "[^/]")
+    .replace(/___DS___/g, ".*");
+  return new RegExp(`(^|/)${escaped}$`, "i");
+}
+
+async function globFilesInDir(baseDir, currentDir, regex, hits, maxResults) {
+  if (hits.length >= maxResults) return;
+  let entries;
+  try {
+    entries = await readdir(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (hits.length >= maxResults) break;
+    if (IGNORE_DIRS.has(e.name)) continue;
+    const full = path.join(currentDir, e.name);
+    const rel = path.relative(baseDir, full).replace(/\\/g, "/");
+    if (e.isDirectory()) {
+      await globFilesInDir(baseDir, full, regex, hits, maxResults);
+    } else if (regex.test(rel) || regex.test(e.name)) {
+      hits.push(rel);
+    }
+  }
+}
+
+function compactEditDiff(target, replacement) {
+  const oldLines = target.split(/\r?\n/).slice(0, 10).map((l) => `- ${l}`);
+  const newLines = replacement.split(/\r?\n/).slice(0, 10).map((l) => `+ ${l}`);
+  return [...oldLines, ...newLines].join("\n");
+}
+
 async function execBuiltinTool(tool, args, cwd) {
   const a = args && typeof args === "object" ? args : {};
   if (tool === "list_dir") {
     const dir = resolveScopedPath(cwd, a.path || ".");
-    const entries = await readdir(dir, { withFileTypes: true });
-    const list = entries
-      .filter((e) => !IGNORE_DIRS.has(e.name))
-      .slice(0, 120)
-      .map((e) => `${e.isDirectory() ? "[DIR]" : "[FILE]"} ${e.name}`);
-    return list.length ? list.join("\n") : "(空目錄)";
+    const maxDepth = Math.min(Math.max(Number(a.depth) || 1, 1), 3);
+    const lines = [];
+    await listDirDepth(cwd, dir, 1, maxDepth, lines, 240);
+    return lines.length ? lines.join("\n") : "(空目錄)";
+  }
+  if (tool === "glob_files") {
+    const pattern = String(a.pattern || "*").trim();
+    const dir = resolveScopedPath(cwd, a.path || ".");
+    const maxResults = Math.min(Math.max(Number(a.maxResults) || 80, 1), 200);
+    const hits = [];
+    await globFilesInDir(cwd, dir, globToRegExp(pattern), hits, maxResults);
+    return hits.length ? hits.join("\n") : `找不到符合 "${pattern}" 的檔案`;
+  }
+  if (tool === "search_files") {
+    const query = String(a.query || "").trim();
+    if (!query) throw new Error("query 不可為空");
+    const dir = resolveScopedPath(cwd, a.path || ".");
+    const maxResults = Math.min(Math.max(Number(a.maxResults) || 60, 1), 150);
+    const hits = [];
+    await searchFilesInDir(cwd, dir, query.toLowerCase(), hits, maxResults);
+    return hits.length ? hits.join("\n") : `找不到包含 "${query}" 的內容`;
   }
   if (tool === "read_file") {
     const filePath = resolveScopedPath(cwd, a.path);
     const raw = await readFile(filePath, "utf8");
     const lines = raw.split(/\r?\n/);
     const start = Math.max(1, Number(a.startLine) || 1);
-    const end = Math.min(lines.length, Number(a.endLine) || start + 249);
+    const end = Math.min(lines.length, Number(a.endLine) || start + 499);
     const slice = lines
       .slice(start - 1, end)
       .map((ln, idx) => `${start + idx}: ${ln}`)
       .join("\n");
-    return slice.slice(0, 10_000);
+    return `檔案：${path.relative(cwd, filePath).replace(/\\/g, "/")}（共 ${lines.length} 行，顯示 ${start}-${end}）\n${slice.slice(0, 24_000)}`;
   }
   if (tool === "write_file") {
     const filePath = resolveScopedPath(cwd, a.path);
@@ -1049,28 +1158,194 @@ async function execBuiltinTool(tool, args, cwd) {
     await mkdir(path.dirname(filePath), { recursive: true });
     const content = String(a.content ?? "");
     await writeFile(filePath, content, "utf8");
-    return `已寫入 ${filePath}（${Buffer.byteLength(content, "utf8")} bytes）`;
+    return `已寫入 ${path.relative(cwd, filePath).replace(/\\/g, "/")}（${Buffer.byteLength(content, "utf8")} bytes）`;
   }
   if (tool === "edit_file") {
     const filePath = resolveScopedPath(cwd, a.path);
     const st = await lstat(filePath);
     if (st.isSymbolicLink()) throw new Error("拒絕修改符號連結");
-    const target = String(a.target ?? "");
-    const replacement = String(a.replacement ?? "");
-    if (!target) throw new Error("target 不可為空");
-    const raw = await readFile(filePath, "utf8");
-    if (!raw.includes(target)) throw new Error("找不到完全符合的 target 片段");
-    const updated = raw.replace(target, replacement);
+    let updated = await readFile(filePath, "utf8");
+    const editList =
+      Array.isArray(a.edits) && a.edits.length > 0
+        ? a.edits
+        : [{ target: a.target, replacement: a.replacement }];
+    let replacedCount = 0;
+    const diffs = [];
+    for (let i = 0; i < editList.length; i++) {
+      const target = String(editList[i]?.target ?? "");
+      const replacement = String(editList[i]?.replacement ?? "");
+      if (!target) throw new Error(`第 ${i + 1} 筆 edit 的 target 不可為空`);
+      if (!updated.includes(target)) throw new Error(`第 ${i + 1} 筆 edit 找不到完全符合的 target 片段`);
+      updated = updated.replace(target, replacement);
+      replacedCount += 1;
+      diffs.push(compactEditDiff(target, replacement));
+    }
     await writeFile(filePath, updated, "utf8");
-    return `已更新 ${filePath}`;
+    const rel = path.relative(cwd, filePath).replace(/\\/g, "/");
+    return `已更新 ${rel}（套用 ${replacedCount} 處修改）\n${diffs.join("\n---\n")}`;
+  }
+  if (tool === "delete_file") {
+    const filePath = resolveScopedPath(cwd, a.path);
+    const st = await lstat(filePath);
+    if (st.isDirectory()) throw new Error("delete_file 僅支援刪除單一檔案");
+    await unlink(filePath);
+    return `已刪除檔案：${path.relative(cwd, filePath).replace(/\\/g, "/")}`;
   }
   if (tool === "run_command") {
     const command = String(a.command ?? "").trim();
     if (!command) throw new Error("command 不可為空");
-    const res = await runShellInCwd(command, cwd);
+    const timeoutMs = Math.min(Math.max(Number(a.timeoutMs) || 60_000, 3_000), 180_000);
+    const res = await runShellInCwd(command, cwd, timeoutMs);
     return `exit=${res.code}\n${res.out || "(無輸出)"}`;
   }
   throw new Error(`未知工具：${tool}`);
+}
+
+function extractBalancedJsonSlices(text) {
+  const slices = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch !== "{" && ch !== "[") {
+      i += 1;
+      continue;
+    }
+    const open = ch;
+    const close = ch === "{" ? "}" : "]";
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+    for (let j = i; j < text.length; j++) {
+      const c = text[j];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (c === "\\") {
+          esc = true;
+        } else if (c === '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (c === '"') {
+        inStr = true;
+      } else if (c === open) {
+        depth += 1;
+      } else if (c === close) {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end > i) {
+      slices.push(text.slice(i, end + 1));
+      i = end + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return slices;
+}
+
+function extractDirectToolCalls(raw) {
+  let text = String(raw || "").trim();
+  // 若被包成 {"text": "...", "pathBinding": ...} 先解開 text
+  try {
+    const outer = JSON.parse(text);
+    if (outer && typeof outer === "object" && !Array.isArray(outer) && typeof outer.text === "string") {
+      text = outer.text.trim();
+    }
+  } catch {
+    /* not wrapped json */
+  }
+
+  const out = [];
+  const pushParsed = (parsed) => {
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    for (const item of list) {
+      if (item && typeof item === "object" && typeof item.tool === "string" && item.tool.trim()) {
+        out.push({
+          tool: item.tool.trim(),
+          args: item.args && typeof item.args === "object" ? item.args : {},
+        });
+      }
+    }
+  };
+
+  try {
+    pushParsed(JSON.parse(text));
+    if (out.length) return out;
+  } catch {
+    /* try fenced / balanced scan */
+  }
+
+  const fenceRe = /```(?:tool|json)?\s*([\s\S]*?)```/gi;
+  let m;
+  while ((m = fenceRe.exec(text)) !== null) {
+    try {
+      pushParsed(JSON.parse(m[1].trim()));
+    } catch {
+      /* ignore */
+    }
+  }
+  if (out.length) return out;
+
+  for (const slice of extractBalancedJsonSlices(text)) {
+    try {
+      pushParsed(JSON.parse(slice));
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
+}
+
+async function runDirectToolInstruction(text, cwd) {
+  const startedAt = Date.now();
+  const calls = extractDirectToolCalls(text);
+  if (!calls.length) {
+    return {
+      code: 1,
+      out: `【主導直改（純手腳）】無法解析工具 JSON。請主導 AI 在 instructions 輸出標準 JSON，例如 {"tool":"read_file","args":{"path":"package.json"}}。\n原始內容：${String(text || "").slice(0, 300)}`,
+    };
+  }
+  const isReadOnly = (t) => t === "list_dir" || t === "glob_files" || t === "search_files" || t === "read_file";
+  const readOnly = calls.filter((c) => isReadOnly(c.tool));
+  const sequential = calls.filter((c) => !isReadOnly(c.tool));
+  const results = [];
+  let hasError = false;
+
+  const execOne = async (c) => {
+    const preview = c.args?.path || c.args?.query || c.args?.command || "";
+    log(`[direct] ${c.tool}${preview ? ` ${String(preview).slice(0, 80)}` : ""}`);
+    try {
+      const out = await execBuiltinTool(c.tool, c.args, cwd);
+      return { tool: c.tool, ok: true, out };
+    } catch (e) {
+      hasError = true;
+      return { tool: c.tool, ok: false, out: `ERROR: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  };
+
+  if (readOnly.length > 0) {
+    const par = await Promise.all(readOnly.map(execOne));
+    results.push(...par);
+  }
+  for (const c of sequential) {
+    results.push(await execOne(c));
+  }
+
+  const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);
+  const body = results
+    .map((r, i) => `### 工具 ${i + 1}: ${r.tool} (${r.ok ? "OK" : "ERROR"})\n${r.out}`)
+    .join("\n\n");
+  return {
+    code: hasError ? 1 : 0,
+    out: `${body}\n\n（主導直改純手腳執行完畢：共 ${results.length} 個工具｜耗時 ${elapsed}s｜0 第二 AI 呼叫）`,
+  };
 }
 
 function extractJsonAction(raw) {
@@ -1261,6 +1536,13 @@ async function handleInstruction(item, executors) {
   const execInfo = executors.find((e) => e.id === executor);
   const model = typeof item.model === "string" ? item.model.trim() : "";
   const modelTag = model ? ` (model=${model})` : "";
+  if (executor === "direct") {
+    log(`[direct] pure-hands tool exec in ${cwd}...`);
+    const res = await runDirectToolInstruction(text, cwd);
+    logCliResult("direct", res);
+    await markDoneAndReport(item, "direct", cwd, res);
+    return;
+  }
   if (executor === "alloyflux") {
     log(`[alloyflux] executing in ${cwd}${modelTag}...`);
     const res = await runBuiltinAgent(text, cwd, model);

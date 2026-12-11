@@ -182,6 +182,7 @@ type MessageItemProps = {
 };
 
 const EXECUTOR_DISPLAY: Record<RunnerExecutorId, string> = {
+  direct: "⚡ 主導直改（純手腳）",
   alloyflux: "AlloyFlux 內建",
   cursor: "Cursor",
   antigravity: "Antigravity",
@@ -190,6 +191,9 @@ const EXECUTOR_DISPLAY: Record<RunnerExecutorId, string> = {
 };
 
 const EXECUTOR_MODEL_PRESETS: Record<RunnerExecutorId, { value: string; label: string }[]> = {
+  direct: [
+    { value: "", label: "由主導 AI 直接控制（免第二 AI）" },
+  ],
   alloyflux: [
     { value: "", label: "預設（Flash Medium）" },
     { value: "gemini-3.5-flash-lite", label: "⚡ Flash Lite（最省點）" },

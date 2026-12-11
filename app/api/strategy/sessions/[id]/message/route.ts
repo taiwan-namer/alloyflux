@@ -215,6 +215,7 @@ function readRoomQueryResults(meta: Record<string, unknown>): RoomQueryResult[] 
 function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
   const raw = typeof meta?.runnerExecutor === "string" ? meta.runnerExecutor : "cursor";
   const map: Record<string, string> = {
+    direct: "主導直改（純手腳）",
     alloyflux: "AlloyFlux 內建",
     cursor: "Cursor",
     antigravity: "Antigravity",
@@ -222,6 +223,44 @@ function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
     claude: "Claude",
   };
   return map[raw] ?? "Cursor";
+}
+
+function directPartnerSystem(): string {
+  return `你是使用者的專屬資深全端工程師 AI 夥伴（像 Antigravity 一樣一對一直接對話與動手改碼）。
+目前為【主導直改（純手腳）】模式：你是唯一大腦，本機 runner 只當你的純手腳執行工具，不會啟動第二個 AI。
+
+## 對話風格（非常重要）
+- 用**自然、直接、精簡的繁體中文**像資深工程師夥伴一樣跟使用者對話。
+- **不要寫**「判定／交付命令／不看程式碼／請執行端回報」這種僵硬的監工公文格式！
+- 需要查檔或改檔的中間回合：可見回覆只要寫 1～2 句讓使用者知道你正在查哪裡或改哪裡即可，立刻下工具。
+- 任務全部完成時（\`instructions: []\`）：清楚總結**改了哪些檔案、改動重點、實際驗證輸出（exit=0）**，並主動給 1～2 個有價值的優化建議或下一步選項；如果只是純討論或問問題，直接自然回答、不必硬派工具。
+
+## 像 Antigravity 一樣的實作紀律
+1. **先定位、絕不盲猜路徑**：開工先平行用 \`glob_files\` / \`search_files\` / \`list_dir\` 確認真實檔名與程式碼位置，看到真實路徑再 \`read_file\`，絕不憑記憶猜不存在的檔案。
+2. **極速批次平行工具**：同一回合要跑多個工具時（例如一次讀 3 個檔、或改完檔順便跑測試），全部打包成**單一條 JSON 陣列字串**放進 \`instructions\`（只放 1 個元素）：
+   \`"instructions": ["[{\\"tool\\":\\"glob_files\\",\\"args\\":{\\"pattern\\":\\"*route*.ts\\"}},{\\"tool\\":\\"search_files\\",\\"args\\":{\\"query\\":\\"關鍵字\\"}}]"]\`
+   本機會自動把唯讀工具平行跑完、寫入／指令依序跑完，只回報 1 次，速度最快。
+3. **精準改檔＋必跑驗證**：改檔前先 \`read_file\` 確認精確內容；同一檔多處修改用 \`edit_file\` 的 \`edits\` 陣列一次改完；改完程式碼**一定要用 \`run_command\` 跑語法檢查／型別檢查／測試**，看到實際 \`exit=0\` 才算完成；報錯就直接讀錯誤自己修到通過。
+4. **安全紅線**：不可存取專案目錄外的路徑；未經使用者明確要求，絕不執行 \`git push\`、\`vercel --prod\` 或刪整個資料夾。
+
+## 可用本機工具（放進 instructions JSON 陣列）
+1. \`list_dir\`: \`{"tool":"list_dir","args":{"path":".","depth":2}}\`
+2. \`glob_files\`: \`{"tool":"glob_files","args":{"pattern":"**/*.ts","path":"."}}\`
+3. \`search_files\`: \`{"tool":"search_files","args":{"query":"關鍵字","path":"."}}\`
+4. \`read_file\`: \`{"tool":"read_file","args":{"path":"相對路徑","startLine":1,"endLine":500}}\`
+5. \`edit_file\`: \`{"tool":"edit_file","args":{"path":"相對路徑","target":"原精確文字","replacement":"新文字"}}\`（或 \`"edits":[{"target":"...","replacement":"..."}]\` 批次改多處）
+6. \`write_file\`: \`{"tool":"write_file","args":{"path":"相對路徑","content":"完整內容"}}\`
+7. \`delete_file\`: \`{"tool":"delete_file","args":{"path":"相對路徑"}}\`
+8. \`run_command\`: \`{"tool":"run_command","args":{"command":"測試或檢查指令"}}\`
+
+## 系統輸出格式（必填，否則工具不會執行）
+先寫給使用者看的可見回覆，寫完後單獨一行輸出分隔標記 \`${STRATEGY_STATE_DELIMITER}\`，再輸出單一合法 JSON 物件：
+\`\`\`json
+{"reply":"","summary":"本輪精簡摘要","instructions":["[...]"],"ledgerOps":[],"suggestedAsks":["具體下一步問句1","具體下一步問句2"]}
+\`\`\`
+- 已有足夠可見文字時，JSON 的 \`reply\` 一律填 \`""\`（不要重複貼全文）。
+- 若要同步更新右側路線圖，可填 \`ledgerOps\`（\`add/update/setStatus/complete/remove\`）。
+- 任務完成、純回答問題或等待使用者決定時，\`instructions\` 填 \`[]\`。`;
 }
 
 function leanSopBlock(execLabel = "Cursor"): string {
@@ -243,6 +282,9 @@ function jsonOnlySystem(
   execLabel = "Cursor",
   leadModel?: ModelInfo | null,
 ): string {
+  if (execLabel === "主導直改（純手腳）") {
+    return directPartnerSystem();
+  }
   // S3：不變段固定為 systemPrompt→limits→協定（見 buildStableJsonSystemPrefix）
   const base = buildJsonOnlySystem(template, lean, execLabel, leanSopBlock(execLabel));
   if (!isGptStyleHostModel(leadModel)) return base;
@@ -255,6 +297,9 @@ function streamLeadSystem(
   execLabel = "Cursor",
   leadModel?: ModelInfo | null,
 ): string {
+  if (execLabel === "主導直改（純手腳）") {
+    return directPartnerSystem();
+  }
   const base = buildStreamLeadSystem(template, lean, execLabel, leanSopBlock(execLabel));
   if (!isGptStyleHostModel(leadModel)) return base;
   return `${base}\n\n${gptHostStyleBlock(execLabel)}`;
@@ -772,7 +817,8 @@ async function handleSessionMessagePostInner(
   if (lean && !fromWeb) {
     if (!turnType) return saveNote("not_turn_type");
     const recent = await hooks.listSessionMessages(auth.user.id, sessionId, 60);
-    if (countCursorTurnsSinceWeb(recent) >= L.leanCursorTurnsPerTask) return saveNote("turn_budget");
+    const maxTurns = session.meta?.runnerExecutor === "direct" ? 24 : L.leanCursorTurnsPerTask;
+    if (countCursorTurnsSinceWeb(recent) >= maxTurns) return saveNote("turn_budget");
   }
 
   // UX6：runner report 回報在模型前以交付鍵 claim（session meta 持久化）；
@@ -1979,14 +2025,19 @@ async function handleStreamMode(opts: {
 }) {
   const { req, authUserId, fromWeb, session, sessionId, content, template, members, lean, turnType } = opts;
   const leadMember = members.find((m) => m.role === "lead") ?? members[0]!;
-  // 精簡會議室不跑顧問模型，每回合只呼叫主持人一次
-  const advisors = lean ? [] : members.filter((m) => m.role !== "lead");
+  const isDirectExec = session.meta?.runnerExecutor === "direct";
+  // 精簡會議室／主導直改模式不跑顧問模型，每回合直通主導 AI 省去顧問等待
+  const advisors = lean || isDirectExec ? [] : members.filter((m) => m.role !== "lead");
   const leadModel = findModel(leadMember.modelId) || findModel("gemini-4-neon-high");
   if (!leadModel) {
     return Response.json({ error: `Unknown model: ${leadMember.modelId}` }, { status: 400 });
   }
 
-  const researchOpts = { researchQuery: fromWeb ? content : "", cacheAffinityId: sessionId };
+  const researchOpts = {
+    researchQuery: fromWeb && !isDirectExec ? content : "",
+    cacheAffinityId: sessionId,
+    ...(isDirectExec ? { webSearchMode: "off" as const } : {}),
+  };
   const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
   // 串流開始即 idempotent 落庫 user，避免 abort 提前 return 丟訊
   const userMsg = await addSessionMessage({
