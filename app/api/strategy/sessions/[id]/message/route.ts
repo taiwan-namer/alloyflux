@@ -225,7 +225,23 @@ function getExecutorLabel(meta: Record<string, unknown> | undefined): string {
   return map[raw] ?? "Cursor";
 }
 
-function directPartnerSystem(): string {
+function automaxQuantAddon(): string {
+  return `
+
+## 量化策略研究專家思維（automax 範本專屬）
+1. **嚴格鎖定使用者規格**：使用者只要給了本金、槓桿、單倉名目金額、最大回撤上限或年度目標，回測腳本**必須直接按該真實規格模擬**（例如 50,000U 本金、單倉 100U×10x＝1,000U 名目、最大同時持倉與真實停損），禁止自己改用 10,000U 現貨滿倉跑完再事後線性換算。
+2. **善用原始 K 線解析度**：資料是 15m／1h K 線時，優先保留 15m／1h／4h 訊號與盤中停損止盈，不要把 15m 資料全部壓扁成日線週調倉而白白丟掉 96 倍時間解析度。
+3. **涵蓋幣圈真正有效的多元策略家族（禁止只測純做多裸因子）**：
+   - 幣圈山寨幣長期高波動且熊市跌幅極深，**純做多滿倉無停損幾乎必死**。
+   - 必須主動涵蓋多元結構：雙向合約＋SL/TP/時間止損、**空頭主導／急漲回落做空**、**市場中性多空對沖（做多強勢＋做空弱勢）**、**BTC 大盤趨勢濾網**，並先參考專案 \`research/\` 裡既有策略邏輯在全市場資料上驗證。
+4. **務實成本與防過擬合**：缺少歷史資金費率時，直接以保守固定手續費＋滑價＋持有成本進行篩選（不要卡死在沒資料）；一律嚴守時間順序驗證（前段選型／調參 → 後段樣本外 OOS 驗證），誠實列出每年淨利、勝率、交易次數與最大回撤。
+5. **失敗自動診斷 → 主動換方向迭代（絕不測一輪就放棄！）**：
+   - **第一批候選沒達標不是結案，而是第一輪診斷結果！**
+   - 看到某批虧損或回撤爆表，必須立刻分析主因（例如：熊市裸多、無停損、週期太粗、換手太高吃光利潤），**主動設計結構截然不同的下一批策略家族繼續實測（至少探索 2～3 輪不同思路）**，直到找到跨年穩定逼近目標的候選、或真正把主要方向驗證完再完整彙報。`;
+}
+
+function directPartnerSystem(template?: StrategyTemplate): string {
+  const domainAddon = template?.id === "automax" ? automaxQuantAddon() : "";
   return `你是使用者的專屬資深全端工程師 AI 夥伴（像 Antigravity 一樣一對一直接對話與動手改碼）。
 目前為【主導直改（純手腳）】模式：你是唯一大腦，本機 runner 只當你的純手腳執行工具，不會啟動第二個 AI。
 
@@ -273,7 +289,7 @@ function directPartnerSystem(): string {
 - \`steps\`（強烈建議每輪必填，全用繁體中文）：列出這次任務的 2～6 個步驟清單，每步標記 \`status\`（\`"done"\` 已完成／\`"in_progress"\` 進行中／\`"pending"\` 待處理／\`"failed"\` 失敗），每輪即時更新進度，全部做完時全部標成 \`"done"\`。
 - 已有足夠可見文字時，JSON 的 \`reply\` 一律填 \`""\`（不要重複貼全文）。
 - **階段完成必同步右側路線圖**：只要右側路線圖有項目完成，**必須在同一回合的 \`ledgerOps\` 輸出** \`[{"op":"complete","id":"項目ID","conclusion":"簡短結論"},{"op":"setCurrent","id":"下一項ID"}]\`（只寫文字不輸出 \`ledgerOps\`，右側路線圖不會打勾！）。
-- 任務完成、純回答問題或等待使用者決定時，\`instructions\` 填 \`[]\`。`;
+- 任務完成、純回答問題或等待使用者決定時，\`instructions\` 填 \`[]\`。${domainAddon}`;
 }
 
 function leanSopBlock(execLabel = "Cursor"): string {
@@ -296,7 +312,7 @@ function jsonOnlySystem(
   leadModel?: ModelInfo | null,
 ): string {
   if (execLabel === "主導直改（純手腳）") {
-    return directPartnerSystem();
+    return directPartnerSystem(template);
   }
   // S3：不變段固定為 systemPrompt→limits→協定（見 buildStableJsonSystemPrefix）
   const base = buildJsonOnlySystem(template, lean, execLabel, leanSopBlock(execLabel));
@@ -311,7 +327,7 @@ function streamLeadSystem(
   leadModel?: ModelInfo | null,
 ): string {
   if (execLabel === "主導直改（純手腳）") {
-    return directPartnerSystem();
+    return directPartnerSystem(template);
   }
   const base = buildStreamLeadSystem(template, lean, execLabel, leanSopBlock(execLabel));
   if (!isGptStyleHostModel(leadModel)) return base;
