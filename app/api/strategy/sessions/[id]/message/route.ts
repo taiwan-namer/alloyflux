@@ -805,11 +805,14 @@ async function handleSessionMessagePostInner(
   }
 
   // UX9：runner 舊 dispatch 回報在觸發模型／帳本／WP 之前隔離；網頁訊息不攔截
+  // direct（主導直改純手腳）模式不要求正式 workPackage，免被 no_current_package 誤擋
   const msgGate = await assessGate(auth.user.id, sessionId, {
     fromWeb,
     dispatchId: body.dispatchId,
   });
-  if (msgGate.gate) {
+  const isDirectNoWpBypass =
+    session.meta?.runnerExecutor === "direct" && msgGate.reason === "no_current_package";
+  if (msgGate.gate && !isDirectNoWpBypass) {
     return saveNote(`stale_dispatch:${msgGate.reason}`);
   }
 
