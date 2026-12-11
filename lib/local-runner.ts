@@ -59,7 +59,7 @@ export type LocalRunnerState = {
   setupStatus: RunnerSetupStatus | null;
 };
 
-const ONLINE_TTL_MS = 15_000;
+const ONLINE_TTL_MS = 45_000;
 const SETUP_STATUS_TTL_MS = 30 * 60_000;
 const EXECUTOR_LABELS: Record<RunnerExecutorId, string> = {
   direct: "⚡ 主導直改（純手腳）",
