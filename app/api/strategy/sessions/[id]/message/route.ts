@@ -253,11 +253,12 @@ function directPartnerSystem(): string {
 7. \`delete_file\`: \`{"tool":"delete_file","args":{"path":"相對路徑"}}\`
 8. \`run_command\`: \`{"tool":"run_command","args":{"command":"測試或檢查指令"}}\`
 
-## 系統輸出格式（必填，否則工具不會執行）
+## 系統輸出格式（必填，否則工具與進度清單不會更新）
 先寫給使用者看的可見回覆，寫完後單獨一行輸出分隔標記 \`${STRATEGY_STATE_DELIMITER}\`，再輸出單一合法 JSON 物件：
 \`\`\`json
-{"reply":"","summary":"本輪精簡摘要","instructions":["[...]"],"ledgerOps":[],"suggestedAsks":["具體下一步問句1","具體下一步問句2"]}
+{"reply":"","summary":"本輪精簡摘要","steps":[{"title":"定位相關程式與測試","status":"done"},{"title":"修改檔案並補齊邏輯","status":"in_progress"},{"title":"執行測試驗證結果","status":"pending"}],"instructions":["[...]"],"ledgerOps":[],"suggestedAsks":["具體下一步問句1","具體下一步問句2"]}
 \`\`\`
+- \`steps\`（強烈建議每輪必填，全用繁體中文）：列出這次任務的 2～6 個步驟清單，每步標記 \`status\`（\`"done"\` 已完成／\`"in_progress"\` 進行中／\`"pending"\` 待處理／\`"failed"\` 失敗），每輪即時更新進度，全部做完時全部標成 \`"done"\`。
 - 已有足夠可見文字時，JSON 的 \`reply\` 一律填 \`""\`（不要重複貼全文）。
 - 若要同步更新右側路線圖，可填 \`ledgerOps\`（\`add/update/setStatus/complete/remove\`）。
 - 任務完成、純回答問題或等待使用者決定時，\`instructions\` 填 \`[]\`。`;
@@ -1809,9 +1810,29 @@ async function finalizeTurn(input: {
     filteredPlatformReadOnly &&
     mergedReportFocus.length > 0;
 
+  const steps = Array.isArray(parsedPack.parsed.steps)
+    ? parsedPack.parsed.steps
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+        .map((s) => {
+          const title = typeof s.title === "string" ? s.title.trim().slice(0, 120) : "";
+          const rawStatus = typeof s.status === "string" ? s.status.trim().toLowerCase() : "pending";
+          const status =
+            rawStatus === "done" ||
+            rawStatus === "in_progress" ||
+            rawStatus === "failed" ||
+            rawStatus === "pending"
+              ? rawStatus
+              : "pending";
+          return title ? { title, status } : null;
+        })
+        .filter((s): s is { title: string; status: "pending" | "in_progress" | "done" | "failed" } => Boolean(s))
+        .slice(0, 12)
+    : [];
+
   const structured = {
     reply,
     phase: nextStatus,
+    ...(steps.length > 0 ? { steps } : {}),
     instructions: allowedInstructions,
     reportRequests: allowedReportRequests,
     heldInstructions: held,

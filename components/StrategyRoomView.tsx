@@ -447,6 +447,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const [autopilot, setAutopilot] = useState(Boolean(detail.session.autopilot));
   const [workElapsedSec, setWorkElapsedSec] = useState(0);
   const [lastWorkedSec, setLastWorkedSec] = useState(0);
+  const [stepsCollapsed, setStepsCollapsed] = useState(false);
   const workStartedAtRef = useRef<number | null>(null);
   const [runnerSaving, setRunnerSaving] = useState(false);
   useEffect(() => {
@@ -654,6 +655,27 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const pending = detail.dispatch.filter((d) => d.status === "pending");
   const dispatchedItems = detail.dispatch.filter((d) => d.status === "dispatched");
   const dispatchedCount = dispatchedItems.length;
+  const latestChecklistSteps = useMemo(() => {
+    for (let i = detail.messages.length - 1; i >= 0; i--) {
+      const m = detail.messages[i];
+      if (m?.role !== "assistant") continue;
+      const rawSteps = (m.structured as Record<string, unknown> | null | undefined)?.steps;
+      if (Array.isArray(rawSteps) && rawSteps.length > 0) {
+        return rawSteps
+          .filter((s): s is { title: string; status: string } => Boolean(s && typeof s === "object" && typeof (s as { title?: unknown }).title === "string"))
+          .map((s) => ({
+            title: String(s.title),
+            status:
+              s.status === "done" || s.status === "in_progress" || s.status === "failed"
+                ? s.status
+                : "pending",
+          }));
+      }
+      break;
+    }
+    return [] as { title: string; status: "pending" | "in_progress" | "done" | "failed" }[];
+  }, [detail.messages]);
+
   const isActivelyWorking = streaming || dispatchedCount > 0;
   useEffect(() => {
     if (isActivelyWorking) {
@@ -2580,27 +2602,108 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
             </div>
           ) : null}
 
-          {isActivelyWorking ? (
+          {isActivelyWorking || lastWorkedSec > 0 || latestChecklistSteps.length > 0 ? (
             <div
               className="strategy-local-running-banner"
               role="status"
               aria-live="polite"
-              style={{ marginBottom: 8 }}
+              style={{
+                marginBottom: 8,
+                flexDirection: "column",
+                alignItems: "stretch",
+                gap: 8,
+              }}
             >
-              <span className="strategy-live-dot" aria-hidden />
-              <span className="strategy-local-running-text">
-                ⚡ <strong>Worked for {workElapsedSec}s</strong> ·{" "}
-                {streaming
-                  ? "主導 AI 思考與生成中…"
-                  : `本機 ${executorLabel} 執行／回報中（${dispatchedCount} 項）…`}
-              </span>
-            </div>
-          ) : lastWorkedSec > 0 ? (
-            <div
-              className="muted"
-              style={{ fontSize: 12, padding: "4px 10px", marginBottom: 6 }}
-            >
-              ✓ Worked for {lastWorkedSec}s
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  {isActivelyWorking ? <span className="strategy-live-dot" aria-hidden /> : <span style={{ color: "#32c48d", fontWeight: 700 }}>✓</span>}
+                  <span className="strategy-local-running-text">
+                    {isActivelyWorking ? (
+                      <>
+                        ⚡ <strong>已工作 {workElapsedSec} 秒</strong> ·{" "}
+                        {streaming
+                          ? "主導 AI 思考與生成中…"
+                          : `本機 ${executorLabel} 執行／回報中（${dispatchedCount} 項）…`}
+                      </>
+                    ) : (
+                      <>
+                        <strong>已工作 {lastWorkedSec || 1} 秒</strong>
+                        {latestChecklistSteps.length > 0
+                          ? ` · 進度 ${latestChecklistSteps.filter((s) => s.status === "done").length} / ${latestChecklistSteps.length}`
+                          : " · 本輪已完成"}
+                      </>
+                    )}
+                  </span>
+                </div>
+                {latestChecklistSteps.length > 0 ? (
+                  <button
+                    type="button"
+                    className="ghost"
+                    style={{ fontSize: 12, padding: "2px 8px" }}
+                    onClick={() => setStepsCollapsed((v) => !v)}
+                  >
+                    {stepsCollapsed ? "展開步驟" : "收合步驟"}
+                  </button>
+                ) : null}
+              </div>
+
+              {latestChecklistSteps.length > 0 && !stepsCollapsed ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 5, paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+                  {latestChecklistSteps.map((st, idx) => {
+                    const icon =
+                      st.status === "done"
+                        ? "✓"
+                        : st.status === "in_progress"
+                          ? "●"
+                          : st.status === "failed"
+                            ? "✕"
+                            : "○";
+                    const label =
+                      st.status === "done"
+                        ? "已完成"
+                        : st.status === "in_progress"
+                          ? "進行中"
+                          : st.status === "failed"
+                            ? "失敗"
+                            : "待處理";
+                    const color =
+                      st.status === "done"
+                        ? "#32c48d"
+                        : st.status === "in_progress"
+                          ? "#60a5fa"
+                          : st.status === "failed"
+                            ? "#f87171"
+                            : "var(--muted, #94a3b8)";
+                    return (
+                      <div
+                        key={`${idx}-${st.title}`}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          fontSize: 13,
+                        }}
+                      >
+                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ color, fontWeight: 700, width: 14, textAlign: "center" }}>{icon}</span>
+                          <span style={{ opacity: st.status === "done" ? 0.85 : 1 }}>{st.title}</span>
+                        </span>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 600,
+                            color,
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {label}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
             </div>
           ) : null}
 
