@@ -179,16 +179,10 @@ export async function* withPlatformResearchScope<T>(
     platformResearchDone: true,
   };
   const it = gen[Symbol.asyncIterator]();
-  try {
-    for (;;) {
-      const step = await runWithResearchContextAsync(ctx, () => it.next());
-      if (step.done) return;
-      yield step.value;
-    }
-  } finally {
-    // 外層 for-await 提早 break（例如會議室 JSON 閉合早停）時必須關閉內層 generator，
-    // 否則 routeLocalCandidates 的 finally { releaseSourceLock(...) } 永遠不會執行，鎖會卡死 5 分鐘
-    await runWithResearchContextAsync(ctx, () => it.return?.(undefined)).catch(() => {});
+  for (;;) {
+    const step = await runWithResearchContextAsync(ctx, () => it.next());
+    if (step.done) return;
+    yield step.value;
   }
 }
 
