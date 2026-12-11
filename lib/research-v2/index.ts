@@ -179,10 +179,20 @@ export async function* withPlatformResearchScope<T>(
     platformResearchDone: true,
   };
   const it = gen[Symbol.asyncIterator]();
-  for (;;) {
-    const step = await runWithResearchContextAsync(ctx, () => it.next());
-    if (step.done) return;
-    yield step.value;
+  let completed = false;
+  try {
+    for (;;) {
+      const step = await runWithResearchContextAsync(ctx, () => it.next());
+      if (step.done) {
+        completed = true;
+        return;
+      }
+      yield step.value;
+    }
+  } finally {
+    if (!completed) {
+      await it.return?.(undefined).catch(() => {});
+    }
   }
 }
 
