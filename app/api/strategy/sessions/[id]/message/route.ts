@@ -232,7 +232,7 @@ function directPartnerSystem(): string {
 ## 對話風格（非常重要）
 - 用**自然、直接、精簡的繁體中文**像資深工程師夥伴一樣跟使用者對話。
 - **不要寫**「判定／交付命令／不看程式碼／請執行端回報」這種僵硬的監工公文格式！
-- 需要查檔或改檔的中間回合：可見回覆只要寫 1～2 句讓使用者知道你正在查哪裡或改哪裡即可，立刻下工具。
+- 需要查檔或改檔的中間回合：可見回覆只要寫 1～2 句讓使用者知道你正在查哪裡或改哪裡即可，**必須在同一個回覆尾端立刻輸出分隔標記與 \`instructions\` 工具 JSON 陣列**，絕不可只寫「我先定位…」就把 \`instructions\` 留空停住！
 - 任務全部完成時（\`instructions: []\`）：清楚總結**改了哪些檔案、改動重點、實際驗證輸出（exit=0）**，並主動給 1～2 個有價值的優化建議或下一步選項；如果只是純討論或問問題，直接自然回答、不必硬派工具。
 
 ## 像 Antigravity 一樣的實作紀律
@@ -1685,6 +1685,7 @@ async function finalizeTurn(input: {
         reportRequests,
         allowIrreversible,
         suppressClearForRevokeDispatch,
+        skipEvidenceCap: baseMeta?.runnerExecutor === "direct",
       });
   hostDurations.writeLedgerMs = Math.max(0, Date.now() - ledgerStarted);
   const rawAllowed = ledgerResult?.allowedInstructions ?? [];

@@ -445,6 +445,9 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   );
   const [runnerModel, setRunnerModel] = useState(detail.session.runnerModel ?? "");
   const [autopilot, setAutopilot] = useState(Boolean(detail.session.autopilot));
+  const [workElapsedSec, setWorkElapsedSec] = useState(0);
+  const [lastWorkedSec, setLastWorkedSec] = useState(0);
+  const workStartedAtRef = useRef<number | null>(null);
   const [runnerSaving, setRunnerSaving] = useState(false);
   useEffect(() => {
     setRunnerDir(detail.session.runnerTargetDir ?? "");
@@ -651,6 +654,34 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const pending = detail.dispatch.filter((d) => d.status === "pending");
   const dispatchedItems = detail.dispatch.filter((d) => d.status === "dispatched");
   const dispatchedCount = dispatchedItems.length;
+  const isActivelyWorking = streaming || dispatchedCount > 0;
+  useEffect(() => {
+    if (isActivelyWorking) {
+      if (workStartedAtRef.current === null) {
+        workStartedAtRef.current = Date.now();
+        setWorkElapsedSec(0);
+      }
+      const tick = () => {
+        if (workStartedAtRef.current !== null) {
+          setWorkElapsedSec(Math.max(0, Math.floor((Date.now() - workStartedAtRef.current) / 1000)));
+        }
+      };
+      tick();
+      const iv = window.setInterval(tick, 1000);
+      return () => window.clearInterval(iv);
+    }
+    if (workStartedAtRef.current !== null) {
+      const total = Math.max(1, Math.round((Date.now() - workStartedAtRef.current) / 1000));
+      setLastWorkedSec(total);
+      workStartedAtRef.current = null;
+      setWorkElapsedSec(0);
+    }
+  }, [isActivelyWorking]);
+  useEffect(() => {
+    workStartedAtRef.current = null;
+    setWorkElapsedSec(0);
+    setLastWorkedSec(0);
+  }, [detail.session.id]);
   const autopilotStreak = detail.session.autopilotStreak ?? 0;
   const autopilotMaxStreak = detail.session.autopilotMaxStreak ?? 50;
   const autopilotHitCap = autopilot && autopilotStreak >= autopilotMaxStreak;
@@ -2546,6 +2577,30 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   查看明細
                 </button>
               </div>
+            </div>
+          ) : null}
+
+          {isActivelyWorking ? (
+            <div
+              className="strategy-local-running-banner"
+              role="status"
+              aria-live="polite"
+              style={{ marginBottom: 8 }}
+            >
+              <span className="strategy-live-dot" aria-hidden />
+              <span className="strategy-local-running-text">
+                ⚡ <strong>Worked for {workElapsedSec}s</strong> ·{" "}
+                {streaming
+                  ? "主導 AI 思考與生成中…"
+                  : `本機 ${executorLabel} 執行／回報中（${dispatchedCount} 項）…`}
+              </span>
+            </div>
+          ) : lastWorkedSec > 0 ? (
+            <div
+              className="muted"
+              style={{ fontSize: 12, padding: "4px 10px", marginBottom: 6 }}
+            >
+              ✓ Worked for {lastWorkedSec}s
             </div>
           ) : null}
 

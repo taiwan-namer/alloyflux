@@ -388,6 +388,8 @@ export type LedgerTurnInput = {
    *（不得以清路線圖替代刪派送；其餘 ops 照常）
    */
   suppressClearForRevokeDispatch?: boolean;
+  /** direct（主導直改純手腳）模式：本機讀檔工具不計入連續唯讀上限，避免探索程式碼時被卡住 */
+  skipEvidenceCap?: boolean;
 };
 
 export type LedgerTurnResult = {
@@ -1000,7 +1002,7 @@ export function applyLedgerTurn(
       if (!sameOpen && evidenceOnly) {
         const streak =
           ledger.evidenceOnlyItemId === pkg.itemId ? ledger.evidenceOnlyStreak : 0;
-        if (streak >= EVIDENCE_ONLY_STREAK_MAX) {
+        if (!turn.skipEvidenceCap && streak >= EVIDENCE_ONLY_STREAK_MAX) {
           evidenceCapBlocked = true;
           events.push(
             `連續唯讀／核對包已達 ${streak} 個（項目 ${pkg.itemId}），擋下 ${pkg.id}；請改派施工包或給發起人 A/B/C`,
