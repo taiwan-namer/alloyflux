@@ -758,18 +758,38 @@ async function markDoneAndReport(item, executor, cwd, result, failNote = "") {
     bodyText,
   ].join("\n");
   try {
-    await fetch(`${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/message`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        content: summary,
-        turnType: "report",
-        executor,
-        dispatchId: item.id,
-      }),
-    });
-  } catch {
-    /* ignore */
+    const msgAc = new AbortController();
+    const msgTimer = setTimeout(() => msgAc.abort(), 90_000);
+    try {
+      const msgRes = await fetch(
+        `${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/message`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            content: summary,
+            turnType: "report",
+            executor,
+            dispatchId: item.id,
+          }),
+          signal: msgAc.signal,
+        },
+      );
+      const msgData = await msgRes.json().catch(() => ({}));
+      if (!msgRes.ok) {
+        log(`[${executor}] report /message HTTP ${msgRes.status}: ${String(msgData?.error || "").slice(0, 160)}`);
+      } else if (msgData?.gated || msgData?.noted) {
+        log(`[${executor}] report /message noted (${msgData?.gated || "no_trigger"})`);
+      } else if (msgData?.closeout?.skipped) {
+        log(`[${executor}] report /message closeout skipped (${msgData.closeout.reason || "dup"})`);
+      } else {
+        log(`[${executor}] report /message OK → Lead AI replied`);
+      }
+    } finally {
+      clearTimeout(msgTimer);
+    }
+  } catch (e) {
+    log(`[${executor}] report /message error: ${e instanceof Error ? e.message.slice(0, 140) : "net"}`);
   }
 }
 
