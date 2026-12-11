@@ -61,7 +61,6 @@ export interface SourceStatus extends Source {
 interface Health {
   cooldownUntil: number;
   lastError: string;
-  status?: number;
 }
 
 const globalForHealth = globalThis as unknown as { __health?: Map<string, Health> };
@@ -772,31 +771,24 @@ export async function candidatesFor(model: ModelInfo): Promise<Candidate[]> {
   ];
 
   // 先套用不需查 DB 的過濾，再只對有月上限的貨源查本月用量（async，不能放在 filter callback 內）
-  const matched = pool.filter(({ source: s }) => {
-    if (!s.enabled) return false;
-    if (model.category === "node-agent") return false;
-    if (s.provider === "openrouter") return true;
-    // 僅明確 auth_failed 才跳過；勿因 accounts/check 誤判 inactive 而整組不派發
-    if (s.authType === "oauth_sub" && s.quota?.subscriptionStatus === "auth_failed") {
-      return false;
-    }
-    // Antigravity 訂閱貨源可跑目錄內 Gemini／Claude／GPT-OSS（研究／備援；買家主線走 Node Agent）
-    if (model.antigravityId && s.provider === "gemini" && s.authType === "oauth_sub") return true;
-    // Grok 訂閱只走 xAI OAuth／xAI API（OpenRouter 已在上方放行）
-    if (model.category === "grok") return s.provider === "xai";
-    // 純 Antigravity 第三方模型：不要誤打到 Anthropic／OpenAI API Key（除非 OpenRouter）
-    if (model.category === "antigravity-claude" || model.category === "antigravity-gpt") return false;
-    return s.provider === model.provider;
-  });
-  const uncooled = matched.filter(({ source: s }) => (health.get(s.id)?.cooldownUntil ?? 0) <= now);
-  // 單水庫或全部進入暫時性冷卻時，放行非 401/403 貨源重試，避免單一水庫抖動一次就鎖死 30～60 秒
-  const eligible =
-    uncooled.length > 0
-      ? uncooled
-      : matched.filter(({ source: s }) => {
-          const h = health.get(s.id);
-          return !h || (h.status !== 401 && h.status !== 403);
-        });
+  const eligible = pool
+    .filter(({ source: s }) => {
+      if (!s.enabled) return false;
+      if (model.category === "node-agent") return false;
+      if (s.provider === "openrouter") return true;
+      // 僅明確 auth_failed 才跳過；勿因 accounts/check 誤判 inactive 而整組不派發
+      if (s.authType === "oauth_sub" && s.quota?.subscriptionStatus === "auth_failed") {
+        return false;
+      }
+      // Antigravity 訂閱貨源可跑目錄內 Gemini／Claude／GPT-OSS（研究／備援；買家主線走 Node Agent）
+      if (model.antigravityId && s.provider === "gemini" && s.authType === "oauth_sub") return true;
+      // Grok 訂閱只走 xAI OAuth／xAI API（OpenRouter 已在上方放行）
+      if (model.category === "grok") return s.provider === "xai";
+      // 純 Antigravity 第三方模型：不要誤打到 Anthropic／OpenAI API Key（除非 OpenRouter）
+      if (model.category === "antigravity-claude" || model.category === "antigravity-gpt") return false;
+      return s.provider === model.provider;
+    })
+    .filter(({ source: s }) => (health.get(s.id)?.cooldownUntil ?? 0) <= now);
 
   const underCap = await Promise.all(
     eligible.map(async ({ source: s }) => {
@@ -875,7 +867,7 @@ export function markFailure(sourceId: string, status: number, message: string): 
   // 客戶端停止／中止不應把貨源打進冷卻（雙保險；gateway 層已應攔截）
   if (status === 499 || /aborted|abort|client aborted|cancelled/i.test(message)) return;
   const cooldownMs = status === 401 || status === 403 ? 5 * 60_000 : status === 429 || status === 402 ? 60_000 : 30_000;
-  health.set(sourceId, { cooldownUntil: Date.now() + cooldownMs, lastError: `${status} ${message}`.slice(0, 300), status });
+  health.set(sourceId, { cooldownUntil: Date.now() + cooldownMs, lastError: `${status} ${message}`.slice(0, 300) });
 }
 
 export function markSuccess(sourceId: string): void {
