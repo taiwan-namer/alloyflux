@@ -1309,11 +1309,21 @@ function extractBalancedJsonSlices(text) {
   return slices;
 }
 
+function parseJsonTolerant(str) {
+  try {
+    return JSON.parse(str);
+  } catch {
+    // 修正 Windows 路徑（如 C:\Users\Admin\...）在雙層 JSON 裡未雙寫反斜線導致的 SyntaxError
+    const fixed = String(str).replace(/\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})/g, "\\\\");
+    return JSON.parse(fixed);
+  }
+}
+
 function extractDirectToolCalls(raw) {
   let text = String(raw || "").trim();
   // 若被包成 {"text": "...", "pathBinding": ...} 先解開 text
   try {
-    const outer = JSON.parse(text);
+    const outer = parseJsonTolerant(text);
     if (outer && typeof outer === "object" && !Array.isArray(outer) && typeof outer.text === "string") {
       text = outer.text.trim();
     }
@@ -1335,7 +1345,7 @@ function extractDirectToolCalls(raw) {
   };
 
   try {
-    pushParsed(JSON.parse(text));
+    pushParsed(parseJsonTolerant(text));
     if (out.length) return out;
   } catch {
     /* try fenced / balanced scan */
@@ -1345,7 +1355,7 @@ function extractDirectToolCalls(raw) {
   let m;
   while ((m = fenceRe.exec(text)) !== null) {
     try {
-      pushParsed(JSON.parse(m[1].trim()));
+      pushParsed(parseJsonTolerant(m[1].trim()));
     } catch {
       /* ignore */
     }
@@ -1354,7 +1364,7 @@ function extractDirectToolCalls(raw) {
 
   for (const slice of extractBalancedJsonSlices(text)) {
     try {
-      pushParsed(JSON.parse(slice));
+      pushParsed(parseJsonTolerant(slice));
     } catch {
       /* ignore */
     }
