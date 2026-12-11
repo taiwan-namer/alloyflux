@@ -757,39 +757,74 @@ async function markDoneAndReport(item, executor, cwd, result, failNote = "") {
     `【${executor} 本機自動執行回報｜${path.basename(cwd)}｜exit=${result.code}】`,
     bodyText,
   ].join("\n");
-  try {
-    const msgAc = new AbortController();
-    const msgTimer = setTimeout(() => msgAc.abort(), 90_000);
+  const retryDelays = [3_000, 6_000, 10_000, 15_000];
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
-      const msgRes = await fetch(
-        `${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/message`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
-          body: JSON.stringify({
-            content: summary,
-            turnType: "report",
-            executor,
-            dispatchId: item.id,
-          }),
-          signal: msgAc.signal,
-        },
-      );
-      const msgData = await msgRes.json().catch(() => ({}));
-      if (!msgRes.ok) {
-        log(`[${executor}] report /message HTTP ${msgRes.status}: ${String(msgData?.error || "").slice(0, 160)}`);
-      } else if (msgData?.gated || msgData?.noted) {
-        log(`[${executor}] report /message noted (${msgData?.gated || "no_trigger"})`);
-      } else if (msgData?.closeout?.skipped) {
-        log(`[${executor}] report /message closeout skipped (${msgData.closeout.reason || "dup"})`);
-      } else {
-        log(`[${executor}] report /message OK → Lead AI replied`);
+      const msgAc = new AbortController();
+      const msgTimer = setTimeout(() => msgAc.abort(), 90_000);
+      let msgRes;
+      let msgData = {};
+      try {
+        msgRes = await fetch(
+          `${BASE}/api/strategy/sessions/${encodeURIComponent(item.sessionId)}/message`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+            body: JSON.stringify({
+              content: summary,
+              turnType: "report",
+              executor,
+              dispatchId: item.id,
+            }),
+            signal: msgAc.signal,
+          },
+        );
+        msgData = await msgRes.json().catch(() => ({}));
+      } finally {
+        clearTimeout(msgTimer);
       }
-    } finally {
-      clearTimeout(msgTimer);
+
+      if (msgRes.ok) {
+        if (msgData?.gated || msgData?.noted) {
+          log(`[${executor}] report /message noted (${msgData?.gated || "no_trigger"})`);
+        } else if (msgData?.closeout?.skipped) {
+          log(`[${executor}] report /message closeout skipped (${msgData.closeout.reason || "dup"})`);
+        } else {
+          log(`[${executor}] report /message OK → Lead AI replied`);
+        }
+        return;
+      }
+
+      const retryable =
+        msgRes.status === 503 ||
+        msgRes.status === 409 ||
+        msgRes.status === 429 ||
+        msgRes.status === 502 ||
+        msgRes.status === 504;
+      const errText = String(msgData?.error || "").slice(0, 140);
+      if (retryable && attempt < retryDelays.length) {
+        const waitMs = retryDelays[attempt];
+        log(
+          `[${executor}] report /message HTTP ${msgRes.status} (${errText || "busy"})；${Math.round(waitMs / 1000)}s 後重試 (${attempt + 1}/${retryDelays.length})…`,
+        );
+        await sleep(waitMs);
+        continue;
+      }
+      log(`[${executor}] report /message HTTP ${msgRes.status}: ${errText}`);
+      return;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message.slice(0, 140) : "net";
+      if (attempt < retryDelays.length) {
+        const waitMs = retryDelays[attempt];
+        log(
+          `[${executor}] report /message error (${msg})；${Math.round(waitMs / 1000)}s 後重試 (${attempt + 1}/${retryDelays.length})…`,
+        );
+        await sleep(waitMs);
+        continue;
+      }
+      log(`[${executor}] report /message error: ${msg}`);
+      return;
     }
-  } catch (e) {
-    log(`[${executor}] report /message error: ${e instanceof Error ? e.message.slice(0, 140) : "net"}`);
   }
 }
 
@@ -1607,8 +1642,12 @@ async function handleInstruction(item, executors) {
   const modelTag = model ? ` (model=${model})` : "";
   if (executor === "direct") {
     log(`[direct] pure-hands tool exec in ${cwd}...`);
+    const t0 = Date.now();
     const res = await runDirectToolInstruction(text, cwd);
     logCliResult("direct", res);
+    // 若工具執行 < 1.5s，稍作緩衝讓上一輪 Vercel 獨佔鎖自然釋放，減少撞鎖 503
+    const padMs = 1_500 - (Date.now() - t0);
+    if (padMs > 0) await sleep(padMs);
     await markDoneAndReport(item, "direct", cwd, res);
     return;
   }
