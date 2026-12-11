@@ -1390,6 +1390,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
   const syncPullRef = useRef<(force?: boolean) => Promise<void>>(async () => {});
   const syncInFlightRef = useRef(false);
+  const syncStartedAtRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -1399,16 +1400,19 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       if (cancelled) return;
       // 串流中預設跳過；force=true 用於結束／abort／commit 後的 reconciliation
       if (!force && document.visibilityState === "hidden") return;
-      // 上一輪還沒回來就不要中止。每 3 秒中止會讓較慢的同步永遠完不成，資訊抽屜的路線圖就出不來。
+      // 上一輪還沒回來就不要中止；但超過 15 秒視為卡死強制重置，絕不永久鎖死
       if (syncInFlightRef.current) {
-        if (!force) return;
+        const stuckMs = Date.now() - syncStartedAtRef.current;
+        if (!force && stuckMs < 15_000) return;
         syncAbortRef.current?.abort();
+        syncInFlightRef.current = false;
       }
 
       const ac = new AbortController();
       syncAbortRef.current = ac;
       syncInFlightRef.current = true;
-      const syncTimeout = window.setTimeout(() => ac.abort(), 8_000);
+      syncStartedAtRef.current = Date.now();
+      const syncTimeout = window.setTimeout(() => ac.abort(), 12_000);
       // UX8：request_start 推進世代；成功時刻用完成時 now，不用開始時間
       syncClockRef.current = reduceReturnSyncPhase(syncClockRef.current, { type: "request_start" });
       const responseGeneration = syncClockRef.current.syncGeneration;
@@ -1487,11 +1491,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     let lastTickPullAt = Date.now();
     const timer = window.setInterval(() => {
       const now = Date.now();
-      const gap = isActivelyWorkingRef.current ? 800 : 2_500;
+      const gap = isActivelyWorkingRef.current ? 1_500 : 3_500;
       if (now - lastTickPullAt < gap) return;
       lastTickPullAt = now;
       void pull(false);
-    }, 400);
+    }, 500);
     const onVis = () => {
       if (document.visibilityState === "visible") void pull(true);
     };
@@ -1501,21 +1505,31 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
       syncAbortRef.current?.abort();
+      syncInFlightRef.current = false;
     };
   }, [sessionId]);
 
   useEffect(() => {
     let cancelled = false;
     let flying = false;
+    let tailAc: AbortController | null = null;
     const sid = sessionId;
     async function pullTail() {
       if (cancelled || flying || document.visibilityState === "hidden") return;
+      // 本機正在串流時不需輪詢遠端 tail，避免重複渲染與網路塞車
+      if (streamingRef.current) return;
       flying = true;
+      const ac = new AbortController();
+      tailAc = ac;
+      const timeout = window.setTimeout(() => ac.abort(), 6_000);
       try {
-        const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(sid)}/tail`, { cache: "no-store" });
-        if (!res.ok || cancelled) return;
+        const res = await fetch(`/api/strategy/sessions/${encodeURIComponent(sid)}/tail`, {
+          cache: "no-store",
+          signal: ac.signal,
+        });
+        if (!res.ok || cancelled || ac.signal.aborted) return;
         const data = (await res.json()) as { tail?: typeof hostTail };
-        if (cancelled) return;
+        if (cancelled || ac.signal.aborted) return;
         const next = data.tail ?? null;
         setHostTail((cur) => {
           if (!next) return cur;
@@ -1533,14 +1547,24 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       } catch {
         /* 下一輪再問 */
       } finally {
+        window.clearTimeout(timeout);
+        if (tailAc === ac) tailAc = null;
         flying = false;
       }
     }
     void pullTail();
-    const timer = window.setInterval(() => void pullTail(), 80);
+    let lastTailAt = Date.now();
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const gap = isActivelyWorkingRef.current ? 1_200 : 5_000;
+      if (now - lastTailAt < gap) return;
+      lastTailAt = now;
+      void pullTail();
+    }, 500);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      tailAc?.abort();
     };
   }, [sessionId]);
 
