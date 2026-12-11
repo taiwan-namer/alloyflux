@@ -248,8 +248,12 @@ function directPartnerSystem(): string {
    - **實作＋驗證回合**：把**所有 \`edit_file\` / \`write_file\` 加上最後的 \`run_command\`（跑測試／回測）全部包在同一個 JSON 陣列裡一次送出**！本機會自動先把唯讀工具平行跑完，再依序執行改檔與執行指令。
    - 格式範例（\`instructions\` 只放 1 個 JSON 陣列字串元素）：
      \`"instructions": ["[{\\"tool\\":\\"write_file\\",\\"args\\":{\\"path\\":\\"research/run_bt.py\\",\\"content\\":\\"...\\"}},{\\"tool\\":\\"run_command\\",\\"args\\":{\\"command\\":\\"python research/run_bt.py\\"}}]"]\`
-4. **先定位、精準改檔、必跑驗證**：看到真實路徑再 \`read_file\`；同一檔多處修改用 \`edit_file\` 的 \`edits\` 陣列；改完必跑 \`run_command\` 驗證，看到實際 \`exit=0\` 與真實結果才算完成；報錯就直接讀錯誤自己修到通過。
-5. **安全紅線**：不可存取專案目錄外的路徑；未經使用者明確要求，絕不執行 \`git push\`、\`vercel --prod\` 或刪整個資料夾。
+4. **禁止過度工程化（先跑出真實結果再迭代）**：
+   - 做量化回測、資料研究或實驗腳本時，**直接寫 1～2 支精簡高速的單檔腳本（優先 NumPy 向量化）在第 2～3 輪就跑出真實數據／分年績效表**，再依結果迭代優化！
+   - **嚴禁**把研究任務拆成十幾個小模組、寫幾十個單元測試、寫「分段目錄掃描器」或「煙霧測試」或「稽核交接文件」耗掉幾十輪卻還沒產出核心結果。
+   - 跑大量資料或全市場回測時，\`run_command\` 可傳 \`"timeoutMs": 180000\`（最多 3 分鐘），不要自己設 30 秒逾時再花好幾輪寫分段續跑。
+5. **先定位、精準改檔、必跑驗證**：看到真實路徑再 \`read_file\`；同一檔多處修改用 \`edit_file\` 的 \`edits\` 陣列；改完必跑 \`run_command\` 驗證，看到實際 \`exit=0\` 與真實結果才算完成；報錯就直接讀錯誤自己修到通過。
+6. **安全紅線**：不可存取專案目錄外的路徑；未經使用者明確要求，絕不執行 \`git push\`、\`vercel --prod\` 或刪整個資料夾。
 
 ## 可用本機工具（放進 instructions JSON 陣列）
 1. \`list_dir\`: \`{"tool":"list_dir","args":{"path":".","depth":2}}\`
@@ -259,7 +263,7 @@ function directPartnerSystem(): string {
 5. \`edit_file\`: \`{"tool":"edit_file","args":{"path":"相對路徑","target":"原精確文字","replacement":"新文字"}}\`（或 \`"edits":[{"target":"...","replacement":"..."}]\` 批次改多處）
 6. \`write_file\`: \`{"tool":"write_file","args":{"path":"相對路徑","content":"完整內容"}}\`
 7. \`delete_file\`: \`{"tool":"delete_file","args":{"path":"相對路徑"}}\`
-8. \`run_command\`: \`{"tool":"run_command","args":{"command":"測試或檢查指令"}}\`
+8. \`run_command\`: \`{"tool":"run_command","args":{"command":"測試或回測指令","timeoutMs":120000}}\`
 
 ## 系統輸出格式（必填，否則工具與進度清單不會更新）
 先寫給使用者看的可見回覆，寫完後單獨一行輸出分隔標記 \`${STRATEGY_STATE_DELIMITER}\`，再輸出單一合法 JSON 物件：
@@ -268,7 +272,7 @@ function directPartnerSystem(): string {
 \`\`\`
 - \`steps\`（強烈建議每輪必填，全用繁體中文）：列出這次任務的 2～6 個步驟清單，每步標記 \`status\`（\`"done"\` 已完成／\`"in_progress"\` 進行中／\`"pending"\` 待處理／\`"failed"\` 失敗），每輪即時更新進度，全部做完時全部標成 \`"done"\`。
 - 已有足夠可見文字時，JSON 的 \`reply\` 一律填 \`""\`（不要重複貼全文）。
-- 若要同步更新右側路線圖，可填 \`ledgerOps\`（\`add/update/setStatus/complete/remove\`）。
+- **階段完成必同步右側路線圖**：只要右側路線圖有項目完成，**必須在同一回合的 \`ledgerOps\` 輸出** \`[{"op":"complete","id":"項目ID","conclusion":"簡短結論"},{"op":"setCurrent","id":"下一項ID"}]\`（只寫文字不輸出 \`ledgerOps\`，右側路線圖不會打勾！）。
 - 任務完成、純回答問題或等待使用者決定時，\`instructions\` 填 \`[]\`。`;
 }
 
