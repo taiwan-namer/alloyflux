@@ -1104,10 +1104,10 @@ async function searchFilesInDir(baseDir, currentDir, queryLower, hits, maxResult
       budget.depth -= 1;
       continue;
     }
-    budget.scanned += 1;
     if (/\.(png|jpg|jpeg|gif|webp|ico|pdf|zip|tgz|gz|exe|dll|wasm|mp4|woff2?|csv|parquet|jsonl|log|db|sqlite|pkl|npy|npz)$/i.test(e.name)) {
       continue;
     }
+    budget.scanned += 1;
     try {
       const st = await stat(full);
       if (st.size > 512 * 1024) continue;
@@ -1151,6 +1151,8 @@ function globToRegExp(pattern) {
   return new RegExp(`(^|/)${escaped}$`, "i");
 }
 
+const BULK_DATA_EXT_RE = /\.(npz|npy|csv|parquet|pkl|db|sqlite|log|jsonl|png|jpg|jpeg|gif|webp|zip|tgz|gz|mp4)$/i;
+
 async function globFilesInDir(baseDir, currentDir, regex, hits, maxResults, budget) {
   if (hits.length >= maxResults || budget.scanned >= budget.maxFiles || Date.now() > budget.deadline) return;
   if (budget.depth > 8) return;
@@ -1170,6 +1172,9 @@ async function globFilesInDir(baseDir, currentDir, regex, hits, maxResults, budg
       await globFilesInDir(baseDir, full, regex, hits, maxResults, budget);
       budget.depth -= 1;
     } else {
+      if (budget.skipBulkData && BULK_DATA_EXT_RE.test(e.name)) {
+        continue;
+      }
       budget.scanned += 1;
       if (regex.test(rel) || regex.test(e.name)) {
         hits.push(rel);
@@ -1198,7 +1203,14 @@ async function execBuiltinTool(tool, args, cwd) {
     const dir = resolveScopedPath(cwd, a.path || ".");
     const maxResults = Math.min(Math.max(Number(a.maxResults) || 80, 1), 200);
     const hits = [];
-    const budget = { scanned: 0, maxFiles: 4000, deadline: Date.now() + 5_000, depth: 0 };
+    const wantsBulkData = BULK_DATA_EXT_RE.test(pattern);
+    const budget = {
+      scanned: 0,
+      maxFiles: 8000,
+      deadline: Date.now() + 5_000,
+      depth: 0,
+      skipBulkData: !wantsBulkData,
+    };
     await globFilesInDir(cwd, dir, globToRegExp(pattern), hits, maxResults, budget);
     const note = budget.scanned >= budget.maxFiles || Date.now() > budget.deadline
       ? `\n（已掃描 ${budget.scanned} 檔達快速上限；可縮小 path 子目錄再搜）`
@@ -1241,7 +1253,7 @@ async function execBuiltinTool(tool, args, cwd) {
       .slice(start - 1, end)
       .map((ln, idx) => `${start + idx}: ${ln}`)
       .join("\n");
-    return `檔案：${rel}（共 ${lines.length} 行，顯示 ${start}-${end}）\n${slice.slice(0, 24_000)}`;
+    return `檔案：${rel}（共 ${lines.length} 行，顯示 ${start}-${end}）\n${slice.slice(0, 12_000)}`;
   }
   if (tool === "write_file") {
     const filePath = resolveScopedPath(cwd, a.path);
@@ -1290,7 +1302,12 @@ async function execBuiltinTool(tool, args, cwd) {
     if (!command) throw new Error("command 不可為空");
     const timeoutMs = Math.min(Math.max(Number(a.timeoutMs) || 60_000, 3_000), 180_000);
     const res = await runShellInCwd(command, cwd, timeoutMs);
-    return `exit=${res.code}\n${res.out || "(無輸出)"}`;
+    const rawOut = res.out || "(無輸出)";
+    const clippedOut =
+      rawOut.length > 8_000
+        ? `${rawOut.slice(0, 3_000)}\n\n…（中間省略 ${rawOut.length - 7_500} 字）…\n\n${rawOut.slice(-4_500)}`
+        : rawOut;
+    return `exit=${res.code}\n${clippedOut}`;
   }
   throw new Error(`未知工具：${tool}`);
 }
@@ -1427,10 +1444,13 @@ async function runDirectToolInstruction(text, cwd) {
     log(`[direct] ${c.tool}${preview ? ` ${String(preview).slice(0, 80)}` : ""}`);
     try {
       const out = await execBuiltinTool(c.tool, c.args, cwd);
-      return { tool: c.tool, ok: true, out };
+      const exitMatch = c.tool === "run_command" ? /^exit=(\d+)/.exec(String(out)) : null;
+      const cmdFailed = Boolean(exitMatch && Number(exitMatch[1]) !== 0);
+      if (cmdFailed) hasError = true;
+      return { tool: c.tool, ok: !cmdFailed, exitCode: exitMatch ? Number(exitMatch[1]) : 0, out };
     } catch (e) {
       hasError = true;
-      return { tool: c.tool, ok: false, out: `ERROR: ${e instanceof Error ? e.message : String(e)}` };
+      return { tool: c.tool, ok: false, exitCode: 1, out: `ERROR: ${e instanceof Error ? e.message : String(e)}` };
     }
   };
 
@@ -1444,7 +1464,7 @@ async function runDirectToolInstruction(text, cwd) {
 
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);
   const body = results
-    .map((r, i) => `### 工具 ${i + 1}: ${r.tool} (${r.ok ? "OK" : "ERROR"})\n${r.out}`)
+    .map((r, i) => `### 工具 ${i + 1}: ${r.tool} (${r.ok ? "OK" : r.tool === "run_command" ? `EXIT=${r.exitCode}` : "ERROR"})\n${r.out}`)
     .join("\n\n");
   return {
     code: hasError ? 1 : 0,

@@ -235,17 +235,21 @@ function directPartnerSystem(): string {
 - 需要查檔或改檔的中間回合：可見回覆只要寫 1～2 句讓使用者知道你正在查哪裡或改哪裡即可，**必須在同一個回覆尾端立刻輸出分隔標記與 \`instructions\` 工具 JSON 陣列**，絕不可只寫「我先定位…」就把 \`instructions\` 留空停住！
 - 任務全部完成時（\`instructions: []\`）：清楚總結**改了哪些檔案、改動重點、實際驗證輸出（exit=0）**，並主動給 1～2 個有價值的優化建議或下一步選項；如果只是純討論或問問題，直接自然回答、不必硬派工具。
 
-## 像 Antigravity 一樣的實作紀律（極致省 Token・禁止零碎單步！）
-1. **強制批次打包（每輪至少合併 3～8 個動作，嚴禁一輪只跑 1 個小工具！）**：
-   - 每多一輪往返就會重送整份對話歷史、浪費大量輸入 token！
-   - **探索回合**：一次把 \`list_dir\` + \`glob_files\` + \`search_files\` + 已知檔的 \`read_file\` 全部包進**同一個 JSON 陣列**一次跑完，絕不要第一輪只跑 1 個 \`list_dir\` 就收手。
-   - **讀檔回合**：已經定位到 3～5 個相關檔時，**同一輪一次全部 \`read_file\`**，不要分 4 輪一個一個讀。
-   - **實作＋驗證回合**：已經看懂要改哪裡時，把**所有 \`edit_file\` / \`write_file\` 加上最後的 \`run_command\`（跑型別檢查／測試／回測）全部包在同一個 JSON 陣列裡一次送出**！本機會自動先把唯讀工具平行跑完，再依序執行改檔與測試，一次回報就拿到全部 diff 與測試結果，把原本 6 輪的工作壓成 2 輪！
+## 像 Antigravity 一樣的實作紀律（快速動手・極致省 Token・禁止無限查核！）
+1. **2 輪實作紀律（嚴禁無限靜態查核！）**：
+   - 使用者已經提供資料路徑或明確目標時，**最多用 1～2 輪**快速確認目錄結構、1 個樣本資料格式與既有參考程式；**第 2～3 輪必須直接動手寫程式／改碼並用 \`run_command\` 實際執行（跑測試或跑回測）**！
+   - **嚴禁**連續超過 2 輪純唯讀查核、**嚴禁**重複 \`read_file\` 已經讀過的同一段程式、**嚴禁**每輪寫 \`assert cwd\`／\`hashlib\` 檢查目錄是否變動、**嚴禁**自己發明「本包只讀程式、不讀資料、不跑回測」的假限制把自己鎖死。
+   - 遇到小枝節（例如某年份資料夾只有 \`.npz\` 沒有舊 \`.py\` 入口、幣種數差 1 隻、起點差幾小時），直接記錄並在腳本裡妥善處理即可，**不要停下來反覆查核**！
+2. **禁止超長單行 \`python -c\`（一律寫成獨立 \`.py\` 檔再跑）**：
+   - Windows 命令列極易因引號轉義造成 \`SyntaxError\`。只要邏輯超過 200 字，**一律先用 \`write_file\` 寫成獨立 \`.py\` 腳本**（例如 \`research/backtest_3y.py\`），再在同一批尾端接 \`run_command\` 執行 \`python research/backtest_3y.py\`！
+3. **強制批次打包（每輪合併 3～8 個動作，禁止一輪只跑 1 個小工具）**：
+   - **探索回合**：一次把 \`list_dir\` + \`glob_files\` + \`search_files\` + 已知檔的 \`read_file\` 全部包進**同一個 JSON 陣列**一次跑完。
+   - **讀檔回合**：定位到 3～5 個相關檔時，**同一輪一次全部 \`read_file\`**，不要分 4 輪一個一個讀。
+   - **實作＋驗證回合**：把**所有 \`edit_file\` / \`write_file\` 加上最後的 \`run_command\`（跑測試／回測）全部包在同一個 JSON 陣列裡一次送出**！本機會自動先把唯讀工具平行跑完，再依序執行改檔與執行指令。
    - 格式範例（\`instructions\` 只放 1 個 JSON 陣列字串元素）：
-     \`"instructions": ["[{\\"tool\\":\\"edit_file\\",\\"args\\":{\\"path\\":\\"a.ts\\",\\"target\\":\\"...\\",\\"replacement\\":\\"...\\"}},{\\"tool\\":\\"edit_file\\",\\"args\\":{\\"path\\":\\"b.ts\\",\\"target\\":\\"...\\",\\"replacement\\":\\"...\\"}},{\\"tool\\":\\"run_command\\",\\"args\\":{\\"command\\":\\"npm test\\"}}]"]\`
-2. **先定位、絕不盲猜路徑**：開工用 \`glob_files\` / \`search_files\` / \`list_dir\` 確認真實檔名與程式碼位置，看到真實路徑再 \`read_file\`，絕不憑記憶猜不存在的檔案。
-3. **精準改檔＋必跑驗證**：同一檔多處修改用 \`edit_file\` 的 \`edits\` 陣列一次改完；改完程式碼**一定要在同一批尾端接上 \`run_command\` 跑驗證**，看到實際 \`exit=0\` 才算完成；報錯就直接讀錯誤自己修到通過。
-4. **安全紅線**：不可存取專案目錄外的路徑；未經使用者明確要求，絕不執行 \`git push\`、\`vercel --prod\` 或刪整個資料夾。
+     \`"instructions": ["[{\\"tool\\":\\"write_file\\",\\"args\\":{\\"path\\":\\"research/run_bt.py\\",\\"content\\":\\"...\\"}},{\\"tool\\":\\"run_command\\",\\"args\\":{\\"command\\":\\"python research/run_bt.py\\"}}]"]\`
+4. **先定位、精準改檔、必跑驗證**：看到真實路徑再 \`read_file\`；同一檔多處修改用 \`edit_file\` 的 \`edits\` 陣列；改完必跑 \`run_command\` 驗證，看到實際 \`exit=0\` 與真實結果才算完成；報錯就直接讀錯誤自己修到通過。
+5. **安全紅線**：不可存取專案目錄外的路徑；未經使用者明確要求，絕不執行 \`git push\`、\`vercel --prod\` 或刪整個資料夾。
 
 ## 可用本機工具（放進 instructions JSON 陣列）
 1. \`list_dir\`: \`{"tool":"list_dir","args":{"path":".","depth":2}}\`
@@ -340,6 +344,7 @@ async function buildContextBlock(
   const pkg = ledger.currentPackage;
   const packageSince = pkg && pkg.status !== "accepted" ? pkg.createdAt : 0;
   const runnerExecLabel = getExecutorLabel(session.meta);
+  const isDirectMode = runnerExecLabel === "主導直改（純手腳）";
   const runnerTargetDir = typeof session.meta?.runnerTargetDir === "string" ? session.meta.runnerTargetDir.trim() : "";
   const autopilotOn = Boolean(session.meta?.autopilot);
   const autopilotStreak = Number(session.meta?.autopilotStreak || 0);
@@ -350,7 +355,9 @@ async function buildContextBlock(
     : "";
   const runnerEnvBlock = [
     `## 本機執行環境（使用者在會議室上方指定，務必遵守）`,
-    `- 目前執行引擎：${runnerExecLabel}（在「交付命令」中請稱呼「${runnerExecLabel}：…」，不要誤寫成其他工具）`,
+    isDirectMode
+      ? `- 目前執行引擎：主導直改（純手腳）— 你直接透過 JSON \`instructions\` 陣列呼叫本機工具，不要寫「判定／交付命令／不做的事」公文格式。`
+      : `- 目前執行引擎：${runnerExecLabel}（在「交付命令」中請稱呼「${runnerExecLabel}：…」，不要誤寫成其他工具）`,
     formatRunnerTargetInjectionLine(runnerTargetDir),
     autopilotNote,
   ]
@@ -361,9 +368,13 @@ async function buildContextBlock(
     fromWeb && detectUserIntentKind(userContent) === "revoke_dispatch"
       ? `## 意圖約束（撤銷派送）\n使用者要刪除／撤銷派送指令，不是清空路線圖。禁止輸出 clear／clearItems ledgerOps；請用 instructions 處理撤銷／清除 pending 派送（或明寫平台能力缺口）。不得以清路線圖替代刪派送。`
       : "";
-  const sourceBlock = fromWeb
-    ? `## 發言來源\n本回合訊息來自：使用者（網頁）。請直接回答使用者問題（結論、取捨、風險或選項，排版清楚）；若使用者已明確給定專案目標／需求且尚未排路線圖，請在同一回合透過 ledgerOps 產出 setBrief ＋ 完整路線圖（多個 add）＋ setCurrent 第一項，並視需要附交付命令與 instructions 給 ${runnerExecLabel} 開始施工；若資訊不足就先問清楚，不要急著派工。`
-    : `## 發言來源\n本回合訊息來自：${runnerExecLabel}。可見回覆只能是短「判定」（最多 5 行）加「交付命令」。交付命令必須完整（路徑／要跑的指令或「僅用訊息回覆」／不做的事／驗收），並全文寫進 instructions。若 instructions 留空或過短，平台會用交付命令補派。禁止只給結語、方向，或「請依下列／接續／先補證據」。通過且有下一項就接 workPackage 與完整命令；結案且無下一項則判定段寫結論即可，不要派 hold／停止派工。還差就寫「還差」加一條修正命令，phase 填 reviewing；禁止寫「不通過」或 phase=await_code。訊息交付≠停會；禁止停止派工／中斷會議／等使用者恢復。`;
+  const sourceBlock = isDirectMode
+    ? fromWeb
+      ? `## 發言來源\n本回合訊息來自：使用者（網頁）。請像資深工程師夥伴一樣自然直接回應；若需要查檔、寫程式、改檔或跑測試／回測，本回合尾端立刻輸出工具 JSON 陣列開始動手（最多 1～2 輪探索，隨即寫程式執行，不要自我設限不跑測試／回測）；若純粹討論或資訊不足再直接回答或提問。`
+      : `## 發言來源\n本回合訊息是你的本機工具剛剛回傳的執行結果。請直接根據結果推進實作：看懂目錄或資料格式後就立刻用 \`write_file\` / \`edit_file\` 寫程式並接 \`run_command\` 執行驗證或回測（禁止重複讀同一支檔、禁止反覆純唯讀靜態查核、禁止寫超長 \`python -c\`）；全部完成並取得真實輸出／數據後，直接清楚總結結果給使用者，\`instructions\` 填 \`[]\`。`
+    : fromWeb
+      ? `## 發言來源\n本回合訊息來自：使用者（網頁）。請直接回答使用者問題（結論、取捨、風險或選項，排版清楚）；若使用者已明確給定專案目標／需求且尚未排路線圖，請在同一回合透過 ledgerOps 產出 setBrief ＋ 完整路線圖（多個 add）＋ setCurrent 第一項，並視需要附交付命令與 instructions 給 ${runnerExecLabel} 開始施工；若資訊不足就先問清楚，不要急著派工。`
+      : `## 發言來源\n本回合訊息來自：${runnerExecLabel}。可見回覆只能是短「判定」（最多 5 行）加「交付命令」。交付命令必須完整（路徑／要跑的指令或「僅用訊息回覆」／不做的事／驗收），並全文寫進 instructions。若 instructions 留空或過短，平台會用交付命令補派。禁止只給結語、方向，或「請依下列／接續／先補證據」。通過且有下一項就接 workPackage 與完整命令；結案且無下一項則判定段寫結論即可，不要派 hold／停止派工。還差就寫「還差」加一條修正命令，phase 填 reviewing；禁止寫「不通過」或 phase=await_code。訊息交付≠停會；禁止停止派工／中斷會議／等使用者恢復。`;
 
   if (lean) {
     // 精簡會議室：注入本機執行環境＋路線圖進度（無路線圖時提示產出路線圖）＋本工作包報告
