@@ -5198,3 +5198,81 @@ th {
 .strategy-thinking-dots i:nth-child(3) {
   animation-delay: 0.36s;
 }
+
+/* ─── Antigravity 風格：全黑扁平無氣泡會議室呈現 ────────────────────────── */
+.strategy-room-view,
+.strategy-room-body,
+.strategy-room-main,
+.strategy-msg-list {
+  background: #090a0d;
+}
+
+.strategy-msg-list {
+  gap: 2px;
+  padding: 8px 14px;
+}
+
+.strategy-msg {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 12px 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.strategy-msg-user {
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 6px;
+  border-bottom: none;
+  padding: 10px 14px;
+  margin: 6px 0;
+}
+
+.strategy-msg-assistant {
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  padding: 12px 2px;
+}
+
+.strategy-msg.is-pending,
+.strategy-msg.is-streaming {
+  border: none;
+  border-style: none;
+  background: transparent;
+  opacity: 1;
+}
+
+.strategy-msg-role {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  color: #7c8599;
+}
+
+.strategy-role-badge {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.strategy-msg-body {
+  font-size: 14px;
+  line-height: 1.65;
+  color: #e6ebf5;
+}
+
+.strategy-msg-assistant .strategy-md-body .md {
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.strategy-local-running-banner {
+  background: #0f1117;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 8px;
+}
+
