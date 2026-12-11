@@ -1642,12 +1642,8 @@ async function handleInstruction(item, executors) {
   const modelTag = model ? ` (model=${model})` : "";
   if (executor === "direct") {
     log(`[direct] pure-hands tool exec in ${cwd}...`);
-    const t0 = Date.now();
     const res = await runDirectToolInstruction(text, cwd);
     logCliResult("direct", res);
-    // 若工具執行 < 1.5s，稍作緩衝讓上一輪 Vercel 獨佔鎖自然釋放，減少撞鎖 503
-    const padMs = 1_500 - (Date.now() - t0);
-    if (padMs > 0) await sleep(padMs);
     await markDoneAndReport(item, "direct", cwd, res);
     return;
   }
