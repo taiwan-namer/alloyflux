@@ -522,16 +522,135 @@ const MessageItem = memo(
     a.m.createdAt === b.m.createdAt,
 );
 
+function isDirectRunnerReportMsg(m: StrategySessionMessage): boolean {
+  return m.role === "user" && m.content.trim().startsWith("【direct 本機自動執行回報");
+}
+
+function isDirectIntermediateAssistantMsg(
+  m: StrategySessionMessage,
+  next: StrategySessionMessage | undefined,
+): boolean {
+  if (m.role !== "assistant" || !next || !isDirectRunnerReportMsg(next)) return false;
+  const ins = (m.structured as Record<string, unknown> | null | undefined)?.instructions;
+  return Array.isArray(ins) && ins.length > 0;
+}
+
+function DirectRunTraceGroup({ items }: { items: StrategySessionMessage[] }) {
+  const [open, setOpen] = useState(false);
+  const reportCount = items.filter(isDirectRunnerReportMsg).length;
+  const toolCount = items.reduce((sum, m) => {
+    if (!isDirectRunnerReportMsg(m)) return sum;
+    const parsed = parseDirectToolReport(m.content);
+    return sum + (parsed ? parsed.items.length : 1);
+  }, 0);
+  const editCount = items.reduce((sum, m) => {
+    if (!isDirectRunnerReportMsg(m)) return sum;
+    const parsed = parseDirectToolReport(m.content);
+    if (!parsed) return sum;
+    return sum + parsed.items.filter((t) => t.tool === "edit_file" || t.tool === "write_file" || t.tool === "delete_file").length;
+  }, 0);
+
+  return (
+    <div
+      style={{
+        margin: "4px 0 8px",
+        border: "1px solid rgba(148, 163, 184, 0.22)",
+        borderRadius: 10,
+        background: "rgba(15, 23, 42, 0.35)",
+        overflow: "hidden",
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          padding: "8px 12px",
+          background: "transparent",
+          border: "none",
+          color: "inherit",
+          cursor: "pointer",
+          fontSize: 12.5,
+          textAlign: "left",
+        }}
+      >
+        <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <span>🔧</span>
+          <span>
+            主導已在本機自動排查與執行（<strong>{reportCount}</strong> 輪 ·{" "}
+            <strong>{toolCount}</strong> 個工具
+            {editCount > 0 ? ` · 含 ${editCount} 次改檔` : ""}）
+          </span>
+        </span>
+        <span className="muted" style={{ fontSize: 12, whiteSpace: "nowrap" }}>
+          {open ? "收合過程 ▲" : "展開過程與 Diff ▼"}
+        </span>
+      </button>
+      {open ? (
+        <div
+          style={{
+            padding: "8px 10px",
+            borderTop: "1px solid rgba(148, 163, 184, 0.16)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          {items.map((m) => (
+            <MessageItem key={m.id} m={m} />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** 歷史訊息：串流更新（streamBubbles／pendingUser）不會重繪此區 */
 const HistoryMessages = memo(function HistoryMessages(props: {
   messages: StrategySessionMessage[];
 }) {
   const { messages } = props;
+  const blocks = useMemo(() => {
+    const out: ({ kind: "single"; m: StrategySessionMessage } | { kind: "trace"; key: string; items: StrategySessionMessage[] })[] = [];
+    let i = 0;
+    while (i < messages.length) {
+      const cur = messages[i]!;
+      const next = messages[i + 1];
+      if (isDirectRunnerReportMsg(cur) || isDirectIntermediateAssistantMsg(cur, next)) {
+        const group: StrategySessionMessage[] = [];
+        while (i < messages.length) {
+          const item = messages[i]!;
+          const peek = messages[i + 1];
+          if (isDirectRunnerReportMsg(item) || isDirectIntermediateAssistantMsg(item, peek)) {
+            group.push(item);
+            i += 1;
+          } else {
+            break;
+          }
+        }
+        out.push({ kind: "trace", key: `trace_${group[0]!.id}`, items: group });
+      } else {
+        out.push({ kind: "single", m: cur });
+        i += 1;
+      }
+    }
+    return out;
+  }, [messages]);
+
   return (
     <>
-      {messages.map((m) => (
-        <MessageItem key={m.id} m={m} />
-      ))}
+      {blocks.map((b) =>
+        b.kind === "trace" ? (
+          <DirectRunTraceGroup key={b.key} items={b.items} />
+        ) : (
+          <MessageItem key={b.m.id} m={b.m} />
+        ),
+      )}
     </>
   );
 });
