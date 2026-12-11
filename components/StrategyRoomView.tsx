@@ -997,27 +997,30 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   }, [detail.messages]);
 
   const lastMsg = detail.messages.length > 0 ? detail.messages[detail.messages.length - 1] : null;
+  const lastMsgStructured = (lastMsg?.structured as Record<string, unknown> | null | undefined) ?? null;
+  const lastMsgIsNote = lastMsgStructured?.kind === "note" || Boolean(lastMsgStructured?.gated);
   const awaitingLeadAfterReport = Boolean(
     !streaming &&
       dispatchedCount === 0 &&
       lastMsg &&
       lastMsg.role === "user" &&
-      (lastMsg.structured?.source === "cursor" ||
+      !lastMsgIsNote &&
+      (lastMsgStructured?.source === "cursor" ||
         lastMsg.content.startsWith("【direct 本機自動執行回報")) &&
-      Date.now() - (lastMsg.createdAt || 0) < 180_000,
+      Date.now() - (lastMsg.createdAt || 0) < 90_000,
   );
   const lastAssistantHasInstructions = Boolean(
     lastMsg &&
       lastMsg.role === "assistant" &&
-      Array.isArray((lastMsg.structured as Record<string, unknown> | null | undefined)?.instructions) &&
-      ((lastMsg.structured as Record<string, unknown>).instructions as unknown[]).length > 0,
+      Array.isArray(lastMsgStructured?.instructions) &&
+      (lastMsgStructured.instructions as unknown[]).length > 0,
   );
   const awaitingRunnerPickup = Boolean(
     !streaming &&
       dispatchedCount === 0 &&
       lastAssistantHasInstructions &&
       lastMsg &&
-      Date.now() - (lastMsg.createdAt || 0) < 60_000,
+      Date.now() - (lastMsg.createdAt || 0) < 25_000,
   );
 
   const isActivelyWorking =
