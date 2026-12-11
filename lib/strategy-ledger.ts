@@ -1058,7 +1058,7 @@ export function applyLedgerTurn(
       held.push({ text: clip(text, 400), itemId, reason: "不可逆動作（部署／push／正式資料庫）需發起人批准" });
       continue;
     }
-    if (escalated) {
+    if (escalated && !turn.skipEvidenceCap) {
       held.push({ text: clip(text, 400), itemId, reason: "工作包僵局中，需先做 escalationDecision" });
       continue;
     }
@@ -1070,7 +1070,7 @@ export function applyLedgerTurn(
       });
       continue;
     }
-    if (active && itemId && scopeItemId && !isWithinItem(ledger, itemId, scopeItemId)) {
+    if (!turn.skipEvidenceCap && active && itemId && scopeItemId && !isWithinItem(ledger, itemId, scopeItemId)) {
       held.push({ text: clip(text, 400), itemId, reason: `不屬於目前項目 ${scopeItemId}；請先用 setCurrent 切換` });
       continue;
     }
