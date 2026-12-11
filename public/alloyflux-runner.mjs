@@ -14,7 +14,7 @@
  *   ALLOYFLUX_OPEN_IDE  設為 1 時，Cursor 信箱模式會順便呼叫 `cursor <資料夾>` 開啟專案
  *   DISPATCH_WAIT_MS    長輪詢秒數（預設 25000）
  */
-import { appendFile, lstat, mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -995,16 +995,21 @@ function runShellInCwd(command, cwd, timeoutMs = 30_000) {
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 60_000, 3_000), 300_000);
     let out = "";
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
       try {
-        child.kill();
+        if (isWin && child.pid) {
+          spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+        } else {
+          child.kill("SIGKILL");
+        }
       } catch {
         /* ignore */
       }
-    }, timeoutMs);
+    }, clampedTimeout);
     const push = (chunk) => {
       out += chunk.toString("utf8");
       if (out.length > 24_000) out = out.slice(-24_000);
@@ -1025,8 +1030,9 @@ function runShellInCwd(command, cwd, timeoutMs = 30_000) {
   });
 }
 
-async function searchFilesInDir(baseDir, currentDir, queryLower, hits, maxResults) {
-  if (hits.length >= maxResults) return;
+async function searchFilesInDir(baseDir, currentDir, queryLower, hits, maxResults, budget) {
+  if (hits.length >= maxResults || budget.scanned >= budget.maxFiles || Date.now() > budget.deadline) return;
+  if (budget.depth > 8) return;
   let entries;
   try {
     entries = await readdir(currentDir, { withFileTypes: true });
@@ -1034,17 +1040,23 @@ async function searchFilesInDir(baseDir, currentDir, queryLower, hits, maxResult
     return;
   }
   for (const e of entries) {
-    if (hits.length >= maxResults) break;
+    if (hits.length >= maxResults || budget.scanned >= budget.maxFiles || Date.now() > budget.deadline) break;
     if (IGNORE_DIRS.has(e.name)) continue;
     const full = path.join(currentDir, e.name);
     if (e.isDirectory()) {
-      await searchFilesInDir(baseDir, full, queryLower, hits, maxResults);
+      budget.depth += 1;
+      await searchFilesInDir(baseDir, full, queryLower, hits, maxResults, budget);
+      budget.depth -= 1;
       continue;
     }
-    if (/\.(png|jpg|jpeg|gif|webp|ico|pdf|zip|tgz|gz|exe|dll|wasm|mp4|woff2?)$/i.test(e.name)) continue;
+    budget.scanned += 1;
+    if (/\.(png|jpg|jpeg|gif|webp|ico|pdf|zip|tgz|gz|exe|dll|wasm|mp4|woff2?|csv|parquet|jsonl|log|db|sqlite|pkl|npy|npz)$/i.test(e.name)) {
+      continue;
+    }
     try {
+      const st = await stat(full);
+      if (st.size > 512 * 1024) continue;
       const raw = await readFile(full, "utf8");
-      if (raw.length > 512 * 1024) continue;
       const lines = raw.split(/\r?\n/);
       const rel = path.relative(baseDir, full).replace(/\\/g, "/");
       for (let i = 0; i < lines.length; i++) {
@@ -1084,8 +1096,9 @@ function globToRegExp(pattern) {
   return new RegExp(`(^|/)${escaped}$`, "i");
 }
 
-async function globFilesInDir(baseDir, currentDir, regex, hits, maxResults) {
-  if (hits.length >= maxResults) return;
+async function globFilesInDir(baseDir, currentDir, regex, hits, maxResults, budget) {
+  if (hits.length >= maxResults || budget.scanned >= budget.maxFiles || Date.now() > budget.deadline) return;
+  if (budget.depth > 8) return;
   let entries;
   try {
     entries = await readdir(currentDir, { withFileTypes: true });
@@ -1093,14 +1106,19 @@ async function globFilesInDir(baseDir, currentDir, regex, hits, maxResults) {
     return;
   }
   for (const e of entries) {
-    if (hits.length >= maxResults) break;
+    if (hits.length >= maxResults || budget.scanned >= budget.maxFiles || Date.now() > budget.deadline) break;
     if (IGNORE_DIRS.has(e.name)) continue;
     const full = path.join(currentDir, e.name);
     const rel = path.relative(baseDir, full).replace(/\\/g, "/");
     if (e.isDirectory()) {
-      await globFilesInDir(baseDir, full, regex, hits, maxResults);
-    } else if (regex.test(rel) || regex.test(e.name)) {
-      hits.push(rel);
+      budget.depth += 1;
+      await globFilesInDir(baseDir, full, regex, hits, maxResults, budget);
+      budget.depth -= 1;
+    } else {
+      budget.scanned += 1;
+      if (regex.test(rel) || regex.test(e.name)) {
+        hits.push(rel);
+      }
     }
   }
 }
@@ -1125,8 +1143,12 @@ async function execBuiltinTool(tool, args, cwd) {
     const dir = resolveScopedPath(cwd, a.path || ".");
     const maxResults = Math.min(Math.max(Number(a.maxResults) || 80, 1), 200);
     const hits = [];
-    await globFilesInDir(cwd, dir, globToRegExp(pattern), hits, maxResults);
-    return hits.length ? hits.join("\n") : `找不到符合 "${pattern}" 的檔案`;
+    const budget = { scanned: 0, maxFiles: 4000, deadline: Date.now() + 5_000, depth: 0 };
+    await globFilesInDir(cwd, dir, globToRegExp(pattern), hits, maxResults, budget);
+    const note = budget.scanned >= budget.maxFiles || Date.now() > budget.deadline
+      ? `\n（已掃描 ${budget.scanned} 檔達快速上限；可縮小 path 子目錄再搜）`
+      : "";
+    return (hits.length ? hits.join("\n") : `找不到符合 "${pattern}" 的檔案`) + note;
   }
   if (tool === "search_files") {
     const query = String(a.query || "").trim();
@@ -1134,11 +1156,28 @@ async function execBuiltinTool(tool, args, cwd) {
     const dir = resolveScopedPath(cwd, a.path || ".");
     const maxResults = Math.min(Math.max(Number(a.maxResults) || 60, 1), 150);
     const hits = [];
-    await searchFilesInDir(cwd, dir, query.toLowerCase(), hits, maxResults);
-    return hits.length ? hits.join("\n") : `找不到包含 "${query}" 的內容`;
+    const budget = { scanned: 0, maxFiles: 3000, deadline: Date.now() + 6_000, depth: 0 };
+    await searchFilesInDir(cwd, dir, query.toLowerCase(), hits, maxResults, budget);
+    const note = budget.scanned >= budget.maxFiles || Date.now() > budget.deadline
+      ? `\n（已掃描 ${budget.scanned} 檔達快速上限；大型資料檔如 .csv/.log 已自動略過）`
+      : "";
+    return (hits.length ? hits.join("\n") : `找不到包含 "${query}" 的內容`) + note;
   }
   if (tool === "read_file") {
     const filePath = resolveScopedPath(cwd, a.path);
+    const rel = path.relative(cwd, filePath).replace(/\\/g, "/");
+    const st = await stat(filePath);
+    if (st.size > 4 * 1024 * 1024) {
+      const fh = await open(filePath, "r");
+      try {
+        const buf = Buffer.alloc(32_768);
+        const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+        const preview = buf.subarray(0, bytesRead).toString("utf8");
+        return `檔案：${rel}（檔案過大：${(st.size / 1024 / 1024).toFixed(2)} MB，僅顯示前 32KB 預覽；請改用 run_command 以 Python/腳本統計，避免記憶體溢位）\n${preview.slice(0, 16_000)}`;
+      } finally {
+        await fh.close();
+      }
+    }
     const raw = await readFile(filePath, "utf8");
     const lines = raw.split(/\r?\n/);
     const start = Math.max(1, Number(a.startLine) || 1);
@@ -1147,7 +1186,7 @@ async function execBuiltinTool(tool, args, cwd) {
       .slice(start - 1, end)
       .map((ln, idx) => `${start + idx}: ${ln}`)
       .join("\n");
-    return `檔案：${path.relative(cwd, filePath).replace(/\\/g, "/")}（共 ${lines.length} 行，顯示 ${start}-${end}）\n${slice.slice(0, 24_000)}`;
+    return `檔案：${rel}（共 ${lines.length} 行，顯示 ${start}-${end}）\n${slice.slice(0, 24_000)}`;
   }
   if (tool === "write_file") {
     const filePath = resolveScopedPath(cwd, a.path);
