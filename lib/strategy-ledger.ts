@@ -1054,24 +1054,29 @@ export function applyLedgerTurn(
       haltedDropped += 1;
       continue;
     }
-    if (!turn.allowIrreversible && isIrreversibleInstruction(text)) {
-      held.push({ text: clip(text, 400), itemId, reason: "不可逆動作（部署／push／正式資料庫）需發起人批准" });
+    const isDirectIrreversible = (s: string) =>
+      /\b(?:git\s+push|vercel\s+--prod|rm\s+-[a-z]*r[a-z]*f|drop\s+(?:table|database))\b/i.test(s);
+    const blockedIrreversible = turn.skipEvidenceCap
+      ? isDirectIrreversible(text)
+      : isIrreversibleInstruction(text);
+    if (!turn.allowIrreversible && blockedIrreversible) {
+      held.push({ text: clip(text, 16_000), itemId, reason: "不可逆動作（部署／push／正式資料庫）需發起人批准" });
       continue;
     }
     if (escalated && !turn.skipEvidenceCap) {
-      held.push({ text: clip(text, 400), itemId, reason: "工作包僵局中，需先做 escalationDecision" });
+      held.push({ text: clip(text, 16_000), itemId, reason: "工作包僵局中，需先做 escalationDecision" });
       continue;
     }
     if (evidenceCapBlocked) {
       held.push({
-        text: clip(text, 400),
+        text: clip(text, 16_000),
         itemId,
         reason: `連續唯讀／核對包已達 ${EVIDENCE_ONLY_STREAK_MAX} 個上限；改派施工包或給發起人 A/B/C`,
       });
       continue;
     }
     if (!turn.skipEvidenceCap && active && itemId && scopeItemId && !isWithinItem(ledger, itemId, scopeItemId)) {
-      held.push({ text: clip(text, 400), itemId, reason: `不屬於目前項目 ${scopeItemId}；請先用 setCurrent 切換` });
+      held.push({ text: clip(text, 16_000), itemId, reason: `不屬於目前項目 ${scopeItemId}；請先用 setCurrent 切換` });
       continue;
     }
     allowedInstructions.push(ins);
