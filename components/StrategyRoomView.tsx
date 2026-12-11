@@ -903,6 +903,8 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
   const isActivelyWorking =
     streaming || dispatchedCount > 0 || awaitingLeadAfterReport || awaitingRunnerPickup;
+  const isActivelyWorkingRef = useRef(isActivelyWorking);
+  isActivelyWorkingRef.current = isActivelyWorking;
   useEffect(() => {
     if (isActivelyWorking) {
       if (workStartedAtRef.current === null) {
@@ -1284,6 +1286,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       const ac = new AbortController();
       syncAbortRef.current = ac;
       syncInFlightRef.current = true;
+      const syncTimeout = window.setTimeout(() => ac.abort(), 8_000);
       // UX8：request_start 推進世代；成功時刻用完成時 now，不用開始時間
       syncClockRef.current = reduceReturnSyncPhase(syncClockRef.current, { type: "request_start" });
       const responseGeneration = syncClockRef.current.syncGeneration;
@@ -1352,13 +1355,21 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           });
         }
       } finally {
+        window.clearTimeout(syncTimeout);
         if (syncAbortRef.current === ac) syncInFlightRef.current = false;
       }
     }
 
     syncPullRef.current = pull;
     void pull(true);
-    const timer = window.setInterval(() => void pull(false), 120);
+    let lastTickPullAt = Date.now();
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const gap = isActivelyWorkingRef.current ? 800 : 2_500;
+      if (now - lastTickPullAt < gap) return;
+      lastTickPullAt = now;
+      void pull(false);
+    }, 400);
     const onVis = () => {
       if (document.visibilityState === "visible") void pull(true);
     };

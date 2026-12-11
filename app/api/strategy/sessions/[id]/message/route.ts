@@ -1297,7 +1297,11 @@ async function handleJsonMode(opts: {
       undefined,
       jsonOnlySystem(template, lean, getExecutorLabel(session.meta), model),
       undefined,
-      { researchQuery: fromWeb ? content : "", cacheAffinityId: sessionId },
+      {
+        researchQuery: fromWeb && session.meta?.runnerExecutor !== "direct" ? content : "",
+        cacheAffinityId: sessionId,
+        ...(session.meta?.runnerExecutor === "direct" ? { webSearchMode: "off" as const } : {}),
+      },
     )) {
       lastEventAt = Date.now();
       const action = leadStreamWatchdog({
