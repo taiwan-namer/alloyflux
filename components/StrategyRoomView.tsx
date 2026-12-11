@@ -258,12 +258,213 @@ function StrategyCopyButton({ text }: { text: string }) {
   );
 }
 
+const DIRECT_TOOL_LABELS: Record<string, string> = {
+  list_dir: "📁 列出目錄",
+  glob_files: "🔍 搜尋檔名",
+  search_files: "🔎 搜尋程式碼",
+  read_file: "📄 讀取檔案",
+  edit_file: "✏️ 修改檔案",
+  write_file: "📝 寫入檔案",
+  delete_file: "🗑️ 刪除檔案",
+  run_command: "💻 執行指令",
+};
+
+type ParsedDirectToolItem = {
+  idx: number;
+  tool: string;
+  ok: boolean;
+  summary: string;
+  body: string;
+};
+
+function parseDirectToolReport(content: string): {
+  header: string;
+  footer: string;
+  items: ParsedDirectToolItem[];
+} | null {
+  const raw = content.trim();
+  if (!raw.startsWith("【direct 本機自動執行回報") || !raw.includes("### 工具 ")) return null;
+  const lines = raw.split(/\r?\n/);
+  const header = lines[0] ?? "";
+  let footer = "";
+  const restLines = lines.slice(1);
+  for (let i = restLines.length - 1; i >= 0; i--) {
+    const ln = restLines[i]?.trim() ?? "";
+    if (!ln) continue;
+    if (ln.startsWith("（主導直改純手腳執行完畢")) {
+      footer = ln;
+      restLines.splice(i, 1);
+    }
+    break;
+  }
+  const restText = restLines.join("\n");
+  const blocks = restText.split(/(?=^### 工具 \d+: )/m).map((b) => b.trim()).filter(Boolean);
+  const items: ParsedDirectToolItem[] = [];
+  for (const block of blocks) {
+    const m = /^### 工具 (\d+): ([a-zA-Z0-9_]+) \((OK|ERROR)\)\s*\r?\n?([\s\S]*)$/i.exec(block);
+    if (!m) continue;
+    const body = (m[4] ?? "").trim();
+    const firstLine = body.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+    items.push({
+      idx: Number(m[1]) || items.length + 1,
+      tool: m[2] ?? "tool",
+      ok: (m[3] ?? "").toUpperCase() === "OK",
+      summary: firstLine.slice(0, 96),
+      body,
+    });
+  }
+  if (!items.length) return null;
+  return { header, footer, items };
+}
+
+function DirectToolDiffBody({ tool, body }: { tool: string; body: string }) {
+  const lines = body.split(/\r?\n/);
+  const hasDiff =
+    tool === "edit_file" ||
+    (lines.some((l) => l.startsWith("- ")) && lines.some((l) => l.startsWith("+ ")));
+  if (!hasDiff) {
+    return (
+      <pre
+        style={{
+          margin: 0,
+          padding: "8px 10px",
+          fontSize: 12,
+          lineHeight: 1.5,
+          whiteSpace: "pre-wrap",
+          wordBreak: "break-word",
+          maxHeight: 280,
+          overflow: "auto",
+          fontFamily: 'Consolas, "Cascadia Code", monospace',
+        }}
+      >
+        {body || "（無輸出）"}
+      </pre>
+    );
+  }
+  return (
+    <div
+      style={{
+        padding: "6px 0",
+        fontSize: 12,
+        lineHeight: 1.55,
+        maxHeight: 300,
+        overflow: "auto",
+        fontFamily: 'Consolas, "Cascadia Code", monospace',
+      }}
+    >
+      {lines.map((line, i) => {
+        const isDel = line.startsWith("- ");
+        const isAdd = line.startsWith("+ ");
+        return (
+          <div
+            key={i}
+            style={{
+              padding: "0 10px",
+              whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
+              background: isDel
+                ? "rgba(248, 113, 113, 0.16)"
+                : isAdd
+                  ? "rgba(50, 196, 141, 0.16)"
+                  : "transparent",
+              color: isDel ? "#fca5a5" : isAdd ? "#6ee7b7" : "inherit",
+            }}
+          >
+            {line || " "}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function DirectToolCard({ item }: { item: ParsedDirectToolItem }) {
+  const defaultOpen = !item.ok || item.tool === "edit_file" || item.tool === "write_file";
+  const [open, setOpen] = useState(defaultOpen);
+  const label = DIRECT_TOOL_LABELS[item.tool] ?? `🔧 ${item.tool}`;
+  return (
+    <div
+      style={{
+        border: "1px solid rgba(148, 163, 184, 0.22)",
+        borderRadius: 8,
+        background: "rgba(15, 23, 42, 0.45)",
+        overflow: "hidden",
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        style={{
+          width: "100%",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          padding: "7px 10px",
+          background: "rgba(255, 255, 255, 0.03)",
+          border: "none",
+          color: "inherit",
+          cursor: "pointer",
+          textAlign: "left",
+          fontSize: 12.5,
+        }}
+      >
+        <span style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+          <span style={{ fontWeight: 600, whiteSpace: "nowrap" }}>{label}</span>
+          {item.summary ? (
+            <span
+              className="muted"
+              style={{
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                fontSize: 12,
+              }}
+            >
+              {item.summary}
+            </span>
+          ) : null}
+        </span>
+        <span style={{ display: "flex", alignItems: "center", gap: 6, whiteSpace: "nowrap", fontSize: 11.5 }}>
+          <span style={{ color: item.ok ? "#32c48d" : "#f87171", fontWeight: 700 }}>
+            {item.ok ? "✓ 成功" : "✕ 錯誤"}
+          </span>
+          <span className="muted">{open ? "▲" : "▼"}</span>
+        </span>
+      </button>
+      {open ? (
+        <div style={{ borderTop: "1px solid rgba(148, 163, 184, 0.16)" }}>
+          <DirectToolDiffBody tool={item.tool} body={item.body} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function StrategyUserBody({ content }: { content: string }) {
+  const directReport = useMemo(() => parseDirectToolReport(content), [content]);
   const collapse = shouldCollapseUserText(content);
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     setExpanded(false);
   }, [content]);
+
+  if (directReport) {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 12 }}>
+          <span className="muted">{directReport.header}</span>
+          {directReport.footer ? (
+            <span style={{ color: "#32c48d", fontSize: 11.5 }}>{directReport.footer.replace(/^[（(]|[）)]$/g, "")}</span>
+          ) : null}
+        </div>
+        {directReport.items.map((it) => (
+          <DirectToolCard key={`${it.idx}-${it.tool}`} item={it} />
+        ))}
+      </div>
+    );
+  }
 
   if (!collapse) {
     return <pre className="strategy-msg-body">{content}</pre>;
