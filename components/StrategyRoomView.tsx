@@ -863,7 +863,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     setToast({
       key: Date.now(),
       text: next
-        ? `🚀 已開啟 Autopilot：本機回報後主導將自動驗收並推進下一項（上限 ${detail.session.autopilotMaxStreak ?? 50} 輪）`
+        ? `🚀 已開啟 Autopilot：本機回報後主導將自動驗收並推進下一項（上限 ${detail.session.autopilotMaxStreak ?? 300} 輪）`
         : "已關閉 Autopilot 自動連續推進",
     });
     try {
@@ -1055,7 +1055,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
     setLastWorkedSec(0);
   }, [detail.session.id]);
   const autopilotStreak = detail.session.autopilotStreak ?? 0;
-  const autopilotMaxStreak = detail.session.autopilotMaxStreak ?? 50;
+  const autopilotMaxStreak = detail.session.autopilotMaxStreak ?? 300;
   const autopilotHitCap = autopilot && autopilotStreak >= autopilotMaxStreak;
   const sessionId = detail.session.id;
 
@@ -2941,7 +2941,12 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                 <button
                   type="button"
                   disabled={paused || busy || detail.session.status === "closed"}
-                  onClick={() => void sendStream("繼續")}
+                  onClick={() => {
+                    void (async () => {
+                      await onPatchSessionMeta?.({ autopilot: true }).catch(() => {});
+                      await sendStream("繼續");
+                    })();
+                  }}
                 >
                   ▶ 繼續再跑 {autopilotMaxStreak} 輪
                 </button>

@@ -1581,7 +1581,7 @@ export async function readSessionLedgerRaw(
 }
 
 /** Autopilot 單次連續自動推進安全上限（發起人在網頁發訊後歸零） */
-export const AUTOPILOT_MAX_STREAK = 50;
+export const AUTOPILOT_MAX_STREAK = 300;
 
 /** 同步不讀整包 meta，只取摘要問句、Autopilot 與本機執行引擎設定 */
 export async function readSessionSyncMetaExtras(

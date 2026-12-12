@@ -238,7 +238,7 @@ function automaxQuantAddon(): string {
 5. **長程迭代記憶資料夾（超過 3 輪必建，防止失憶重複踩坑）**：
    - 多輪研究時，在專案研究區建立專屬記憶資料夾（例如 \`research/experiments/\`），持續維護兩份精簡檔案：
      - \`INDEX.md\`：每版一行（\`版本｜核心假設｜關鍵分年數據｜淘汰或保留原因\`），讓 100 輪歷史也能在幾 KB 內一眼看完。
-     - \`FINDINGS.md\`：記錄已證實的資料陷阱、結構性規律與有效線索（例如缺 K 線時點、集中度瓶頸）。
+     - \`FINDINGS.md\`：記錄已證實的資料陷阱、結構性規律與有效線索（例如缺 K 線時點、集中度瓶頸）。**當 \`FINDINGS.md\` 超過約 8 KB（或 120 行）時，先將它精煉壓縮回 6 KB 以內（只留核心已證實結論與陷阱、刪去冗長表格與重複描述）再追加**，確保每次 \`read_file\` 都能一次讀完不截斷。
    - **每輪設計新版本前必先 \`read_file\` 讀 \`INDEX.md\` 與 \`FINDINGS.md\`**，嚴禁重複測試已證偽的相同假設；每輪實測完立刻把結論追加寫入 \`INDEX.md\`。
    - 單支研究腳本超過約 400 行或換大世代時，另開新檔存放於該目錄，不要把幾十個版本全疊在同一支超大檔案裡。`;
 }
@@ -370,7 +370,8 @@ async function buildContextBlock(
   const isDirectMode = runnerExecLabel === "主導直改（純手腳）";
   const runnerTargetDir = typeof session.meta?.runnerTargetDir === "string" ? session.meta.runnerTargetDir.trim() : "";
   const autopilotOn = Boolean(session.meta?.autopilot);
-  const autopilotStreak = Number(session.meta?.autopilotStreak || 0);
+  // 使用者從網頁發言（含點「繼續再跑」）時立即歸零計算，不讓 AI 誤以為仍卡在上限而拒絕派工
+  const autopilotStreak = fromWeb ? 0 : Number(session.meta?.autopilotStreak || 0);
   const autopilotNote = autopilotOn
     ? autopilotStreak >= AUTOPILOT_MAX_STREAK
       ? `- ⚡ Autopilot 連續推進已達單次安全上限（${AUTOPILOT_MAX_STREAK} 輪）：本回合請先總結目前成果與待確認事項給發起人，不要再自動派工。`
