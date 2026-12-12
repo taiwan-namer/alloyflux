@@ -761,7 +761,8 @@ async function markDoneAndReport(item, executor, cwd, result, failNote = "") {
   for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
       const msgAc = new AbortController();
-      const msgTimer = setTimeout(() => msgAc.abort(), 90_000);
+      // GPT-6.3 High 思考＋生成可能需 2～3 分鐘，對齊 Vercel 300s 上限，避免 90s 誤中斷後重送同一份舊回報
+      const msgTimer = setTimeout(() => msgAc.abort(), 300_000);
       let msgRes;
       let msgData = {};
       try {
@@ -813,7 +814,13 @@ async function markDoneAndReport(item, executor, cwd, result, failNote = "") {
       log(`[${executor}] report /message HTTP ${msgRes.status}: ${errText}`);
       return;
     } catch (e) {
+      const isAbort = e instanceof Error && e.name === "AbortError";
       const msg = e instanceof Error ? e.message.slice(0, 140) : "net";
+      // 客戶端逾時（AbortError）代表伺服器可能仍在處理中，絕不重送同一份舊回報造成重複觸發
+      if (isAbort) {
+        log(`[${executor}] report /message timed out after 300s (not retrying to avoid duplicate report)`);
+        return;
+      }
       if (attempt < retryDelays.length) {
         const waitMs = retryDelays[attempt];
         log(
