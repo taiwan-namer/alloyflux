@@ -801,12 +801,14 @@ async function markDoneAndReport(item, executor, cwd, result, failNote = "") {
         msgRes.status === 409 ||
         msgRes.status === 429 ||
         msgRes.status === 502 ||
-        msgRes.status === 504;
+        msgRes.status === 504 ||
+        (msgRes.status === 500 && attempt < 2);
       const errText = String(msgData?.error || "").slice(0, 140);
-      if (retryable && attempt < retryDelays.length) {
+      const maxAttempts = msgRes.status === 500 ? 2 : retryDelays.length;
+      if (retryable && attempt < maxAttempts) {
         const waitMs = retryDelays[attempt];
         log(
-          `[${executor}] report /message HTTP ${msgRes.status} (${errText || "busy"})；${Math.round(waitMs / 1000)}s 後重試 (${attempt + 1}/${retryDelays.length})…`,
+          `[${executor}] report /message HTTP ${msgRes.status} (${errText || "busy"})；${Math.round(waitMs / 1000)}s 後重試 (${attempt + 1}/${maxAttempts})…`,
         );
         await sleep(waitMs);
         continue;
