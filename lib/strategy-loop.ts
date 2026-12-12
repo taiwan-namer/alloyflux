@@ -591,7 +591,7 @@ function oneLine(content: string, max = 60): string {
  */
 export function buildReportInjection(
   reports: InjectableReport[],
-  opts: { lastHostTurnAt: number; focusIds: string[]; packageSince?: number },
+  opts: { lastHostTurnAt: number; focusIds: string[]; packageSince?: number; directMode?: boolean },
 ): { bodies: string; index: string; injectedIds: string[]; injectedReports: InjectedReportRef[] } {
   const L = STRATEGY_LIMITS;
   const focus = new Set(opts.focusIds.slice(0, L.reportFocusMax));
@@ -615,15 +615,23 @@ export function buildReportInjection(
   let bodies = "";
   const injectedIds: string[] = [];
   const injectedReports: InjectedReportRef[] = [];
-  for (const parts of ordered) {
+  for (let gi = 0; gi < ordered.length; gi += 1) {
+    const parts = ordered[gi]!;
     const head = parts
       .map((r) => `${r.id}${r.requestId ? ` [${r.requestId}]` : ""}`)
       .join("、");
     const merged = parts.map((r) => r.content).join("\n");
     const focused = parts.some((r) => focus.has(r.id));
+    const isDirectLatest = Boolean(opts.directMode && gi === 0);
     const primaryId = parts[parts.length - 1]!.id;
     let body: string;
-    if (focused) {
+    if (isDirectLatest) {
+      const cap = 20_000;
+      body =
+        merged.length > cap
+          ? `${merged.slice(0, 12_000)}\n\n…[中間省略 ${merged.length - 19_500} 字]…\n\n${merged.slice(-7_500)}`
+          : merged;
+    } else if (focused) {
       body =
         merged.length > L.reportSeriesInjectMaxChars
           ? `${merged.slice(0, L.reportSeriesInjectMaxChars)}\n…[截斷]`

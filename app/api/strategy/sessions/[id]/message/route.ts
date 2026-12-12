@@ -398,8 +398,9 @@ async function buildContextBlock(
     const fresh = await mh().listSessionReports(authUserId, session.id, 10);
     const { bodies, injectedReports } = buildReportInjection(fresh, {
       lastHostTurnAt: ledger.lastHostTurn?.at ?? 0,
-      focusIds: [],
+      focusIds: readReportFocus(session.meta),
       packageSince,
+      directMode: isDirectMode,
     });
     const anchorOrEmpty =
       renderLedgerAnchor(ledger) ||
@@ -441,6 +442,7 @@ async function buildContextBlock(
     lastHostTurnAt: ledger.lastHostTurn?.at ?? 0,
     focusIds: readReportFocus(session.meta),
     packageSince,
+    directMode: isDirectMode,
   });
   const runBodies = budgetJoin(
     runs.map(
@@ -1507,9 +1509,10 @@ async function continueAfterPlatformReportFocus(opts: {
   const model = findModel(leadModelId) || findModel(lead.modelId) || findModel("gemini-4-neon-low");
   if (!model) return null;
 
-  const focusNote = reportIds.length ? reportIds.join("、") : "指名報告";
-  const content =
-    `[平台] 已依 reportFocus 注入報告正文（${focusNote}）。請依正文完成驗收判定；若通過且有下一項，直接給可執行交付命令與 instructions，禁止再寫「平台調閱／不新增 Cursor」。`;
+  const focusNote = reportIds.length ? reportIds.join("、") : "";
+  const content = focusNote
+    ? `[平台] 已依 reportFocus 注入報告正文（${focusNote}）。請依正文直接推進下一步並輸出可執行的 instructions（若已全部完成無需執行工具，再直接總結並維持 instructions: []）。`
+    : `[平台] 你剛才回覆了下一步動作但漏附 instructions 工具陣列，本機因此無法執行。請立刻在 JSON 的 instructions 輸出本輪要執行的工具 JSON 陣列（若確實已全部完成無需執行工具，請直接向使用者總結成果並維持 instructions: []）。`;
   const startedAt = Date.now();
   const turnId = `turn_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const userMsg = await addSessionMessage({
@@ -1844,10 +1847,18 @@ async function finalizeTurn(input: {
     });
   }
 
+  const isDirectPersist = input.session.meta?.runnerExecutor === "direct";
+  const directForgotInstructions =
+    isDirectPersist &&
+    allowedInstructions.length === 0 &&
+    (mergedReportFocus.length > 0 ||
+      (!input.fromWeb &&
+        /(?:我先|這輪|接著|立即|現在就|馬上)(?:確認|讀取|取回|補取|檢查|跑|實跑|執行|寫|整理|對照|修正)/.test(reply) &&
+        !/(?:已完成|已結案|已交付|最終結論|請告訴我|你要|請問|？|\?)/.test(reply)));
+
   const platformReportContinuation =
     !input.skipPlatformReportContinuation &&
-    filteredPlatformReadOnly &&
-    mergedReportFocus.length > 0;
+    ((filteredPlatformReadOnly && mergedReportFocus.length > 0) || directForgotInstructions);
 
   const steps = Array.isArray(parsedPack.parsed.steps)
     ? parsedPack.parsed.steps
