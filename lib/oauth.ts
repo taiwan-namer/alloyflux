@@ -55,8 +55,8 @@ export const CHATGPT_OAUTH = {
   codexBaseUrl: process.env.CHATGPT_SUB_BASE_URL ?? "https://chatgpt.com/backend-api",
   redirectUri: "http://localhost:1455/auth/callback",
   deviceVerifyUrl: "https://auth.openai.com/codex/device",
-  // client_version 影響 /codex/models 目錄；≥0.159 才會露出 gpt-6.1-sol / terra
-  userAgent: "codex_cli_rs/0.159.0",
+  // client_version 影響 /codex/models 目錄；≥0.177 才會露出 gpt-6.3-astra（≥0.159 露出 6.1）
+  userAgent: "codex_cli_rs/0.177.3",
 };
 
 // === 3. xAI Grok / SuperGrok（Grok CLI 公開 OAuth client，RFC 8628 裝置碼）===
