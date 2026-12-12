@@ -2943,7 +2943,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                   disabled={paused || busy || detail.session.status === "closed"}
                   onClick={() => {
                     void (async () => {
-                      await onPatchSessionMeta?.({ autopilot: true }).catch(() => {});
+                      await fetch(`/api/strategy/sessions/${encodeURIComponent(sessionId)}`, {
+                        method: "PATCH",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ autopilot: true }),
+                      }).catch(() => {});
                       await sendStream("繼續");
                     })();
                   }}
