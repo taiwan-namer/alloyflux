@@ -758,6 +758,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [roadmapOpenSeq, setRoadmapOpenSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mobileToolbarOpen, setMobileToolbarOpen] = useState(false);
   const [runnerStatus, setRunnerStatus] = useState<LocalRunnerStatus | null>(null);
   const [runnerDir, setRunnerDir] = useState(detail.session.runnerTargetDir ?? "");
   const [runnerExecutor, setRunnerExecutor] = useState<RunnerExecutorId>(
@@ -2615,6 +2616,28 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
       <div className={`strategy-room-body${drawerOpen ? " drawer-open" : ""}`}>
         <div className="strategy-room-main">
+          <button
+            type="button"
+            className="strategy-mobile-controls-toggle"
+            aria-expanded={mobileToolbarOpen}
+            onClick={() => setMobileToolbarOpen((v) => !v)}
+          >
+            <span className="strategy-mobile-controls-summary">
+              {runnerStatus?.online ? "🟢" : "⚪"}{" "}
+              {runnerDir ? runnerDir.split(/[\\/]/).pop() : "本機"} ·{" "}
+              {activeTemplate?.name || "範本"} ·{" "}
+              {models.find(
+                (o) =>
+                  o.id ===
+                  (memberDraft.find((m) => m.role === "lead") ??
+                    (detail.session.models ?? []).find((m) => m.role === "lead"))?.modelId,
+              )?.label || "主導"}
+            </span>
+            <span className="strategy-mobile-controls-caret">
+              {mobileToolbarOpen ? "收合設定 ▴" : "展開設定 ▾"}
+            </span>
+          </button>
+          <div className={`strategy-mobile-controls${mobileToolbarOpen ? " is-open" : ""}`}>
           <LocalRunnerBar
             sessionId={detail.session.id}
             runnerStatus={runnerStatus}
@@ -2779,6 +2802,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
               setRoadmapOpenSeq((n) => n + 1);
             }}
           />
+          </div>
           <div className="strategy-room-msg-list" ref={roomScrollRef} onScroll={onScroll}>
             {/* spacer：短對話貼底；min-height:0 可收縮，桌面可上捲到第一則 */}
             <div className="strategy-room-msg-spacer" aria-hidden />

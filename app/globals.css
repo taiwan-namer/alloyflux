@@ -808,6 +808,14 @@ a {
   }
 }
 
+.strategy-mobile-controls-toggle {
+  display: none;
+}
+
+.strategy-mobile-controls {
+  display: contents;
+}
+
 @media (max-width: 768px) {
   /* 手機 .app 只有 1 欄；勿再放 grid-column:2（會長出隱式欄、整頁捲動「碰巧能看頂部」） */
   .app.view-strategy .strategy-room-view,
@@ -818,6 +826,95 @@ a {
 
   .strategy-room-menu-btn {
     display: inline-flex;
+  }
+
+  /* 手機頂部工具列精簡成不遮擋對話區的緊湊高度 */
+  .strategy-room-topbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .strategy-room-topbar-left {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+
+  .strategy-room-topic {
+    display: none;
+  }
+
+  .strategy-room-topbar-right {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 5px;
+    padding-bottom: 1px;
+  }
+
+  .strategy-room-topbar-right::-webkit-scrollbar {
+    display: none;
+  }
+
+  .strategy-room-topbar-right > * {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  /* 手機預設收合本機連線／範本／路線圖列，點 1 行膠囊即可展開 */
+  .strategy-mobile-controls-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    flex-shrink: 0;
+    padding: 6px 10px;
+    background: #0d0e11;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .strategy-mobile-controls-summary {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: rgba(255, 255, 255, 0.78);
+  }
+
+  .strategy-mobile-controls-caret {
+    flex-shrink: 0;
+    color: #93c5fd;
+    font-weight: 600;
+  }
+
+  .strategy-mobile-controls {
+    display: none;
+  }
+
+  .strategy-mobile-controls.is-open {
+    display: block;
+    flex-shrink: 0;
+    max-height: 46vh;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  }
+
+  .strategy-room-composer {
+    padding: 8px 10px 10px;
+  }
+
+  .strategy-room-composer textarea {
+    min-height: 44px;
+    max-height: 120px;
   }
 
   .strategy-room-body.drawer-open {
