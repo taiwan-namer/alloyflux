@@ -763,7 +763,8 @@ async function markDoneAndReport(item, executor, cwd, result, failNote = "") {
     `【${executor} 本機自動執行回報｜${path.basename(cwd)}｜exit=${result.code}】`,
     bodyText,
   ].join("\n");
-  const retryDelays = [3_000, 6_000, 10_000, 15_000];
+  // 網路瞬斷（例如半夜路由器重撥）最多退避重試約 4 分鐘，避免 34 秒就放棄回報
+  const retryDelays = [3_000, 6_000, 10_000, 15_000, 30_000, 60_000, 60_000, 60_000];
   for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
       const msgAc = new AbortController();
