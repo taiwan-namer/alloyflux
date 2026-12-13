@@ -58,6 +58,22 @@ import { GptArtifactFallback, GptArtifactView } from "@/components/gpt-artifact"
 import { isGptSourceCardsEnabled } from "@/lib/gpt-source-card-contract";
 import { presentGptSourceCardsForMessage } from "@/lib/gpt-source-card-present";
 import { GptSourceCardsPanel } from "@/components/gpt-source-cards";
+import { createClientGptLatency, type ClientGptLatency } from "@/lib/gpt-latency";
+import { AutoChatModeControl } from "@/components/auto-chat-mode-control";
+import { AUTO_CHAT_UI_AVAILABLE } from "@/lib/auto-chat-ui-config";
+import {
+  AUTO_CHAT_CONVERSATION_TAG,
+  SERVICE_TIER_LABELS,
+  buildAutoChatRequestBody,
+  type ChatRoutingUiMode,
+} from "@/lib/auto-chat-entry-client";
+import type { ServiceTier } from "@/lib/auto-chat-policy";
+import {
+  consumeGptChatStream,
+  createGptFrameTypewriter,
+  newGptStreamState,
+  resolveGptStreamTerminal,
+} from "@/lib/gpt-stream-client";
 
 type Effort = "low" | "medium" | "high";
 type Brand = "gpt" | "claude" | "gemini" | "grok";
@@ -453,6 +469,8 @@ interface Message {
   /** 由 ⚡ Auto 派發 */
   autoRouted?: boolean;
   autoLane?: "light" | "main";
+  /** 智慧聊天送出時的服務檔位（不是模型推理強度） */
+  autoChatTier?: ServiceTier;
   /** 實際思考檔（深度思考後可能是 medium） */
   effort?: Effort | null;
   deepThink?: boolean;
@@ -1554,6 +1572,9 @@ export default function ChatPage() {
   /** GPT（chatgpt）集中深度選單；非 GPT 不使用 */
   const [gptDepth, setGptDepth] = useState<GptDepth>("low");
   const [webSearchMode, setWebSearchMode] = useState<"auto" | "force" | "off">("auto");
+  /** 智慧聊天模式／服務檔位：與直選模型、GPT 深度分開保存，切換不互相覆寫 */
+  const [chatMode, setChatMode] = useState<ChatRoutingUiMode>("direct");
+  const [autoTier, setAutoTier] = useState<ServiceTier>("low");
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -1641,6 +1662,13 @@ export default function ChatPage() {
   const [mintedCode, setMintedCode] = useState<string | null>(null);
   const [mintMsg, setMintMsg] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  /** GPT 分段計時：等待 React commit 的 trace（非 GPT／關閉時恆為空） */
+  const latencyTracesRef = useRef<Set<ClientGptLatency>>(new Set());
+  useLayoutEffect(() => {
+    for (const trace of latencyTracesRef.current) {
+      if (trace.onCommit()) latencyTracesRef.current.delete(trace);
+    }
+  });
   /** 連點對話／會議室時只讓最後一次請求寫入 UI，避免舊回應覆蓋 */
   const openConvAbortRef = useRef<AbortController | null>(null);
   const openConvReqRef = useRef(0);
@@ -2315,6 +2343,7 @@ export default function ChatPage() {
   const gptSerialized = isGptFamily && baseEffort && isGptSupportedDepth(baseEffort)
     ? serializeGptDepth(baseEffort)
     : null;
+  const autoMode = AUTO_CHAT_UI_AVAILABLE && chatMode === "auto";
 
   useEffect(() => {
     setDeepThink(false);
@@ -2332,6 +2361,7 @@ export default function ChatPage() {
   }, [familyId, familyOptions]);
 
   function applyModelSelection(fullId: string) {
+    if (fullId === AUTO_CHAT_CONVERSATION_TAG) return;
     setFamilyId(splitModelId(fullId).familyId);
   }
 
@@ -3646,10 +3676,10 @@ export default function ChatPage() {
     /** Auto：強制改派 L3 主力重答 */
     forceMain?: boolean;
   }) {
-    if (busy || !currentModel?.available) return;
+    if (busy || (!autoMode && !currentModel?.available)) return;
     // 組字中勿送出，避免注音半成品（如「ㄎ」）變成對話訊息
     if (!opts?.regenerate && imeComposingRef.current) return;
-    if (currentLocked) {
+    if (!autoMode && currentLocked) {
       flashComposerHint("此為高階模型，請先登入並開通雲端工作台服務費方案，或改選各家免費入門模型");
       if (authUser) setAccountOpen(true);
       else setAuthModalOpen(true);
@@ -3674,6 +3704,13 @@ export default function ChatPage() {
     const content = buildOutgoingContent(boxText, files);
     if (!content && imgs.length === 0) return;
 
+    const useGptStream = !autoMode && isGptFamily;
+    const conversationTag = autoMode ? AUTO_CHAT_CONVERSATION_TAG : modelId;
+    const latency = createClientGptLatency(useGptStream);
+    latency.submit();
+    if (latency.active) latencyTracesRef.current.add(latency);
+    let latencyError = false;
+
     // 先掛 AbortController，避免 busy 後立刻按停止卻還抓不到 controller
     const controller = new AbortController();
     abortRef.current = controller;
@@ -3688,7 +3725,7 @@ export default function ChatPage() {
     const startedConvId = activeId;
 
     // Cursor 式：一送出就置頂（先於清空輸入／busy，立刻看得到）
-    if (startedConvId) bumpConversationToTop(startedConvId, { model: modelId });
+    if (startedConvId) bumpConversationToTop(startedConvId, { model: conversationTag });
 
     stopVoiceInput();
 
@@ -3719,10 +3756,14 @@ export default function ChatPage() {
         role: "assistant",
         content: "",
         createdAt: now + 1,
-        model: isAuto ? null : modelId,
-        autoRouted: isAuto,
-        deepThink: gptSerialized ? gptSerialized.deepThink : showDeepThink && deepThink,
-        effort: gptSerialized ? gptSerialized.effort : showDeepThink && deepThink ? "medium" : baseEffort,
+        ...(autoMode
+          ? { model: null, autoRouted: false, autoChatTier: autoTier, deepThink: false, effort: null }
+          : {
+              model: isAuto ? null : modelId,
+              autoRouted: isAuto,
+              deepThink: gptSerialized ? gptSerialized.deepThink : showDeepThink && deepThink,
+              effort: gptSerialized ? gptSerialized.effort : showDeepThink && deepThink ? "medium" : baseEffort,
+            }),
         effortConfirmed: false,
         notices: [],
       },
@@ -3731,33 +3772,50 @@ export default function ChatPage() {
     const patch = (fn: (m: Message) => Message) =>
       setMessages((prev) => prev.map((m) => (m.id === assistantId ? fn(m) : m)));
 
-    const contentTw = createBrandTypewriter(brand, (chunk) => {
+    const onContentChunk = (chunk: string) => {
       patch((m) => ({ ...m, content: m.content + chunk }));
-    });
-    const thinkingTw = createBrandTypewriter(brand, (chunk) => {
+      latency.onAnswerTextFlushed(chunk);
+    };
+    const onThinkingChunk = (chunk: string) => {
       patch((m) => ({ ...m, thinking: (m.thinking ?? "") + chunk }));
-    });
+    };
+    const contentTw = useGptStream
+      ? createGptFrameTypewriter(onContentChunk)
+      : createBrandTypewriter(brand, onContentChunk);
+    const thinkingTw = useGptStream
+      ? createGptFrameTypewriter(onThinkingChunk)
+      : createBrandTypewriter(brand, onThinkingChunk);
 
     let streamOk = false;
     let hadAssistantText = false;
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          conversationId: activeId,
-          model: modelId,
-          content: content || "（見附圖）",
-          images: imgs.map((img) => ({ mimeType: img.mimeType, data: img.data })),
-          deepThink: gptSerialized ? gptSerialized.deepThink : showDeepThink && deepThink,
-          effort: gptSerialized ? gptSerialized.effort : undefined,
-          webSearchMode,
-          autoForce: isAuto && opts?.forceMain ? "main" : undefined,
-          strategyWorkspaceId: authUser && attachedWorkspaceId ? attachedWorkspaceId : undefined,
-        }),
+        headers: { "content-type": "application/json", ...latency.requestHeaders() },
+        body: JSON.stringify(
+          autoMode
+            ? buildAutoChatRequestBody({
+                conversationId: activeId,
+                content: content || "（見附圖）",
+                images: imgs,
+                serviceTier: autoTier,
+              })
+            : {
+                conversationId: activeId,
+                model: modelId,
+                content: content || "（見附圖）",
+                images: imgs.map((img) => ({ mimeType: img.mimeType, data: img.data })),
+                deepThink: gptSerialized ? gptSerialized.deepThink : showDeepThink && deepThink,
+                effort: gptSerialized ? gptSerialized.effort : undefined,
+                webSearchMode,
+                autoForce: isAuto && opts?.forceMain ? "main" : undefined,
+                strategyWorkspaceId: authUser && attachedWorkspaceId ? attachedWorkspaceId : undefined,
+              },
+        ),
         signal: controller.signal,
       });
       if (!res.ok) {
+        latencyError = true;
         const { error, code } = await res.json();
         patch((m) => ({ ...m, error }));
         if (res.status === 402) {
@@ -3771,18 +3829,7 @@ export default function ChatPage() {
         return;
       }
       const reader = res.body!.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nl: number;
-        while ((nl = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
-          if (!line.trim()) continue;
-          const ev = JSON.parse(line);
+      const applyStreamEvent = (ev: ReturnType<typeof JSON.parse>) => {
           if (ev.type === "conversation") {
             setActiveId(ev.conversationId);
             // 新開／既有：伺服器確認問話入庫後再置頂一次（並提早刷列表）
@@ -3790,7 +3837,7 @@ export default function ChatPage() {
               typeof ev.title === "string" && ev.title.trim()
                 ? ev.title.trim().slice(0, 80)
                 : displayContent.replace(/\s+/g, " ").trim().slice(0, 30) || "新對話";
-            bumpConversationToTop(ev.conversationId, { title: titleGuess, model: modelId });
+            bumpConversationToTop(ev.conversationId, { title: titleGuess, model: conversationTag });
             void refreshConversations();
           }
           if (ev.type === "auto_route")
@@ -3803,11 +3850,6 @@ export default function ChatPage() {
             }));
           if (ev.type === "stage" && typeof ev.label === "string") {
             patch((m) => ({ ...m, stageLabel: ev.label }));
-          }
-          if (ev.type === "thinking") thinkingTw.push(ev.text);
-          if (ev.type === "text") {
-            hadAssistantText = true;
-            contentTw.push(ev.text);
           }
           if (ev.type === "done") {
             if (ev.freeQuota) setFreeQuota(ev.freeQuota as FreeQuota);
@@ -3836,21 +3878,68 @@ export default function ChatPage() {
               quotaAfterPct: ev.usage?.quotaRemainingAfterPct,
             }));
           }
-          if (ev.type === "error") patch((m) => ({ ...m, error: ev.message }));
+          if (ev.type === "error") {
+            latencyError = true;
+            patch((m) => ({ ...m, error: ev.message }));
+          }
+      };
+      if (useGptStream) {
+        const gptState = newGptStreamState();
+        try {
+          await consumeGptChatStream({
+            reader,
+            signal: controller.signal,
+            latency,
+            contentTw,
+            thinkingTw,
+            state: gptState,
+            onEvent: applyStreamEvent,
+          });
+        } finally {
+          hadAssistantText = gptState.hadAssistantText;
+          streamOk = gptState.streamOk;
         }
-      }
-      streamOk = !controller.signal.aborted;
-      if (streamOk) {
-        await thinkingTw.drain();
-        await contentTw.drain();
       } else {
-        thinkingTw.flush();
-        contentTw.flush();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            latency.streamEnd();
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          let nl: number;
+          while ((nl = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, nl);
+            buffer = buffer.slice(nl + 1);
+            if (!line.trim()) continue;
+            const ev = JSON.parse(line);
+            latency.observeStreamEvent(ev);
+            applyStreamEvent(ev);
+            if (ev.type === "thinking") thinkingTw.push(ev.text);
+            if (ev.type === "text") {
+              hadAssistantText = true;
+              contentTw.push(ev.text);
+            }
+          }
+        }
+        streamOk = !controller.signal.aborted;
+        if (streamOk) {
+          await thinkingTw.drain();
+          await contentTw.drain();
+        } else {
+          thinkingTw.flush();
+          contentTw.flush();
+        }
       }
     } catch (e) {
       thinkingTw.flush();
       contentTw.flush();
-      if (!controller.signal.aborted) patch((m) => ({ ...m, error: e instanceof Error ? e.message : String(e) }));
+      if (!controller.signal.aborted) {
+        latencyError = true;
+        patch((m) => ({ ...m, error: e instanceof Error ? e.message : String(e) }));
+      }
     } finally {
       if (!streamOk) {
         thinkingTw.flush();
@@ -3898,6 +3987,7 @@ export default function ChatPage() {
           }));
         }
       }
+      latency.finish(resolveGptStreamTerminal({ aborted, streamOk, error: latencyError }));
       setBusy(false);
       void refreshConversations().finally(() => {
         pinnedConvTopRef.current = null;
@@ -4551,7 +4641,9 @@ export default function ChatPage() {
                       </button>
                     )}
                     <span className="muted">
-                      {m.autoRouted
+                      {m.autoChatTier
+                        ? `智慧聊天（${SERVICE_TIER_LABELS[m.autoChatTier]}）${m.model ? `・由 ${footerModelLabel(m.model, models, { effort: null, effortConfirmed: false })} 回答` : ""}`
+                        : m.autoRouted
                         ? `⚡ Auto（由 ${footerModelLabel(m.model, models, { effort: m.effort, deepThink: m.deepThink, autoRouted: true, effortConfirmed: m.effortConfirmed })} 回答）`
                         : footerModelLabel(m.model, models, { effort: m.effort, deepThink: m.deepThink, effortConfirmed: m.effortConfirmed })}
                       {m.chargedPoints != null
@@ -4826,6 +4918,15 @@ export default function ChatPage() {
                   <path d="M14 3v5h5" />
                 </svg>
               </button>
+              <AutoChatModeControl
+                available={AUTO_CHAT_UI_AVAILABLE}
+                mode={chatMode}
+                tier={autoTier}
+                disabled={busy}
+                onModeChange={setChatMode}
+                onTierChange={setAutoTier}
+              />
+              {!autoMode && (
               <select
                 className="composer-model-select"
                 value={familyId}
@@ -4875,7 +4976,8 @@ export default function ChatPage() {
                   </optgroup>
                 ))}
               </select>
-              {showGptDepth && (
+              )}
+              {!autoMode && showGptDepth && (
                 <select
                   className="composer-model-select"
                   value={gptMenuDepths.includes(gptDepth) ? gptDepth : gptMenuDepths[0]}
@@ -4894,7 +4996,7 @@ export default function ChatPage() {
                   ))}
                 </select>
               )}
-              {showDeepThink && (
+              {!autoMode && showDeepThink && (
                 <label
                   className="deep-think-toggle"
                   title="適合複雜推理與除錯，回應較慢，單次上限 45 額度"
@@ -4909,6 +5011,7 @@ export default function ChatPage() {
                   <span className="deep-think-warn">中檔 · 上限45</span>
                 </label>
               )}
+              {!autoMode && (
               <select
                 className="composer-model-select composer-ws-select"
                 value={webSearchMode}
@@ -4924,6 +5027,7 @@ export default function ChatPage() {
                 <option value="force">🌐 強制聯網</option>
                 <option value="off">🌐 關閉聯網</option>
               </select>
+              )}
               {authUser && strategyWorkspaces.length > 0 && (
                 <select
                   className="composer-model-select composer-ws-select"
@@ -5002,10 +5106,11 @@ export default function ChatPage() {
             if (strategyDetail?.session.id) void openStrategySession(strategyDetail.session.id, { force: true });
           }}
           onStreamCommitted={async (sid) => {
-            // #9：不再整房重載；只背景刷側欄；記憶體＋sessionStorage 一併失效，避免手機重開吃到舊窗
+            // #9：不再整房重載；只背景刷側欄與路線圖；記憶體＋sessionStorage 一併失效，避免手機重開吃到舊窗
             strategyCacheRef.current.delete(sid);
             deleteStrategyOpenSession(sid);
             void refreshStrategySessions();
+            refreshStrategyLedger(sid);
           }}
           onRefreshWallet={() => {
             void refreshWallet();
