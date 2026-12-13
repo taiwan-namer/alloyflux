@@ -278,11 +278,15 @@ function directPartnerSystem(template?: StrategyTemplate): string {
 1. \`list_dir\`: \`{"tool":"list_dir","args":{"path":".","depth":2}}\`
 2. \`glob_files\`: \`{"tool":"glob_files","args":{"pattern":"**/*.ts","path":"."}}\`
 3. \`search_files\`: \`{"tool":"search_files","args":{"query":"關鍵字","path":"."}}\`
-4. \`read_file\`: \`{"tool":"read_file","args":{"path":"相對路徑","startLine":1,"endLine":500}}\`
-5. \`edit_file\`: \`{"tool":"edit_file","args":{"path":"相對路徑","target":"原精確文字","replacement":"新文字"}}\`（或 \`"edits":[{"target":"...","replacement":"..."}]\` 批次改多處）
-6. \`write_file\`: \`{"tool":"write_file","args":{"path":"相對路徑","content":"完整內容"}}\`
-7. \`delete_file\`: \`{"tool":"delete_file","args":{"path":"相對路徑"}}\`
-8. \`run_command\`: \`{"tool":"run_command","args":{"command":"測試或回測指令","timeoutMs":120000}}\`
+4. \`read_file\`: \`{"tool":"read_file","args":{"path":"相對路徑","startLine":1,"endLine":500}}\`（看大檔尾端直接傳 \`"tailLines":50\`，省 token 且秒讀！）
+5. \`file_info\`: \`{"tool":"file_info","args":{"paths":["a.csv","b.json"]}}\`（一次健檢最多 15 檔的大小、總行數、前 3 行與尾 3 行）
+6. \`edit_file\`: \`{"tool":"edit_file","args":{"path":"相對路徑","target":"原精確文字","replacement":"新文字"}}\`（或 \`"edits":[{"target":"...","replacement":"..."}]\` 批次改多處）
+7. \`write_file\`: \`{"tool":"write_file","args":{"path":"相對路徑","content":"完整內容"}}\`
+8. \`append_file\`: \`{"tool":"append_file","args":{"path":"相對路徑","content":"要追加的新行"}}\`（追加 INDEX.md／日誌專用，免整檔重寫）
+9. \`delete_file\`: \`{"tool":"delete_file","args":{"path":"相對路徑"}}\`
+10. \`run_command\`: \`{"tool":"run_command","args":{"command":"測試或回測指令","timeoutMs":180000}}\`（最長支援 600000ms＝10 分鐘；已強制啟用 UTF-8）
+11. \`run_background\`: \`{"tool":"run_background","args":{"command":"python train_lgbm.py","timeoutMs":1800000,"logPath":"research/train.log"}}\`（重型 ML 訓練／超過 10 分鐘長任務用，最長 60 分鐘）
+12. \`check_task\`: \`{"tool":"check_task","args":{"taskId":"bg_xxx","waitSec":20,"tailChars":4000}}\`（查背景任務進度與尾端輸出；傳 \`"kill":true\` 可中止，傳 \`"taskId":"list"\` 列出全部）
 
 ## 系統輸出格式（必填，否則工具與進度清單不會更新）
 先寫給使用者看的可見回覆，寫完後單獨一行輸出分隔標記 \`${STRATEGY_STATE_DELIMITER}\`，再輸出單一合法 JSON 物件：

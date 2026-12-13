@@ -1054,31 +1054,45 @@ function resolveScopedPath(cwd, relPath) {
   return resolved;
 }
 
-function runShellInCwd(command, cwd, timeoutMs = 30_000) {
+const SHELL_ENV = {
+  ...process.env,
+  PYTHONUTF8: "1",
+  PYTHONIOENCODING: "utf-8",
+  PYTHONDONTWRITEBYTECODE: "1",
+};
+
+const bgTasks = new Map();
+
+function killChildTree(child) {
+  const isWin = process.platform === "win32";
+  try {
+    if (isWin && child?.pid) {
+      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+    } else if (child) {
+      child.kill("SIGKILL");
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function runShellInCwd(command, cwd, timeoutMs = 60_000) {
   return new Promise((resolve) => {
     const isWin = process.platform === "win32";
     const file = isWin ? "powershell.exe" : "sh";
     const args = isWin ? ["-NoProfile", "-Command", command] : ["-c", command];
     const child = spawn(file, args, {
       cwd,
-      env: process.env,
+      env: SHELL_ENV,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 60_000, 3_000), 300_000);
+    const clampedTimeout = Math.min(Math.max(Number(timeoutMs) || 60_000, 3_000), 600_000);
     let out = "";
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        if (isWin && child.pid) {
-          spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-        } else {
-          child.kill("SIGKILL");
-        }
-      } catch {
-        /* ignore */
-      }
+      killChildTree(child);
     }, clampedTimeout);
     const push = (chunk) => {
       out += chunk.toString("utf8");
@@ -1249,19 +1263,35 @@ async function execBuiltinTool(tool, args, cwd) {
     const filePath = resolveScopedPath(cwd, a.path);
     const rel = path.relative(cwd, filePath).replace(/\\/g, "/");
     const st = await stat(filePath);
+    const tailLines = Math.min(Math.max(Number(a.tailLines) || 0, 0), 500);
     if (st.size > 4 * 1024 * 1024) {
       const fh = await open(filePath, "r");
       try {
+        if (tailLines > 0) {
+          const readLen = Math.min(st.size, 65_536);
+          const buf = Buffer.alloc(readLen);
+          const { bytesRead } = await fh.read(buf, 0, readLen, Math.max(0, st.size - readLen));
+          const tailArr = buf.subarray(0, bytesRead).toString("utf8").split(/\r?\n/).slice(-tailLines);
+          return `檔案：${rel}（大型檔 ${(st.size / 1024 / 1024).toFixed(2)} MB，顯示尾端 ${tailArr.length} 行）\n${tailArr.join("\n").slice(-12_000)}`;
+        }
         const buf = Buffer.alloc(32_768);
         const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
         const preview = buf.subarray(0, bytesRead).toString("utf8");
-        return `檔案：${rel}（檔案過大：${(st.size / 1024 / 1024).toFixed(2)} MB，僅顯示前 32KB 預覽；請改用 run_command 以 Python/腳本統計，避免記憶體溢位）\n${preview.slice(0, 16_000)}`;
+        return `檔案：${rel}（檔案過大：${(st.size / 1024 / 1024).toFixed(2)} MB，僅顯示前 32KB 預覽；可傳 tailLines 看尾端或改用 Python 統計）\n${preview.slice(0, 12_000)}`;
       } finally {
         await fh.close();
       }
     }
     const raw = await readFile(filePath, "utf8");
     const lines = raw.split(/\r?\n/);
+    if (tailLines > 0) {
+      const start = Math.max(1, lines.length - tailLines + 1);
+      const slice = lines
+        .slice(start - 1)
+        .map((ln, idx) => `${start + idx}: ${ln}`)
+        .join("\n");
+      return `檔案：${rel}（共 ${lines.length} 行，顯示尾端 ${start}-${lines.length}）\n${slice.slice(-12_000)}`;
+    }
     const start = Math.max(1, Number(a.startLine) || 1);
     const end = Math.min(lines.length, Number(a.endLine) || start + 499);
     const slice = lines
@@ -1269,6 +1299,46 @@ async function execBuiltinTool(tool, args, cwd) {
       .map((ln, idx) => `${start + idx}: ${ln}`)
       .join("\n");
     return `檔案：${rel}（共 ${lines.length} 行，顯示 ${start}-${end}）\n${slice.slice(0, 12_000)}`;
+  }
+  if (tool === "file_info") {
+    const rawList = Array.isArray(a.paths) ? a.paths : a.path ? [a.path] : [];
+    const targets = rawList.slice(0, 15).map((p) => String(p || "").trim()).filter(Boolean);
+    if (!targets.length) throw new Error("paths 不可為空");
+    const summaries = [];
+    for (const tp of targets) {
+      try {
+        const fp = resolveScopedPath(cwd, tp);
+        const rel = path.relative(cwd, fp).replace(/\\/g, "/");
+        const st = await stat(fp);
+        const kb = (st.size / 1024).toFixed(1);
+        if (st.size > 4 * 1024 * 1024) {
+          summaries.push(`- ${rel}｜${kb} KB（大檔，略過行數統計）`);
+          continue;
+        }
+        const raw = await readFile(fp, "utf8");
+        const lines = raw.split(/\r?\n/);
+        const head = lines.slice(0, 3).map((l, i) => `  ${i + 1}: ${l.slice(0, 160)}`);
+        const tail =
+          lines.length > 6
+            ? ["  …", ...lines.slice(-3).map((l, i) => `  ${lines.length - 2 + i}: ${l.slice(0, 160)}`)]
+            : lines.slice(3).map((l, i) => `  ${i + 4}: ${l.slice(0, 160)}`);
+        summaries.push(`- ${rel}｜${kb} KB｜${lines.length} 行\n${[...head, ...tail].join("\n")}`);
+      } catch (e) {
+        summaries.push(`- ${tp}｜ERROR: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return summaries.join("\n");
+  }
+  if (tool === "append_file") {
+    const filePath = resolveScopedPath(cwd, a.path);
+    if (existsSync(filePath)) {
+      const st = await lstat(filePath);
+      if (st.isSymbolicLink()) throw new Error("拒絕寫入符號連結");
+    }
+    await mkdir(path.dirname(filePath), { recursive: true });
+    const content = String(a.content ?? "");
+    await appendFile(filePath, content, "utf8");
+    return `已追加至 ${path.relative(cwd, filePath).replace(/\\/g, "/")}（+${Buffer.byteLength(content, "utf8")} bytes）`;
   }
   if (tool === "write_file") {
     const filePath = resolveScopedPath(cwd, a.path);
@@ -1315,7 +1385,7 @@ async function execBuiltinTool(tool, args, cwd) {
   if (tool === "run_command") {
     const command = String(a.command ?? "").trim();
     if (!command) throw new Error("command 不可為空");
-    const timeoutMs = Math.min(Math.max(Number(a.timeoutMs) || 60_000, 3_000), 180_000);
+    const timeoutMs = Math.min(Math.max(Number(a.timeoutMs) || 60_000, 3_000), 600_000);
     const res = await runShellInCwd(command, cwd, timeoutMs);
     const rawOut = res.out || "(無輸出)";
     const clippedOut =
@@ -1323,6 +1393,107 @@ async function execBuiltinTool(tool, args, cwd) {
         ? `${rawOut.slice(0, 3_000)}\n\n…（中間省略 ${rawOut.length - 7_500} 字）…\n\n${rawOut.slice(-4_500)}`
         : rawOut;
     return `exit=${res.code}\n${clippedOut}`;
+  }
+  if (tool === "run_background") {
+    const command = String(a.command ?? "").trim();
+    if (!command) throw new Error("command 不可為空");
+    const timeoutMs = Math.min(Math.max(Number(a.timeoutMs) || 1_800_000, 10_000), 3_600_000);
+    const logPath = a.logPath ? resolveScopedPath(cwd, a.logPath) : null;
+    if (logPath) await mkdir(path.dirname(logPath), { recursive: true });
+    const taskId = `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const isWin = process.platform === "win32";
+    const file = isWin ? "powershell.exe" : "sh";
+    const args = isWin ? ["-NoProfile", "-Command", command] : ["-c", command];
+    const child = spawn(file, args, {
+      cwd,
+      env: SHELL_ENV,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const rec = {
+      id: taskId,
+      command: command.slice(0, 160),
+      cwd,
+      startedAt: Date.now(),
+      finishedAt: null,
+      status: "running",
+      exitCode: null,
+      out: "",
+      child,
+      donePromise: null,
+    };
+    const timer = setTimeout(() => {
+      if (rec.status === "running") {
+        rec.status = "timeout";
+        rec.exitCode = 124;
+        rec.out += `\n[background timeout after ${Math.round(timeoutMs / 1000)}s]`;
+        killChildTree(child);
+      }
+    }, timeoutMs);
+    const push = (chunk) => {
+      const s = chunk.toString("utf8");
+      rec.out += s;
+      if (rec.out.length > 24_000) rec.out = rec.out.slice(-24_000);
+      if (logPath) void appendFile(logPath, s, "utf8").catch(() => {});
+    };
+    child.stdout?.on("data", push);
+    child.stderr?.on("data", push);
+    rec.donePromise = new Promise((resolve) => {
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        rec.finishedAt = Date.now();
+        if (rec.status === "running") {
+          rec.exitCode = code ?? 1;
+          rec.status = code === 0 ? "done" : "error";
+        }
+        resolve();
+      });
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        rec.finishedAt = Date.now();
+        rec.status = "error";
+        rec.exitCode = 1;
+        rec.out += `\n${err.message}`;
+        resolve();
+      });
+    });
+    bgTasks.set(taskId, rec);
+    if (bgTasks.size > 20) {
+      for (const [k, v] of bgTasks) {
+        if (v.status !== "running") {
+          bgTasks.delete(k);
+          if (bgTasks.size <= 20) break;
+        }
+      }
+    }
+    return `已啟動背景任務 ${taskId}（最長 ${Math.round(timeoutMs / 60000)} 分鐘）｜指令：${rec.command}${logPath ? `｜日誌：${path.relative(cwd, logPath).replace(/\\/g, "/")}` : ""}\n後續可用 {"tool":"check_task","args":{"taskId":"${taskId}","waitSec":20}} 查詢進度與輸出。`;
+  }
+  if (tool === "check_task") {
+    const taskId = String(a.taskId || "list").trim();
+    if (!taskId || taskId === "list") {
+      if (!bgTasks.size) return "(目前無背景任務)";
+      return [...bgTasks.values()]
+        .map((r) => {
+          const sec = Math.round(((r.finishedAt || Date.now()) - r.startedAt) / 1000);
+          return `- ${r.id}｜${r.status}｜exit=${r.exitCode ?? "-"}｜${sec}s｜${r.command}`;
+        })
+        .join("\n");
+    }
+    const rec = bgTasks.get(taskId);
+    if (!rec) throw new Error(`找不到背景任務：${taskId}`);
+    if (a.kill && rec.status === "running") {
+      rec.status = "killed";
+      rec.exitCode = 137;
+      killChildTree(rec.child);
+      await sleep(300);
+    } else if (rec.status === "running" && Number(a.waitSec) > 0) {
+      const waitMs = Math.min(Number(a.waitSec) * 1000, 30_000);
+      await Promise.race([rec.donePromise, sleep(waitMs)]);
+    }
+    const sec = Math.round(((rec.finishedAt || Date.now()) - rec.startedAt) / 1000);
+    const tailChars = Math.min(Math.max(Number(a.tailChars) || 4000, 500), 12_000);
+    const tailOut = rec.out ? rec.out.slice(-tailChars) : "(尚無輸出)";
+    return `任務 ${rec.id}｜狀態=${rec.status}｜exit=${rec.exitCode ?? "-"}｜耗時=${sec}s\n${tailOut}`;
   }
   throw new Error(`未知工具：${tool}`);
 }
@@ -1448,14 +1619,20 @@ async function runDirectToolInstruction(text, cwd) {
       out: `【主導直改（純手腳）】無法解析工具 JSON。請主導 AI 在 instructions 輸出標準 JSON，例如 {"tool":"read_file","args":{"path":"package.json"}}。\n原始內容：${String(text || "").slice(0, 300)}`,
     };
   }
-  const isReadOnly = (t) => t === "list_dir" || t === "glob_files" || t === "search_files" || t === "read_file";
-  const readOnly = calls.filter((c) => isReadOnly(c.tool));
-  const sequential = calls.filter((c) => !isReadOnly(c.tool));
+  const isReadOnly = (c) =>
+    c.tool === "list_dir" ||
+    c.tool === "glob_files" ||
+    c.tool === "search_files" ||
+    c.tool === "read_file" ||
+    c.tool === "file_info" ||
+    (c.tool === "check_task" && !c.args?.kill && !Number(c.args?.waitSec));
+  const readOnly = calls.filter(isReadOnly);
+  const sequential = calls.filter((c) => !isReadOnly(c));
   const results = [];
   let hasError = false;
 
   const execOne = async (c) => {
-    const preview = c.args?.path || c.args?.query || c.args?.command || "";
+    const preview = c.args?.path || c.args?.query || c.args?.command || c.args?.taskId || "";
     log(`[direct] ${c.tool}${preview ? ` ${String(preview).slice(0, 80)}` : ""}`);
     try {
       const out = await execBuiltinTool(c.tool, c.args, cwd);
@@ -1473,8 +1650,20 @@ async function runDirectToolInstruction(text, cwd) {
     const par = await Promise.all(readOnly.map(execOne));
     results.push(...par);
   }
+  let seqFailed = false;
   for (const c of sequential) {
-    results.push(await execOne(c));
+    if (seqFailed && c.tool === "run_command" && !c.args?.continueOnError) {
+      results.push({
+        tool: c.tool,
+        ok: false,
+        exitCode: 1,
+        out: "SKIPPED（前一步工具失敗，已止損跳過後續 run_command；若需強制執行可傳 continueOnError:true）",
+      });
+      continue;
+    }
+    const r = await execOne(c);
+    results.push(r);
+    if (!r.ok) seqFailed = true;
   }
 
   const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2);
