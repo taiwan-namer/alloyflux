@@ -219,7 +219,13 @@ function readArg(name) {
 
 const BASE = (readArg("url") || process.env.ALLOYFLUX_URL || "https://www.alloyflux.com").replace(/\/$/, "");
 const KEY = (readArg("key") || process.env.ALLOYFLUX_API_KEY || "").trim();
-const WAIT_MS = Math.min(Math.max(Number(process.env.DISPATCH_WAIT_MS || 25_000) || 25_000, 1_000), 55_000);
+// 預設改短輪詢（waitMs=0，每 3 秒查一次），避免長輪詢 24h 佔住 Vercel Fluid Compute 記憶體計費；
+// 若搬回本機/VPS 想零延遲長輪詢，可設 DISPATCH_WAIT_MS=25000
+const WAIT_MS = Math.min(Math.max(Number(process.env.DISPATCH_WAIT_MS || 0) || 0, 0), 55_000);
+const POLL_INTERVAL_MS = Math.min(
+  Math.max(Number(process.env.DISPATCH_POLL_MS || 3_000) || 3_000, 1_000),
+  30_000,
+);
 const OPEN_IDE = process.argv.includes("--open-ide") || process.env.ALLOYFLUX_OPEN_IDE === "1";
 function defaultRoots() {
   const cwd = path.resolve(process.cwd());
@@ -544,7 +550,7 @@ const RUNNER_SINCE = Date.now() - 120_000;
 async function waitOnce() {
   const url = `${BASE}/api/strategy/dispatch?status=dispatched&waitMs=${WAIT_MS}&limit=50&latest=1&since=${RUNNER_SINCE}`;
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), WAIT_MS + 15_000);
+  const timer = setTimeout(() => ac.abort(), Math.max(WAIT_MS, 5_000) + 15_000);
   try {
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${KEY}`, Accept: "application/json" },
@@ -1775,7 +1781,7 @@ async function main() {
     void pulse(false).catch((e) => {
       log(`heartbeat failed: ${e instanceof Error ? e.message : String(e)}`);
     });
-  }, 5_000);
+  }, 15_000);
 
   let shuttingDown = false;
   const gracefulOffline = async (sig) => {
@@ -1810,7 +1816,10 @@ async function main() {
     try {
       const items = await waitOnce();
       backoff = 1_000;
-      if (!items.length) continue;
+      if (!items.length) {
+        if (WAIT_MS === 0) await sleep(POLL_INTERVAL_MS);
+        continue;
+      }
       const fresh = items.filter((it) => it.id && !seenIds.has(it.id));
       if (!fresh.length) {
         await sleep(4_000);
