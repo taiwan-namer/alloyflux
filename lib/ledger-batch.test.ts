@@ -69,10 +69,10 @@ describe("ledger-batch atomic roadmap write", () => {
     assert.equal(r.ledger.items.find((i) => i.id === "P4")?.status, "in_progress");
   });
 
-  it("2. 21 個 ops → batch_over_limit，帳本路線圖狀態深比較不變", () => {
+  it("2. 121 個 ops → batch_over_limit，帳本路線圖狀態深比較不變", () => {
     const before = seededWithItems();
     const snap = roadmapSnap(before);
-    const ops = Array.from({ length: 21 }, (_, i) => ({
+    const ops = Array.from({ length: 121 }, (_, i) => ({
       op: "add",
       id: `X${i}`,
       title: `項 ${i}`,

@@ -84,7 +84,7 @@ export const LEDGER_LIMITS = {
   conclusionMaxChars: 600,
   briefFieldMaxChars: 300,
   briefListMax: 8,
-  opsPerTurnMax: 50,
+  opsPerTurnMax: 120,
   packageFieldMaxChars: 400,
   packageListMax: 8,
   logMax: 12,

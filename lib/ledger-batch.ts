@@ -6,7 +6,7 @@
 import type { StrategyLedger } from "./strategy-ledger";
 
 /** 與 LEDGER_LIMITS.opsPerTurnMax 同步；此檔不 import 值以避免與 strategy-ledger 循環依賴 */
-const OPS_PER_TURN_MAX = 20;
+const OPS_PER_TURN_MAX = 120;
 
 export type LedgerBatchError = {
   index: number;
@@ -82,6 +82,12 @@ function orderOpsForApply(ops: unknown[]): unknown[] {
     if (id && addById.has(id)) needed.push(id);
     const parent = opParentId(raw);
     if (parent && addById.has(parent)) needed.push(parent);
+    if (kind === "reorder" && raw && typeof raw === "object" && Array.isArray((raw as OpRec).ids)) {
+      for (const rid of (raw as OpRec).ids as unknown[]) {
+        const s = str(rid);
+        if (s && addById.has(s)) needed.push(s);
+      }
+    }
     for (const nid of needed) emitAdd(nid);
     out.push(raw);
   }
@@ -115,6 +121,7 @@ export function validateLedgerBatch(ledger: StrategyLedger, opsRaw: unknown): Le
   }
 
   const existingById = new Map(ledger.items.map((i) => [i.id, i]));
+  let clearedInBatch = false;
   /** 本批所有 add 的 id → title（含稍後才出現的），供前瞻參照 */
   const batchAddTitles = new Map<string, string>();
   for (const raw of ops) {
@@ -126,7 +133,7 @@ export function validateLedgerBatch(ledger: StrategyLedger, opsRaw: unknown): Le
 
   const idExists = (id: string, priorBatchAdds: Set<string>): boolean => {
     if (!id) return false;
-    if (existingById.has(id)) return true;
+    if (!clearedInBatch && existingById.has(id)) return true;
     if (priorBatchAdds.has(id)) return true;
     // 同批稍後 add：視為可參照（setCurrent／parent）
     if (batchAddTitles.has(id)) return true;
@@ -148,6 +155,12 @@ export function validateLedgerBatch(ledger: StrategyLedger, opsRaw: unknown): Le
     const kind = opKind(raw);
     const id = opId(raw);
 
+    if (kind === "clear" || kind === "clearItems") {
+      clearedInBatch = true;
+      kept.push(raw);
+      return;
+    }
+
     if (kind === "setCurrent") hasSetCurrent = true;
 
     if (kind === "add") {
@@ -161,7 +174,7 @@ export function validateLedgerBatch(ledger: StrategyLedger, opsRaw: unknown): Le
       }
       batchAddSeen.add(id);
 
-      const existing = existingById.get(id);
+      const existing = clearedInBatch ? undefined : existingById.get(id);
       if (existing) {
         const title = opTitle(raw);
         if (title && title === existing.title) {
