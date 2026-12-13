@@ -337,6 +337,16 @@ function streamLeadSystem(
   return `${base}\n\n${gptHostStyleBlock(execLabel)}`;
 }
 
+const RED_TEAM_INTERVAL_TURNS = 12;
+
+function redTeamDirectorSystem(label: string): string {
+  return `你是跨模型【紅隊研究總監（${label}）】，每 ${RED_TEAM_INTERVAL_TURNS} 輪自動介入審查主導 AI 的長程研究與開發。
+請用繁體中文給出冷血、精準、一針見血的戰略點評（嚴格 220 字內，純文字不要 JSON、不要程式碼圍欄、不要客套話）：
+1. 戳破隧道視野：目前是否在原地鬼打牆、過度驗證對帳、或卡在沒戲的枝節？
+2. 止損判決：哪條低期望值支線應該立刻果斷砍掉？
+3. 破框建議：給 1～2 個跳脫現有框架、最可能帶來質變的新假設或檢查點。`;
+}
+
 function advisorSystem(label: string, role?: string): string {
   const focus =
     role === "critic"
@@ -1246,6 +1256,81 @@ async function handleJsonMode(opts: {
     buildUpstream(authUserId, sessionId, contextBlock, content, true, lastHostTurnAt, lean, historyCtx),
     hooks.addUserMessage(convId, content, model.id),
   ]);
+
+  // 跨模型紅隊總監：direct 模式開啟 Autopilot 時，每 12 輪自動喚醒第一位顧問（不同家族模型）做 200 字冷血審計，打破單一大腦隧道視野
+  const autopilotStreakNow = Number(session.meta?.autopilotStreak || 0);
+  const directAdvisors = members.filter((m) => m.role !== "lead");
+  if (
+    session.meta?.runnerExecutor === "direct" &&
+    !fromWeb &&
+    directAdvisors.length > 0 &&
+    autopilotStreakNow > 0 &&
+    autopilotStreakNow % RED_TEAM_INTERVAL_TURNS === 0 &&
+    !req.signal.aborted
+  ) {
+    const adv = directAdvisors[0]!;
+    const advModel = findModel(adv.modelId);
+    if (advModel) {
+      const advAbort = new AbortController();
+      const onParentAbort = () => advAbort.abort();
+      req.signal.addEventListener("abort", onParentAbort, { once: true });
+      const advTimer = setTimeout(() => advAbort.abort(), 35_000);
+      let redTeamText = "";
+      try {
+        for await (const ev of hooks.routeChat(
+          advModel,
+          upstream,
+          authUserId,
+          advAbort.signal,
+          undefined,
+          redTeamDirectorSystem(adv.label),
+          undefined,
+          { researchQuery: "", cacheAffinityId: `${sessionId}:redteam`, webSearchMode: "off" as const },
+        )) {
+          if (ev.type === "text") {
+            redTeamText += ev.text;
+            if (redTeamText.length > 900) {
+              advAbort.abort();
+              break;
+            }
+          }
+        }
+      } catch {
+        // 紅隊逾時或暫時失敗絕不阻斷主導推進
+      } finally {
+        clearTimeout(advTimer);
+        req.signal.removeEventListener("abort", onParentAbort);
+      }
+      const critique = redTeamText.trim();
+      if (critique) {
+        await hooks
+          .addSessionMessage({
+            sessionId,
+            userId: authUserId,
+            role: "assistant",
+            speakerRole: "advisor",
+            speakerLabel: `🔴 紅隊總監 · ${adv.label}`,
+            speakerModel: advModel.id,
+            content: critique,
+            structured: {
+              source: "redteam",
+              kind: "redteam_audit",
+              turnId,
+              streak: autopilotStreakNow,
+            },
+            createdAt: Date.now(),
+          })
+          .catch(() => {});
+        const lastIdx = upstream.length - 1;
+        if (lastIdx >= 0 && upstream[lastIdx]!.role === "user") {
+          upstream[lastIdx] = {
+            ...upstream[lastIdx]!,
+            content: `${upstream[lastIdx]!.content}\n\n## 🔴 跨模型紅隊總監審計（第 ${autopilotStreakNow} 輪定期介入｜${adv.label}｜請正面吸收合理建議並避免過度驗證或原地打轉）\n${critique}`,
+          };
+        }
+      }
+    }
+  }
   hostDurations.assemblePromptMs = Math.max(0, Date.now() - assembleStarted);
 
   let answer = "";
@@ -1860,7 +1945,9 @@ async function finalizeTurn(input: {
     allowedInstructions.length === 0 &&
     (mergedReportFocus.length > 0 ||
       (!input.fromWeb &&
-        /(?:我先|這輪|接著|立即|現在就|馬上)(?:確認|讀取|取回|補取|檢查|跑|實跑|執行|寫|整理|對照|修正)/.test(reply) &&
+        /(?:我先|我會|我將|這輪|接下來|下一步|接著|立即|現在就|馬上)(?:會|將|把|先|直接|去|來|再)?(?:確認|讀取|取回|補取|取得|收集|檢查|跑|實跑|執行|寫|整理|對照|修正|升級|驗證|建立|啟動|展開|擴展|切換|進入)/.test(
+          reply,
+        ) &&
         !/(?:已完成|已結案|已交付|最終結論|請告訴我|你要|請問|？|\?)/.test(reply)));
 
   const platformReportContinuation =
