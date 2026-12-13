@@ -917,6 +917,31 @@ a {
     max-height: 120px;
   }
 
+  /* 手機版「已工作」壓成精簡單行，步驟預設收合、展開限高可捲動；隱藏重複的「本機尚有已派送」長橫幅 */
+  .strategy-work-banner {
+    padding: 5px 10px !important;
+    margin: 0 8px 4px !important;
+    gap: 4px !important;
+    font-size: 12px;
+  }
+
+  .strategy-work-banner .strategy-local-running-text {
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .strategy-work-checklist {
+    max-height: 22vh;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .strategy-dispatch-wait-banner {
+    display: none !important;
+  }
+
   .strategy-room-body.drawer-open {
     grid-template-columns: 1fr;
   }

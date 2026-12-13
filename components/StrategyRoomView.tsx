@@ -769,6 +769,11 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
   const [workElapsedSec, setWorkElapsedSec] = useState(0);
   const [lastWorkedSec, setLastWorkedSec] = useState(0);
   const [stepsCollapsed, setStepsCollapsed] = useState(false);
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.innerWidth <= 768) {
+      setStepsCollapsed(true);
+    }
+  }, []);
   const workStartedAtRef = useRef<number | null>(null);
   const [runnerSaving, setRunnerSaving] = useState(false);
   useEffect(() => {
@@ -3020,7 +3025,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
 
           {isActivelyWorking || lastWorkedSec > 0 || latestChecklistSteps.length > 0 ? (
             <div
-              className="strategy-local-running-banner"
+              className="strategy-local-running-banner strategy-work-banner"
               role="status"
               aria-live="polite"
               style={{
@@ -3068,7 +3073,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
               </div>
 
               {latestChecklistSteps.length > 0 && !stepsCollapsed ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 5, paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+                <div className="strategy-work-checklist" style={{ display: "flex", flexDirection: "column", gap: 5, paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
                   {latestChecklistSteps.map((st, idx) => {
                     const icon =
                       st.status === "done"
@@ -3128,7 +3133,7 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
           ) : null}
 
           {dispatchedCount > 0 && runnerStatus?.online && !streaming ? (
-            <div className="strategy-local-running-banner" role="status" aria-live="polite">
+            <div className="strategy-local-running-banner strategy-dispatch-wait-banner" role="status" aria-live="polite">
               <span className="strategy-live-dot" aria-hidden />
               <span className="strategy-local-running-text">
                 ⚡ <strong>{executorLabel}</strong>
