@@ -1225,7 +1225,7 @@ function safeJson<T>(raw: unknown, fallback: T): T {
   }
 }
 
-export type SessionMemberRole = "lead" | "critic" | "engineer" | "custom";
+export type SessionMemberRole = "lead" | "critic" | "engineer" | "verifier" | "custom";
 
 export type SessionMember = {
   modelId: string;
@@ -1233,7 +1233,7 @@ export type SessionMember = {
   label: string;
 };
 
-const MEMBER_ROLES: SessionMemberRole[] = ["lead", "critic", "engineer", "custom"];
+const MEMBER_ROLES: SessionMemberRole[] = ["lead", "critic", "engineer", "verifier", "custom"];
 
 export function parseSessionModels(raw: unknown): SessionMember[] | null {
   if (raw == null || raw === "") return null;

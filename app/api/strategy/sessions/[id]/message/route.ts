@@ -347,6 +347,14 @@ function redTeamDirectorSystem(label: string): string {
 3. 破框建議：給 1～2 個跳脫現有框架、最可能帶來質變的新假設或檢查點。`;
 }
 
+function independentVerifierSystem(label: string): string {
+  return `你是【獨立交叉驗收官（${label}）】，處於完全零歷史記憶的乾淨沙盒，專門獨立踢館與核對主導 AI 的階段結論。
+請用繁體中文嚴格審查剛才主導宣稱完成／達標的成果（嚴格 220 字內，純文字不要 JSON、不要程式碼圍欄）：
+1. 找漏洞：有沒有前視偏差（偷看未來 K 線／未結算標籤）、資料洩漏、未扣真實成本滑點／資金費率、或只靠少數極端樣本撐起的假績效？
+2. 查證據：主導宣稱的結論是否真的有本輪實際程式輸出佐證，還是口頭推論？
+3. 給判決：開頭明確寫「✅ 獨立驗收通過」或「❌ 獨立驗收退回（列出 1 個最致命漏洞與獨立重算要求）」。`;
+}
+
 function advisorSystem(label: string, role?: string): string {
   const focus =
     role === "critic"
@@ -1257,18 +1265,18 @@ async function handleJsonMode(opts: {
     hooks.addUserMessage(convId, content, model.id),
   ]);
 
-  // 跨模型紅隊總監：direct 模式開啟 Autopilot 時，每 12 輪自動喚醒第一位顧問（不同家族模型）做 200 字冷血審計，打破單一大腦隧道視野
+  // 跨模型紅隊總監：direct 模式開啟 Autopilot 時，每 12 輪自動喚醒紅隊總監（優先 role=critic，排除 verifier）做 200 字冷血審計，打破單一大腦隧道視野
   const autopilotStreakNow = Number(session.meta?.autopilotStreak || 0);
-  const directAdvisors = members.filter((m) => m.role !== "lead");
+  const redTeamCandidates = members.filter((m) => m.role !== "lead" && m.role !== "verifier");
   if (
     session.meta?.runnerExecutor === "direct" &&
     !fromWeb &&
-    directAdvisors.length > 0 &&
+    redTeamCandidates.length > 0 &&
     autopilotStreakNow > 0 &&
     autopilotStreakNow % RED_TEAM_INTERVAL_TURNS === 0 &&
     !req.signal.aborted
   ) {
-    const adv = directAdvisors[0]!;
+    const adv = redTeamCandidates.find((m) => m.role === "critic") ?? redTeamCandidates[0]!;
     const advModel = findModel(adv.modelId);
     if (advModel) {
       const advAbort = new AbortController();
@@ -1577,6 +1585,90 @@ async function handleJsonMode(opts: {
   }
 
   await opts.onCloseoutSuccess?.(structured);
+
+  // 獨立交叉驗收官（Verifier）：零歷史乾淨沙盒；僅在 direct 模式有里程碑結案（complete）或宣稱過關達標時自動上場獨立踢館
+  const verifierMember = members.find((m) => m.role === "verifier");
+  const ledgerEventsArr = Array.isArray(structured?.ledgerEvents) ? structured.ledgerEvents : [];
+  const completedMilestone = ledgerEventsArr.some((ev) => /完成項目|結案|complete/i.test(String(ev)));
+  const claimedPass = /(?:通過全部|已達標|候選資格|凍結版本|實盤候選|驗收通過)/.test(
+    String(structured?.reply || ""),
+  );
+  if (
+    session.meta?.runnerExecutor === "direct" &&
+    !fromWeb &&
+    verifierMember &&
+    (completedMilestone || claimedPass) &&
+    !req.signal.aborted &&
+    !stalledWithoutJson
+  ) {
+    const verModel = findModel(verifierMember.modelId);
+    if (verModel) {
+      const verAbort = new AbortController();
+      const onParentAbort = () => verAbort.abort();
+      req.signal.addEventListener("abort", onParentAbort, { once: true });
+      const verTimer = setTimeout(() => verAbort.abort(), 35_000);
+      let verText = "";
+      try {
+        const cleanSandboxMsg: ChatMessage[] = [
+          {
+            role: "user",
+            content: [
+              `## 本輪本機實際執行輸出（原始證據）`,
+              content.slice(0, 6_000),
+              `\n## 主導 AI 宣稱的結論`,
+              String(structured?.reply || "").slice(0, 2_000),
+              ledgerEventsArr.length ? `\n## 路線圖異動：${ledgerEventsArr.slice(0, 6).join("；")}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+          },
+        ];
+        for await (const ev of hooks.routeChat(
+          verModel,
+          cleanSandboxMsg,
+          authUserId,
+          verAbort.signal,
+          undefined,
+          independentVerifierSystem(verifierMember.label),
+          undefined,
+          { researchQuery: "", cacheAffinityId: `${sessionId}:verifier`, webSearchMode: "off" as const },
+        )) {
+          if (ev.type === "text") {
+            verText += ev.text;
+            if (verText.length > 900) {
+              verAbort.abort();
+              break;
+            }
+          }
+        }
+      } catch {
+        // 獨立驗收官逾時或失敗不阻斷主流程
+      } finally {
+        clearTimeout(verTimer);
+        req.signal.removeEventListener("abort", onParentAbort);
+      }
+      const verdict = verText.trim();
+      if (verdict) {
+        await hooks
+          .addSessionMessage({
+            sessionId,
+            userId: authUserId,
+            role: "assistant",
+            speakerRole: "advisor",
+            speakerLabel: `🛡️ 獨立驗收官 · ${verifierMember.label}`,
+            speakerModel: verModel.id,
+            content: verdict,
+            structured: {
+              source: "verifier",
+              kind: "verifier_audit",
+              turnId,
+            },
+            createdAt: Date.now(),
+          })
+          .catch(() => {});
+      }
+    }
+  }
 
   const updated = await hooks.getStrategySession(authUserId, sessionId);
   return Response.json({ session: updated, assistant: structured, dossier: structured.nextDossier, limits: L });

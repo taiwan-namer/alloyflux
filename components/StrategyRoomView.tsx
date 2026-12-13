@@ -2169,11 +2169,17 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
       const modelId = fam
         ? resolveFamilyModelId(fam, "low")
         : models.find((m) => m.available)?.id || "gemini-4-neon-low";
-      const label =
-        fam?.familyLabel.replace(/（.*?）\s*$/, "").trim() ||
-        models.find((m) => m.id === modelId)?.label?.split("·")[0]?.trim() ||
-        "顧問";
-      return ensureOneLead([...prev, { modelId, role: "custom", label }]);
+      const nextRole: StrategyMemberRole =
+        prev.length === 1 ? "critic" : prev.length === 2 ? "verifier" : "custom";
+      const defaultRoleLabel =
+        nextRole === "critic"
+          ? "紅隊總監"
+          : nextRole === "verifier"
+            ? "獨立驗收官"
+            : fam?.familyLabel.replace(/（.*?）\s*$/, "").trim() ||
+              models.find((m) => m.id === modelId)?.label?.split("·")[0]?.trim() ||
+              "顧問";
+      return ensureOneLead([...prev, { modelId, role: nextRole, label: defaultRoleLabel }]);
     });
   }
 
@@ -2595,9 +2601,29 @@ export default function StrategyRoomView(props: StrategyRoomViewProps) {
                     setMemberDraft((prev) => prev.map((row, j) => (j === i ? { ...row, label: e.target.value } : row)))
                   }
                 />
-                <span className={`strategy-role-badge is-${m.role}`}>
-                  {MEMBER_ROLE_LABEL[m.role as StrategyMemberRole] ?? m.role}
-                </span>
+                {m.role === "lead" ? (
+                  <span className={`strategy-role-badge is-${m.role}`}>
+                    {MEMBER_ROLE_LABEL[m.role as StrategyMemberRole] ?? m.role}
+                  </span>
+                ) : (
+                  <select
+                    className={`strategy-role-badge is-${m.role}`}
+                    value={m.role}
+                    disabled={metaSaving || streaming}
+                    title="選擇成員職責（紅隊總監每 12 輪介入審計；獨立驗收官在結案／達標時用空白記憶獨立踢館）"
+                    onChange={(e) => {
+                      const nextRole = e.target.value as StrategyMemberRole;
+                      setMemberDraft((prev) =>
+                        prev.map((row, j) => (j === i ? { ...row, role: nextRole } : row)),
+                      );
+                    }}
+                  >
+                    <option value="critic">紅隊總監</option>
+                    <option value="verifier">獨立驗收官</option>
+                    <option value="engineer">工程</option>
+                    <option value="custom">顧問</option>
+                  </select>
+                )}
                 <button type="button" className="ghost" disabled={metaSaving || streaming || m.role === "lead"} onClick={() => setAsLead(i)}>
                   設為主導
                 </button>

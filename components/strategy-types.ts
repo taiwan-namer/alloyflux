@@ -2,7 +2,7 @@ export type PauseState = "none" | "pausing" | "paused";
 export type PauseAction = "graceful_pause" | "force_pause" | "resume";
 export type ViewMode = "chat" | "strategy" | "split";
 
-export type StrategyMemberRole = "lead" | "critic" | "engineer" | "custom";
+export type StrategyMemberRole = "lead" | "critic" | "engineer" | "verifier" | "custom";
 
 export type StrategyMemberConfig = {
   modelId: string;
@@ -305,8 +305,9 @@ export const PAUSE_STATE_LABEL: Record<PauseState, string> = {
 
 export const MEMBER_ROLE_LABEL: Record<StrategyMemberRole, string> = {
   lead: "主導",
-  critic: "審查",
+  critic: "紅隊總監",
   engineer: "工程",
+  verifier: "獨立驗收官",
   custom: "顧問",
 };
 
