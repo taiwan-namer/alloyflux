@@ -78,13 +78,13 @@ export type StrategyLedger = {
 };
 
 export const LEDGER_LIMITS = {
-  maxItems: 40,
+  maxItems: 100,
   titleMaxChars: 120,
   noteMaxChars: 300,
   conclusionMaxChars: 600,
   briefFieldMaxChars: 300,
   briefListMax: 8,
-  opsPerTurnMax: 20,
+  opsPerTurnMax: 50,
   packageFieldMaxChars: 400,
   packageListMax: 8,
   logMax: 12,
