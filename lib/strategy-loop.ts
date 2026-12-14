@@ -3061,6 +3061,38 @@ export function leadStreamWatchdog(opts: {
   return "continue";
 }
 
+/**
+ * 紅隊總監／獨立驗收官與主導同一套雙段輸出：可見正文 + 分隔線 + JSON。
+ * JSON 一閉合（jsonReady）就停上游，不等尾巴；其餘為備援。
+ */
+
+/** 整段（正文＋JSON）字數硬上限；正文本身提示詞限 220 字 */
+export const SHORT_AUDIT_MAX_CHARS = 900;
+
+/** 已有可見文字後，上游沉默這麼久就收尾（短審計很短，不需要像主導等 12 秒） */
+export const SHORT_AUDIT_STALL_MS = 4_000;
+
+export type ShortAuditStop = "continue" | "json" | "cap" | "idle";
+
+/** 回傳是否該停上游。JSON 已齊優先；沒有任何可見文字不算 idle */
+export function shortAuditStop(opts: {
+  /** 分隔線後的 JSON 已可被 extractJsonObject 解析 */
+  jsonReady: boolean;
+  /** 目前已累積的原始總字數 */
+  totalChars: number;
+  /** 目前已可見的正文 */
+  visible: string;
+  now: number;
+  lastEventAt: number;
+  maxChars?: number;
+  stallMs?: number;
+}): ShortAuditStop {
+  if (opts.jsonReady) return "json";
+  if (opts.totalChars > (opts.maxChars ?? SHORT_AUDIT_MAX_CHARS)) return "cap";
+  if (opts.visible.trim() && opts.now - opts.lastEventAt >= (opts.stallMs ?? SHORT_AUDIT_STALL_MS)) return "idle";
+  return "continue";
+}
+
 let turnLockColumnsReady: Promise<void> | null = null;
 
 /** prepareTables 已確認 turn_lock 存在（若缺欄則於建表時同步補齊），免再搶 ALTER 鎖 */

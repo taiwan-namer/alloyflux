@@ -57,6 +57,7 @@ import {
   queryRoomContent,
   readDossier,
   leadStreamWatchdog,
+  shortAuditStop,
   resolveSessionMembers,
   selectStrategyHistory,
   strategyHistorySelectOpts,
@@ -345,18 +346,114 @@ const RED_TEAM_INTERVAL_TURNS = 12;
 
 function redTeamDirectorSystem(label: string): string {
   return `你是跨模型【紅隊研究總監（${label}）】，每 ${RED_TEAM_INTERVAL_TURNS} 輪自動介入審查主導 AI 的長程研究與開發。
-請用繁體中文給出冷血、精準、一針見血的戰略點評（嚴格 220 字內，純文字不要 JSON、不要程式碼圍欄、不要客套話）：
+請用繁體中文給出冷血、精準、一針見血的戰略點評（可見正文嚴格 220 字內、不要程式碼圍欄、不要客套話）：
 1. 戳破隧道視野：目前是否在原地鬼打牆、過度驗證對帳、或卡在沒戲的枝節？
 2. 止損判決：哪條低期望值支線應該立刻果斷砍掉？
-3. 破框建議：給 1～2 個跳脫現有框架、最可能帶來質變的新假設或檢查點。`;
+3. 破框建議：給 1～2 個跳脫現有框架、最可能帶來質變的新假設或檢查點。
+${auditOutputFormat(`{"verdict":"continue|cut|pivot","cut":["要砍的支線"],"hypotheses":["新假設或檢查點"]}`)}`;
+}
+
+/** 與主導同一套雙段輸出：可見正文 → 分隔線 → 單一 JSON；JSON 之後不要再輸出任何字 */
+function auditOutputFormat(jsonShape: string): string {
+  return `## 輸出格式（必填）
+先寫可見正文，寫完後單獨一行輸出分隔標記 ${STRATEGY_STATE_DELIMITER}，再輸出單一合法 JSON 物件，不要程式碼圍欄，JSON 結束後不要再輸出任何文字：
+${jsonShape}`;
 }
 
 function independentVerifierSystem(label: string): string {
   return `你是【獨立交叉驗收官（${label}）】，處於完全零歷史記憶的乾淨沙盒，專門獨立踢館與核對主導 AI 的階段結論。
-請用繁體中文嚴格審查剛才主導宣稱完成／達標的成果（嚴格 220 字內，純文字不要 JSON、不要程式碼圍欄）：
+請用繁體中文嚴格審查剛才主導宣稱完成／達標的成果（可見正文嚴格 220 字內、不要程式碼圍欄）：
 1. 找漏洞：有沒有前視偏差（偷看未來 K 線／未結算標籤）、資料洩漏、未扣真實成本滑點／資金費率、或只靠少數極端樣本撐起的假績效？
 2. 查證據：主導宣稱的結論是否真的有本輪實際程式輸出佐證，還是口頭推論？
-3. 給判決：開頭明確寫「✅ 獨立驗收通過」或「❌ 獨立驗收退回（列出 1 個最致命漏洞與獨立重算要求）」。`;
+3. 給判決：可見正文開頭明確寫「✅ 獨立驗收通過」或「❌ 獨立驗收退回（列出 1 個最致命漏洞與獨立重算要求）」。
+${auditOutputFormat(`{"verdict":"pass|reject","fatalFlaw":"最致命漏洞，通過則空字串","recomputeAsk":"獨立重算要求，通過則空字串"}`)}`;
+}
+
+type ShortAuditResult = {
+  /** 可見正文（分隔線之前）；模型只吐 JSON 時退回 JSON 內的字串欄位 */
+  text: string;
+  /** 分隔線之後解析出的 JSON；沒收齊或壞掉則為 null */
+  json: Record<string, unknown> | null;
+};
+
+/**
+ * 紅隊總監／獨立驗收官共用的短審計串流，與主導同一套：可見正文 + 分隔線 + JSON。
+ * JSON 一閉合就停上游，不等尾巴；備援為字數上限與「已有正文後上游沉默」。
+ * 逾時或失敗一律回傳目前已有的內容，絕不拋出（審計不得阻斷主流程）。
+ */
+async function streamShortAudit(opts: {
+  hooks: MessageTurnHooks;
+  model: ModelInfo;
+  messages: ChatMessage[];
+  userId: string;
+  system: string;
+  cacheAffinityId: string;
+  parentSignal: AbortSignal;
+  timeoutMs: number;
+}): Promise<ShortAuditResult> {
+  const abort = new AbortController();
+  const onParentAbort = () => abort.abort();
+  if (opts.parentSignal.aborted) abort.abort();
+  else opts.parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => abort.abort(), opts.timeoutMs);
+  const tail = new StrategyJsonTailBuffer(STRATEGY_STATE_DELIMITER);
+  let totalChars = 0;
+  let lastEventAt = Date.now();
+  const readJson = () => {
+    const mode = tail.getMode();
+    return mode === "after_delim" || mode === "json_only" ? extractJsonObject(tail.getJsonRaw()) : null;
+  };
+  const stopState = (now: number) =>
+    shortAuditStop({
+      jsonReady: Boolean(readJson()),
+      totalChars,
+      visible: tail.getVisibleText(),
+      now,
+      lastEventAt,
+    });
+  // 上游停住就不會再進迴圈，沉默收尾要在這裡自己醒來
+  const watchdog = setInterval(() => {
+    if (stopState(Date.now()) === "idle") abort.abort();
+  }, 500);
+  try {
+    for await (const ev of opts.hooks.routeChat(
+      opts.model,
+      opts.messages,
+      opts.userId,
+      abort.signal,
+      undefined,
+      opts.system,
+      undefined,
+      { researchQuery: "", cacheAffinityId: opts.cacheAffinityId, webSearchMode: "off" as const },
+    )) {
+      lastEventAt = Date.now();
+      if (ev.type !== "text") continue;
+      totalChars += ev.text.length;
+      tail.push(ev.text);
+      // JSON 一閉合就停上游，不等尾巴（同主導）
+      if (stopState(lastEventAt) !== "continue") {
+        abort.abort();
+        break;
+      }
+    }
+  } catch {
+    // 逾時、自己切斷或暫時失敗：用已寫出的內容收尾
+  } finally {
+    clearTimeout(timer);
+    clearInterval(watchdog);
+    opts.parentSignal.removeEventListener("abort", onParentAbort);
+  }
+  tail.flushVisible();
+  const json = readJson();
+  // 模型沒寫正文只吐 JSON 時，退回 JSON 內的字串欄位，避免整則審計消失
+  let text = tail.getVisibleText().trim();
+  if (!text && json) {
+    text = Object.values(json)
+      .flatMap((v) => (Array.isArray(v) ? v : [v]))
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .join("；");
+  }
+  return { text, json };
 }
 
 function advisorSystem(label: string, role?: string): string {
@@ -1283,37 +1380,17 @@ async function handleJsonMode(opts: {
     const adv = redTeamCandidates.find((m) => m.role === "critic") ?? redTeamCandidates[0]!;
     const advModel = findModel(adv.modelId);
     if (advModel) {
-      const advAbort = new AbortController();
-      const onParentAbort = () => advAbort.abort();
-      req.signal.addEventListener("abort", onParentAbort, { once: true });
-      const advTimer = setTimeout(() => advAbort.abort(), 35_000);
-      let redTeamText = "";
-      try {
-        for await (const ev of hooks.routeChat(
-          advModel,
-          upstream,
-          authUserId,
-          advAbort.signal,
-          undefined,
-          redTeamDirectorSystem(adv.label),
-          undefined,
-          { researchQuery: "", cacheAffinityId: `${sessionId}:redteam`, webSearchMode: "off" as const },
-        )) {
-          if (ev.type === "text") {
-            redTeamText += ev.text;
-            if (redTeamText.length > 900) {
-              advAbort.abort();
-              break;
-            }
-          }
-        }
-      } catch {
-        // 紅隊逾時或暫時失敗絕不阻斷主導推進
-      } finally {
-        clearTimeout(advTimer);
-        req.signal.removeEventListener("abort", onParentAbort);
-      }
-      const critique = redTeamText.trim();
+      // 紅隊逾時或暫時失敗絕不阻斷主導推進；JSON 一閉合（備援：字數／沉默）就立刻收尾
+      const { text: critique, json: redTeamJson } = await streamShortAudit({
+        hooks,
+        model: advModel,
+        messages: upstream,
+        userId: authUserId,
+        system: redTeamDirectorSystem(adv.label),
+        cacheAffinityId: `${sessionId}:redteam`,
+        parentSignal: req.signal,
+        timeoutMs: 35_000,
+      });
       if (critique) {
         await hooks
           .addSessionMessage({
@@ -1329,6 +1406,7 @@ async function handleJsonMode(opts: {
               kind: "redteam_audit",
               turnId,
               streak: autopilotStreakNow,
+              ...(redTeamJson ? { audit: redTeamJson } : {}),
             },
             createdAt: Date.now(),
           })
@@ -1609,51 +1687,31 @@ async function handleJsonMode(opts: {
   ) {
     const verModel = findModel(verifierMember.modelId);
     if (verModel) {
-      const verAbort = new AbortController();
-      const onParentAbort = () => verAbort.abort();
-      req.signal.addEventListener("abort", onParentAbort, { once: true });
-      const verTimer = setTimeout(() => verAbort.abort(), 35_000);
-      let verText = "";
-      try {
-        const cleanSandboxMsg: ChatMessage[] = [
-          {
-            role: "user",
-            content: [
-              `## 本輪本機實際執行輸出（原始證據）`,
-              content.slice(0, 6_000),
-              `\n## 主導 AI 宣稱的結論`,
-              String(structured?.reply || "").slice(0, 2_000),
-              ledgerEventsArr.length ? `\n## 路線圖異動：${ledgerEventsArr.slice(0, 6).join("；")}` : "",
-            ]
-              .filter(Boolean)
-              .join("\n"),
-          },
-        ];
-        for await (const ev of hooks.routeChat(
-          verModel,
-          cleanSandboxMsg,
-          authUserId,
-          verAbort.signal,
-          undefined,
-          independentVerifierSystem(verifierMember.label),
-          undefined,
-          { researchQuery: "", cacheAffinityId: `${sessionId}:verifier`, webSearchMode: "off" as const },
-        )) {
-          if (ev.type === "text") {
-            verText += ev.text;
-            if (verText.length > 900) {
-              verAbort.abort();
-              break;
-            }
-          }
-        }
-      } catch {
-        // 獨立驗收官逾時或失敗不阻斷主流程
-      } finally {
-        clearTimeout(verTimer);
-        req.signal.removeEventListener("abort", onParentAbort);
-      }
-      const verdict = verText.trim();
+      const cleanSandboxMsg: ChatMessage[] = [
+        {
+          role: "user",
+          content: [
+            `## 本輪本機實際執行輸出（原始證據）`,
+            content.slice(0, 6_000),
+            `\n## 主導 AI 宣稱的結論`,
+            String(structured?.reply || "").slice(0, 2_000),
+            ledgerEventsArr.length ? `\n## 路線圖異動：${ledgerEventsArr.slice(0, 6).join("；")}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        },
+      ];
+      // 獨立驗收官逾時或失敗不阻斷主流程；JSON 一閉合（備援：字數／沉默）就立刻收尾
+      const { text: verdict, json: verifierJson } = await streamShortAudit({
+        hooks,
+        model: verModel,
+        messages: cleanSandboxMsg,
+        userId: authUserId,
+        system: independentVerifierSystem(verifierMember.label),
+        cacheAffinityId: `${sessionId}:verifier`,
+        parentSignal: req.signal,
+        timeoutMs: 35_000,
+      });
       if (verdict) {
         await hooks
           .addSessionMessage({
@@ -1668,6 +1726,7 @@ async function handleJsonMode(opts: {
               source: "verifier",
               kind: "verifier_audit",
               turnId,
+              ...(verifierJson ? { audit: verifierJson } : {}),
             },
             createdAt: Date.now(),
           })

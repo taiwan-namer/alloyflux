@@ -14,8 +14,12 @@ import {
   shouldPersistPartialAssistant,
   shouldUpgradeTurnCompletion,
   leadStreamWatchdog,
+  shortAuditStop,
+  extractJsonObject,
   STRATEGY_LIMITS,
 } from "./strategy-loop";
+import { StrategyJsonTailBuffer } from "./strategy-stream";
+import { STRATEGY_STATE_DELIMITER } from "./strategy-templates";
 
 describe("pickRelevantSnippets", () => {
   const chunks = [
@@ -272,6 +276,54 @@ describe("主持串流停住時的收尾", () => {
       leadStreamWatchdog({ now: t0 + 270_001, startedAt: t0, lastEventAt: t0, inputReleased: false }),
       "deadline",
     );
+  });
+});
+
+describe("紅隊總監／獨立驗收官短審計收尾", () => {
+  const t0 = 1_000_000;
+  const base = { jsonReady: false, totalChars: 10, visible: "還在寫", now: t0, lastEventAt: t0 };
+
+  it("JSON 已齊就停，優先於字數與沉默", () => {
+    assert.equal(shortAuditStop({ ...base, jsonReady: true }), "json");
+    assert.equal(shortAuditStop({ ...base, jsonReady: true, totalChars: 5_000, now: t0 + 60_000 }), "json");
+  });
+
+  it("沒有 JSON 但總字數超過 900 就停", () => {
+    assert.equal(shortAuditStop({ ...base, totalChars: 901 }), "cap");
+    assert.equal(shortAuditStop({ ...base, totalChars: 900 }), "continue");
+  });
+
+  it("已有可見正文且上游沉默 4 秒才算 idle；沒正文不算", () => {
+    assert.equal(shortAuditStop({ ...base, now: t0 + 3_999 }), "continue");
+    assert.equal(shortAuditStop({ ...base, now: t0 + 4_000 }), "idle");
+    assert.equal(shortAuditStop({ ...base, visible: "  ", now: t0 + 60_000 }), "continue");
+  });
+
+  it("與主導同一套：逐塊餵入，JSON 閉合那一刻才 ready，正文乾淨不含分隔線與 JSON", () => {
+    const tail = new StrategyJsonTailBuffer(STRATEGY_STATE_DELIMITER);
+    const full =
+      `❌ 獨立驗收退回：疑似前視偏差。\n${STRATEGY_STATE_DELIMITER}\n` +
+      `{"verdict":"reject","fatalFlaw":"用了未結算標籤","recomputeAsk":"以 t+1 開盤重算"}`;
+    const ready = () => tail.getMode() === "after_delim" && Boolean(extractJsonObject(tail.getJsonRaw()));
+    let firstReadyAt = -1;
+    for (let i = 0; i < full.length; i += 7) {
+      tail.push(full.slice(i, i + 7));
+      if (firstReadyAt < 0 && ready()) firstReadyAt = Math.min(i + 7, full.length);
+    }
+    // 只有收完最後一個 `}` 才算 ready，之前（含半截 JSON）都不能提早停
+    assert.equal(firstReadyAt, full.length);
+    assert.equal(tail.getVisibleText(), "❌ 獨立驗收退回：疑似前視偏差。");
+    assert.equal(extractJsonObject(tail.getJsonRaw())?.verdict, "reject");
+    assert.equal(
+      shortAuditStop({ ...base, jsonReady: ready(), visible: tail.getVisibleText(), totalChars: full.length }),
+      "json",
+    );
+  });
+
+  it("半截 JSON 不會被誤判為已齊", () => {
+    const tail = new StrategyJsonTailBuffer(STRATEGY_STATE_DELIMITER);
+    tail.push(`正文\n${STRATEGY_STATE_DELIMITER}\n{"verdict":"pass","fatalFlaw":"`);
+    assert.equal(extractJsonObject(tail.getJsonRaw()), null);
   });
 });
 
