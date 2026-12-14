@@ -1593,7 +1593,9 @@ async function handleJsonMode(opts: {
   // 獨立交叉驗收官（Verifier）：零歷史乾淨沙盒；僅在 direct 模式有里程碑結案（complete）或宣稱過關達標時自動上場獨立踢館
   const verifierMember = members.find((m) => m.role === "verifier");
   const ledgerEventsArr = Array.isArray(structured?.ledgerEvents) ? structured.ledgerEvents : [];
-  const completedMilestone = ledgerEventsArr.some((ev) => /完成項目|結案|complete/i.test(String(ev)));
+  const completedMilestone = ledgerEventsArr.some((ev) =>
+    /\s完成[：:（(]|完成項目|全部完成|結案|complete/i.test(String(ev)),
+  );
   const claimedPass = /(?:通過全部|已達標|候選資格|凍結版本|實盤候選|驗收通過)/.test(
     String(structured?.reply || ""),
   );
