@@ -312,6 +312,60 @@ export function buildLatestVerifierFeedbackBlock(
   return `## 🛡️ 獨立驗收官最新審查（已通過｜附註限制仍須留意）\n${body}`;
 }
 
+export type RedTeamTriggerReason = "periodic" | "verifier_deadlock" | null;
+
+/**
+ * 判斷本輪是否應喚醒紅隊總監：
+ * 1. verifier_deadlock：自上一次紅隊介入或驗收通過後，已連續累積 >= 2 次獨立驗收退回（主導與驗收官陷入細節僵局）。
+ * 2. periodic：固定每 intervalTurns 輪巡檢。
+ */
+export function shouldTriggerRedTeamAudit(opts: {
+  autopilotStreak: number;
+  intervalTurns?: number;
+  deadlockRejects?: number;
+  recentMessages?: ReadonlyArray<{
+    role: string;
+    content: string;
+    structured?: Record<string, unknown> | null;
+  }>;
+}): { trigger: boolean; reason: RedTeamTriggerReason; consecutiveRejects: number } {
+  const interval = opts.intervalTurns ?? 12;
+  const deadlockThreshold = opts.deadlockRejects ?? 2;
+  let consecutiveRejects = 0;
+
+  if (Array.isArray(opts.recentMessages)) {
+    for (let i = opts.recentMessages.length - 1; i >= 0; i--) {
+      const m = opts.recentMessages[i]!;
+      const kind = m.structured?.kind;
+      if (kind === "redteam_audit") break;
+      if (kind === "verifier_audit") {
+        const audit =
+          m.structured &&
+          typeof m.structured.audit === "object" &&
+          m.structured.audit !== null
+            ? (m.structured.audit as Record<string, unknown>)
+            : null;
+        const verdict = typeof audit?.verdict === "string" ? audit.verdict.toLowerCase() : "";
+        const isReject =
+          verdict === "reject" || (!verdict && /❌|獨立驗收退回/.test(m.content || ""));
+        if (isReject) {
+          consecutiveRejects += 1;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  if (consecutiveRejects >= deadlockThreshold) {
+    return { trigger: true, reason: "verifier_deadlock", consecutiveRejects };
+  }
+  if (opts.autopilotStreak > 0 && interval > 0 && opts.autopilotStreak % interval === 0) {
+    return { trigger: true, reason: "periodic", consecutiveRejects };
+  }
+  return { trigger: false, reason: null, consecutiveRejects };
+}
+
 /**
  * 近期對話字數預算（T4）：帳本有項目且會議室記憶摘要非空 → 8000；其餘維持 14000。
  */

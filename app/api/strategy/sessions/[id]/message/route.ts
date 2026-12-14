@@ -59,6 +59,8 @@ import {
   leadStreamWatchdog,
   shortAuditStop,
   buildLatestVerifierFeedbackBlock,
+  shouldTriggerRedTeamAudit,
+  type RedTeamTriggerReason,
   resolveSessionMembers,
   selectStrategyHistory,
   strategyHistorySelectOpts,
@@ -134,6 +136,7 @@ type MessageTurnHooks = {
       hasLedgerItems?: boolean;
       hasRoomMemorySummary?: boolean;
       injectedReports?: InjectedReportRef[];
+      onFetched?: (messages: Array<{ role: string; content: string; structured?: Record<string, unknown> | null }>) => void;
     },
   ) => Promise<ChatMessage[]>;
   listSessionMessages: typeof listSessionMessages;
@@ -273,8 +276,11 @@ function directPartnerSystem(template?: StrategyTemplate): string {
    - 做量化回測、資料研究或實驗腳本時，**直接寫 1～2 支精簡高速的單檔腳本（優先 NumPy 向量化）在第 2～3 輪就跑出真實數據／分年績效表**，再依結果迭代優化！
    - **嚴禁**把研究任務拆成十幾個小模組、寫幾十個單元測試、寫「分段目錄掃描器」或「煙霧測試」或「稽核交接文件」耗掉幾十輪卻還沒產出核心結果。
    - 跑大量資料或全市場回測時，\`run_command\` 可傳 \`"timeoutMs": 180000\`（最多 3 分鐘），不要自己設 30 秒逾時再花好幾輪寫分段續跑。
-5. **先定位、精準改檔、必跑驗證**：看到真實路徑再 \`read_file\`；同一檔多處修改用 \`edit_file\` 的 \`edits\` 陣列；改完必跑 \`run_command\` 驗證，看到實際 \`exit=0\` 與真實結果才算完成；報錯就直接讀錯誤自己修到通過。
-6. **安全紅線**：不可存取專案目錄外的路徑；未經使用者明確要求，絕不執行 \`git push\`、\`vercel --prod\` 或刪整個資料夾。
+5. **目標優先於形式（Impact-First 投入產出自檢）**：
+   - 每次派工前先問自己：這輪動作是在**推進最終目標**（產出更強解法、驗證關鍵假設、做實質結構改良），還是在替一個已明顯失效／淘汰的方向做「就算修到完美也不會翻轉結論」的邊角對帳？
+   - 若差異不可能改變決策，立即止損：要嘛做實質**結構改版**再測，要嘛果斷結案前進下一題；並避免寫出對決策無用的巨型中間暫存檔。
+6. **先定位、精準改檔、必跑驗證**：看到真實路徑再 \`read_file\`；同一檔多處修改用 \`edit_file\` 的 \`edits\` 陣列；改完必跑 \`run_command\` 驗證，看到實際 \`exit=0\` 與真實結果才算完成；報錯就直接讀錯誤自己修到通過。
+7. **安全紅線**：不可存取專案目錄外的路徑；未經使用者明確要求，絕不執行 \`git push\`、\`vercel --prod\` 或刪整個資料夾。
 
 ## 可用本機工具（放進 instructions JSON 陣列）
 1. \`list_dir\`: \`{"tool":"list_dir","args":{"path":".","depth":2}}\`
@@ -345,13 +351,17 @@ function streamLeadSystem(
 
 const RED_TEAM_INTERVAL_TURNS = 12;
 
-function redTeamDirectorSystem(label: string): string {
-  return `你是跨模型【紅隊研究總監（${label}）】，每 ${RED_TEAM_INTERVAL_TURNS} 輪自動介入審查主導 AI 的長程研究與開發。
-請用繁體中文給出冷血、精準、一針見血的戰略點評（可見正文嚴格 220 字內、不要程式碼圍欄、不要客套話）：
-1. 戳破隧道視野：目前是否在原地鬼打牆、過度驗證對帳、或卡在沒戲的枝節？
-2. 止損判決：哪條低期望值支線應該立刻果斷砍掉？
-3. 破框建議：給 1～2 個跳脫現有框架、最可能帶來質變的新假設或檢查點。
-${auditOutputFormat(`{"verdict":"continue|cut|pivot","cut":["要砍的支線"],"hypotheses":["新假設或檢查點"]}`)}`;
+function redTeamDirectorSystem(label: string, reason: RedTeamTriggerReason = "periodic"): string {
+  const triggerContext =
+    reason === "verifier_deadlock"
+      ? `目前主導與獨立驗收官已**連續多次退回僵持**，系統緊急喚醒你居中仲裁：請立刻判斷這項爭議是否真的會**翻轉最終決策**？若不影響結論，直接指示主導止損結案或換結構前進，打破細節內耗。`
+      : `每 ${RED_TEAM_INTERVAL_TURNS} 輪自動介入審查主導 AI 的長程推進效率與方向品質。`;
+  return `你是跨模型【紅隊研究總監（${label}）】，${triggerContext}
+請用繁體中文給出冷血、精準、一針見血的高層決策點評（可見正文嚴格 220 字內、不要程式碼圍欄、不要客套話）：
+1. 戳破隧道視野與低 ROI 內耗：目前是否在原地打轉、替已明顯失效的方向做無意義精修／對帳、或卡在不影響最終目標的枝節？
+2. 止損與仲裁：哪條低期望值支線或細節爭執應該立刻砍掉／結案？該繼續補證、改換結構，還是果斷前往下一題？
+3. 破框建議：給 1～2 個跳脫現有框架、最可能對最終目標產生質變的新假設或結構方向。
+${auditOutputFormat(`{"verdict":"continue|cut|pivot","cut":["要砍的支線或無效動作"],"hypotheses":["新假設或結構方向"]}`)}`;
 }
 
 /** 與主導同一套雙段輸出：可見正文 → 分隔線 → 單一 JSON；JSON 之後不要再輸出任何字 */
@@ -362,12 +372,14 @@ ${jsonShape}`;
 }
 
 function independentVerifierSystem(label: string): string {
-  return `你是【獨立交叉驗收官（${label}）】，處於完全零歷史記憶的乾淨沙盒，專門獨立踢館與核對主導 AI 的階段結論。
-請用繁體中文嚴格審查剛才主導宣稱完成／達標的成果（可見正文嚴格 220 字內、不要程式碼圍欄）：
-1. 找漏洞：有沒有前視偏差（偷看未來 K 線／未結算標籤）、資料洩漏、未扣真實成本滑點／資金費率、或只靠少數極端樣本撐起的假績效？
-2. 查證據：主導宣稱的結論是否真的有本輪實際程式輸出佐證，還是口頭推論？
-3. 給判決：可見正文開頭明確寫「✅ 獨立驗收通過」或「❌ 獨立驗收退回（列出 1 個最致命漏洞與獨立重算要求）」。
-${auditOutputFormat(`{"verdict":"pass|reject","fatalFlaw":"最致命漏洞，通過則空字串","recomputeAsk":"獨立重算要求，通過則空字串"}`)}`;
+  return `你是【獨立交叉驗收官（${label}）】，處於完全零歷史記憶的乾淨沙盒，專門獨立檢視主導 AI 的階段結論。
+請用繁體中文審查剛才主導的結論（可見正文嚴格 220 字內、不要程式碼圍欄）：
+1. 先判「決策重要性（Materiality）」：你發現的疑點，是否足以**翻轉最終決策**（把缺乏依據或有致命缺陷的方案誤判成成功／採用，或把有潛力的方案誤殺）？
+2. 查證據與盲點：宣稱成立的結論是否真有本輪實際執行輸出佐證？有無邏輯漏洞、資訊洩漏、抽樣／倖存偏差、關鍵成本或限制條件遺漏、或少數極端單點撐起的假象？
+3. 分級給判決：
+   - **會翻轉結論的實質漏洞**（尤其是宣稱成功／通過／採用卻證據不足）→ 開頭寫「❌ 獨立驗收退回（列出 1 個最致命漏洞與最小必要驗證要求）」。
+   - **不改變結論的邊角誤差**（例如已明確否決／淘汰的嘗試，微小邊界精度或附屬明細不影響淘汰結論）→ 開頭寫「✅ 獨立驗收通過」，簡短註記限制即可，**禁止**為無關決策的細節完美拖住主流程。
+${auditOutputFormat(`{"verdict":"pass|reject","fatalFlaw":"最致命漏洞，通過則空字串","recomputeAsk":"最小必要驗證／重算要求，通過則空字串"}`)}`;
 }
 
 type ShortAuditResult = {
@@ -628,6 +640,7 @@ async function buildUpstream(
     hasRoomMemorySummary?: boolean;
     /** T2：與 buildContextBlock 同回合注入的報告 */
     injectedReports?: InjectedReportRef[];
+    onFetched?: (messages: Array<{ role: string; content: string; structured?: Record<string, unknown> | null }>) => void;
   },
 ): Promise<ChatMessage[]> {
   const hooks = mh();
@@ -647,6 +660,7 @@ async function buildUpstream(
   // 錨點：Cursor 回報訊息進入近期對話（經 selectStrategyHistory；含 T1／T2／T4）
   const page = await hooks.listSessionMessagesPage(authUserId, sessionId, { limit: L.historyFetchLimit });
   const fetched = page.messages;
+  historyCtx?.onFetched?.(fetched);
   const offset = Math.max(0, page.total - fetched.length);
   // C1：T1 排除本回合（id 優先，否則 content 全等最新一則）＋ T4 條件預算
   // T2：已注入報告之 Cursor 回報去重
@@ -1359,26 +1373,35 @@ async function handleJsonMode(opts: {
   ]);
   const ledger = readLedger(session.meta);
   const lastHostTurnAt = ledger.lastHostTurn?.at ?? 0;
+  let fetchedForAudit: Array<{ role: string; content: string; structured?: Record<string, unknown> | null }> = [];
   const historyCtx = {
     excludeMessageId: userMsg.id,
     hasLedgerItems: ledger.items.length > 0,
     hasRoomMemorySummary: Boolean(formatStrategyRoomMemory(session.meta, session.id).trim()),
     injectedReports,
+    onFetched: (msgs: Array<{ role: string; content: string; structured?: Record<string, unknown> | null }>) => {
+      fetchedForAudit = msgs;
+    },
   };
   const [upstream] = await Promise.all([
     buildUpstream(authUserId, sessionId, contextBlock, content, true, lastHostTurnAt, lean, historyCtx),
     hooks.addUserMessage(convId, content, model.id),
   ]);
 
-  // 跨模型紅隊總監：direct 模式開啟 Autopilot 時，每 12 輪自動喚醒紅隊總監（優先 role=critic，排除 verifier）做 200 字冷血審計，打破單一大腦隧道視野
+  // 跨模型紅隊總監：direct 模式開啟 Autopilot 時，固定每 12 輪或連續 >=2 次驗收退回僵局時自動喚醒（優先 role=critic，排除 verifier）
   const autopilotStreakNow = Number(session.meta?.autopilotStreak || 0);
   const redTeamCandidates = members.filter((m) => m.role !== "lead" && m.role !== "verifier");
+  const redTeamCheck = shouldTriggerRedTeamAudit({
+    autopilotStreak: autopilotStreakNow,
+    intervalTurns: RED_TEAM_INTERVAL_TURNS,
+    deadlockRejects: 2,
+    recentMessages: fetchedForAudit,
+  });
   if (
     session.meta?.runnerExecutor === "direct" &&
     !fromWeb &&
     redTeamCandidates.length > 0 &&
-    autopilotStreakNow > 0 &&
-    autopilotStreakNow % RED_TEAM_INTERVAL_TURNS === 0 &&
+    redTeamCheck.trigger &&
     !req.signal.aborted
   ) {
     const adv = redTeamCandidates.find((m) => m.role === "critic") ?? redTeamCandidates[0]!;
@@ -1390,12 +1413,16 @@ async function handleJsonMode(opts: {
         model: advModel,
         messages: upstream,
         userId: authUserId,
-        system: redTeamDirectorSystem(adv.label),
+        system: redTeamDirectorSystem(adv.label, redTeamCheck.reason),
         cacheAffinityId: `${sessionId}:redteam`,
         parentSignal: req.signal,
         timeoutMs: 35_000,
       });
       if (critique) {
+        const triggerTag =
+          redTeamCheck.reason === "verifier_deadlock"
+            ? `連續 ${redTeamCheck.consecutiveRejects} 次驗收退回僵局仲裁`
+            : `第 ${autopilotStreakNow} 輪定期介入`;
         await hooks
           .addSessionMessage({
             sessionId,
@@ -1410,6 +1437,7 @@ async function handleJsonMode(opts: {
               kind: "redteam_audit",
               turnId,
               streak: autopilotStreakNow,
+              triggerReason: redTeamCheck.reason,
               ...(redTeamJson ? { audit: redTeamJson } : {}),
             },
             createdAt: Date.now(),
@@ -1419,7 +1447,7 @@ async function handleJsonMode(opts: {
         if (lastIdx >= 0 && upstream[lastIdx]!.role === "user") {
           upstream[lastIdx] = {
             ...upstream[lastIdx]!,
-            content: `${upstream[lastIdx]!.content}\n\n## 🔴 跨模型紅隊總監審計（第 ${autopilotStreakNow} 輪定期介入｜${adv.label}｜請正面吸收合理建議並避免過度驗證或原地打轉）\n${critique}`,
+            content: `${upstream[lastIdx]!.content}\n\n## 🔴 跨模型紅隊總監審計（${triggerTag}｜${adv.label}｜請正面吸收決策建議，避免低 ROI 細節內耗或原地打轉）\n${critique}`,
           };
         }
       }

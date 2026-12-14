@@ -17,6 +17,7 @@ import {
   shortAuditStop,
   isHistoryExcluded,
   buildLatestVerifierFeedbackBlock,
+  shouldTriggerRedTeamAudit,
   extractJsonObject,
   STRATEGY_LIMITS,
 } from "./strategy-loop";
@@ -433,5 +434,44 @@ describe("buildLatestVerifierFeedbackBlock & audit history exclusion", () => {
       { role: "user", content: "下一輪回報" },
     ];
     assert.equal(buildLatestVerifierFeedbackBlock(msgs), "");
+  });
+});
+
+describe("shouldTriggerRedTeamAudit", () => {
+  it("triggers on periodic interval when no deadlock", () => {
+    const r = shouldTriggerRedTeamAudit({ autopilotStreak: 12, intervalTurns: 12, recentMessages: [] });
+    assert.deepEqual(r, { trigger: true, reason: "periodic", consecutiveRejects: 0 });
+  });
+
+  it("triggers verifier_deadlock when >= 2 consecutive verifier rejects occurred", () => {
+    const msgs = [
+      { role: "assistant", content: "v1", structured: { kind: "verifier_audit", audit: { verdict: "reject" } } },
+      { role: "assistant", content: "lead retry", structured: { phase: "discovery" } },
+      { role: "assistant", content: "v2", structured: { kind: "verifier_audit", audit: { verdict: "reject" } } },
+    ];
+    const r = shouldTriggerRedTeamAudit({ autopilotStreak: 5, intervalTurns: 12, recentMessages: msgs });
+    assert.deepEqual(r, { trigger: true, reason: "verifier_deadlock", consecutiveRejects: 2 });
+  });
+
+  it("resets deadlock counter after redteam_audit or verifier pass", () => {
+    const afterRedTeam = [
+      { role: "assistant", content: "v1", structured: { kind: "verifier_audit", audit: { verdict: "reject" } } },
+      { role: "assistant", content: "rt", structured: { kind: "redteam_audit", audit: { verdict: "pivot" } } },
+      { role: "assistant", content: "v2", structured: { kind: "verifier_audit", audit: { verdict: "reject" } } },
+    ];
+    assert.deepEqual(
+      shouldTriggerRedTeamAudit({ autopilotStreak: 7, intervalTurns: 12, recentMessages: afterRedTeam }),
+      { trigger: false, reason: null, consecutiveRejects: 1 },
+    );
+
+    const afterPass = [
+      { role: "assistant", content: "v1", structured: { kind: "verifier_audit", audit: { verdict: "reject" } } },
+      { role: "assistant", content: "v2", structured: { kind: "verifier_audit", audit: { verdict: "pass" } } },
+      { role: "assistant", content: "v3", structured: { kind: "verifier_audit", audit: { verdict: "reject" } } },
+    ];
+    assert.deepEqual(
+      shouldTriggerRedTeamAudit({ autopilotStreak: 7, intervalTurns: 12, recentMessages: afterPass }),
+      { trigger: false, reason: null, consecutiveRejects: 1 },
+    );
   });
 });
