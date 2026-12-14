@@ -1590,7 +1590,8 @@ async function handleJsonMode(opts: {
 
   await opts.onCloseoutSuccess?.(structured);
 
-  // 獨立交叉驗收官（Verifier）：零歷史乾淨沙盒；僅在 direct 模式有里程碑結案（complete）或宣稱過關達標時自動上場獨立踢館
+  // 獨立交叉驗收官（Verifier）：改放 hooks.after() 背景非同步執行，絕不佔住 turnLock 或卡住使用者打字；
+  // 僅在 direct 模式有里程碑結案（complete）或宣稱過關達標時，以零歷史乾淨沙盒獨立踢館
   const verifierMember = members.find((m) => m.role === "verifier");
   const ledgerEventsArr = Array.isArray(structured?.ledgerEvents) ? structured.ledgerEvents : [];
   const completedMilestone = ledgerEventsArr.some((ev) =>
@@ -1609,70 +1610,73 @@ async function handleJsonMode(opts: {
   ) {
     const verModel = findModel(verifierMember.modelId);
     if (verModel) {
-      const verAbort = new AbortController();
-      const onParentAbort = () => verAbort.abort();
-      req.signal.addEventListener("abort", onParentAbort, { once: true });
-      const verTimer = setTimeout(() => verAbort.abort(), 35_000);
-      let verText = "";
-      try {
-        const cleanSandboxMsg: ChatMessage[] = [
-          {
-            role: "user",
-            content: [
-              `## 本輪本機實際執行輸出（原始證據）`,
-              content.slice(0, 6_000),
-              `\n## 主導 AI 宣稱的結論`,
-              String(structured?.reply || "").slice(0, 2_000),
-              ledgerEventsArr.length ? `\n## 路線圖異動：${ledgerEventsArr.slice(0, 6).join("；")}` : "",
-            ]
-              .filter(Boolean)
-              .join("\n"),
-          },
-        ];
-        for await (const ev of hooks.routeChat(
-          verModel,
-          cleanSandboxMsg,
-          authUserId,
-          verAbort.signal,
-          undefined,
-          independentVerifierSystem(verifierMember.label),
-          undefined,
-          { researchQuery: "", cacheAffinityId: `${sessionId}:verifier`, webSearchMode: "off" as const },
-        )) {
-          if (ev.type === "text") {
-            verText += ev.text;
-            if (verText.length > 900) {
-              verAbort.abort();
-              break;
+      const verLabel = verifierMember.label;
+      const verReplySnapshot = String(structured?.reply || "").slice(0, 2_000);
+      const verEventsSnapshot = ledgerEventsArr.slice(0, 6);
+      const verContentSnapshot = content.slice(0, 6_000);
+      hooks.after(async () => {
+        const verAbort = new AbortController();
+        const verTimer = setTimeout(() => verAbort.abort(), 35_000);
+        let verText = "";
+        try {
+          const cleanSandboxMsg: ChatMessage[] = [
+            {
+              role: "user",
+              content: [
+                `## 本輪本機實際執行輸出（原始證據）`,
+                verContentSnapshot,
+                `\n## 主導 AI 宣稱的結論`,
+                verReplySnapshot,
+                verEventsSnapshot.length ? `\n## 路線圖異動：${verEventsSnapshot.join("；")}` : "",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            },
+          ];
+          for await (const ev of hooks.routeChat(
+            verModel,
+            cleanSandboxMsg,
+            authUserId,
+            verAbort.signal,
+            undefined,
+            independentVerifierSystem(verLabel),
+            undefined,
+            { researchQuery: "", cacheAffinityId: `${sessionId}:verifier`, webSearchMode: "off" as const },
+          )) {
+            if (ev.type === "text") {
+              verText += ev.text;
+              if (verText.length > 900) {
+                verAbort.abort();
+                break;
+              }
             }
           }
+        } catch {
+          // 獨立驗收官逾時或失敗不阻斷主流程
+        } finally {
+          clearTimeout(verTimer);
         }
-      } catch {
-        // 獨立驗收官逾時或失敗不阻斷主流程
-      } finally {
-        clearTimeout(verTimer);
-        req.signal.removeEventListener("abort", onParentAbort);
-      }
-      const verdict = verText.trim();
-      if (verdict) {
-        await hooks
-          .addSessionMessage({
-            sessionId,
-            userId: authUserId,
-            role: "assistant",
-            speakerRole: "advisor",
-            speakerLabel: `🛡️ 獨立驗收官 · ${verifierMember.label}`,
-            speakerModel: verModel.id,
-            content: verdict,
-            structured: {
-              source: "verifier",
-              kind: "verifier_audit",
-              turnId,
-            },
-            createdAt: Date.now(),
-          })
-          .catch(() => {});
-      }
+        const verdict = verText.trim();
+        if (verdict) {
+          await hooks
+            .addSessionMessage({
+              sessionId,
+              userId: authUserId,
+              role: "assistant",
+              speakerRole: "advisor",
+              speakerLabel: `🛡️ 獨立驗收官 · ${verLabel}`,
+              speakerModel: verModel.id,
+              content: verdict,
+              structured: {
+                source: "verifier",
+                kind: "verifier_audit",
+                turnId,
+              },
+              createdAt: Date.now(),
+            })
+            .catch(() => {});
+        }
+      });
     }
   }
 
