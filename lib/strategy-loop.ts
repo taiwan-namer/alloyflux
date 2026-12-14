@@ -241,10 +241,75 @@ function headTail(text: string, max: number): string {
   return `${text.slice(0, head)}\n…[中略]…\n${text.slice(-tail)}`;
 }
 
-/** Cursor 通知（noReply）與顧問發言不進主持人歷史 */
+/** Cursor 通知（noReply）、顧問發言、紅隊／驗收審計不進主持人原始 assistant 歷史（由專用區塊注入） */
 export function isHistoryExcluded(structured: Record<string, unknown> | null | undefined): boolean {
   const kind = structured?.kind;
-  return kind === "note" || kind === "advisor";
+  return (
+    kind === "note" ||
+    kind === "advisor" ||
+    kind === "redteam_audit" ||
+    kind === "verifier_audit"
+  );
+}
+
+/**
+ * 找出「主導尚未回覆處理」的最新一則獨立驗收官審查（verifier_audit），
+ * 組成明確區塊注入主導下一輪上下文，避免主導看不到驗收退回理由。
+ */
+export function buildLatestVerifierFeedbackBlock(
+  messages: ReadonlyArray<{
+    role: string;
+    content: string;
+    createdAt?: number;
+    structured?: Record<string, unknown> | null;
+  }>,
+  maxChars = 1200,
+): string {
+  // 由新往舊掃描：遇到主導自己的 assistant 回覆就停止（代表更早的驗收已被處理過）
+  let latestVerifier: {
+    content: string;
+    structured?: Record<string, unknown> | null;
+  } | null = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.role !== "assistant") continue;
+    const kind = m.structured?.kind;
+    if (kind === "verifier_audit") {
+      latestVerifier = m;
+      break;
+    }
+    if (isHistoryExcluded(m.structured)) continue;
+    // 遇到主導自己的回覆，代表前面沒有未處理的獨立驗收
+    break;
+  }
+  if (!latestVerifier || !latestVerifier.content.trim()) return "";
+
+  const audit =
+    latestVerifier.structured &&
+    typeof latestVerifier.structured.audit === "object" &&
+    latestVerifier.structured.audit !== null
+      ? (latestVerifier.structured.audit as Record<string, unknown>)
+      : null;
+  const verdict = typeof audit?.verdict === "string" ? audit.verdict.toLowerCase() : "";
+  const fatalFlaw = typeof audit?.fatalFlaw === "string" ? audit.fatalFlaw.trim() : "";
+  const recomputeAsk = typeof audit?.recomputeAsk === "string" ? audit.recomputeAsk.trim() : "";
+  const body = headTail(latestVerifier.content.trim(), maxChars);
+  const isReject =
+    verdict === "reject" || (!verdict && /❌|獨立驗收退回/.test(body));
+
+  if (isReject) {
+    const lines = [
+      "## 🛡️ 獨立驗收官最新退回（尚未處理｜請正面逐項修正或獨立重算，不可忽略）",
+      "- 判決：❌ 退回（reject）",
+      fatalFlaw ? `- 最致命漏洞：${fatalFlaw}` : "",
+      recomputeAsk ? `- 獨立重算要求：${recomputeAsk}` : "",
+      "- 完整評論原文：",
+      body,
+    ].filter(Boolean);
+    return lines.join("\n");
+  }
+
+  return `## 🛡️ 獨立驗收官最新審查（已通過｜附註限制仍須留意）\n${body}`;
 }
 
 /**

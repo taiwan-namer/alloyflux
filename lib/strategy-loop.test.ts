@@ -15,6 +15,8 @@ import {
   shouldUpgradeTurnCompletion,
   leadStreamWatchdog,
   shortAuditStop,
+  isHistoryExcluded,
+  buildLatestVerifierFeedbackBlock,
   extractJsonObject,
   STRATEGY_LIMITS,
 } from "./strategy-loop";
@@ -361,5 +363,75 @@ describe("精簡會議室回合閘門", () => {
     assert.match(olderAssistant!.content, /中略/);
     assert.ok(olderAssistant!.content.length < 1900);
     assert.equal(out[out.length - 1]!.content.length, 5000);
+  });
+});
+
+describe("buildLatestVerifierFeedbackBlock & audit history exclusion", () => {
+  it("excludes redteam_audit and verifier_audit from raw assistant history", () => {
+    assert.equal(isHistoryExcluded({ kind: "redteam_audit" }), true);
+    assert.equal(isHistoryExcluded({ kind: "verifier_audit" }), true);
+    assert.equal(isHistoryExcluded({ kind: "note" }), true);
+    assert.equal(isHistoryExcluded({ kind: "advisor" }), true);
+    assert.equal(isHistoryExcluded({ phase: "discovery" }), false);
+  });
+
+  it("injects unaddressed verifier reject with fatalFlaw and recomputeAsk", () => {
+    const msgs = [
+      { role: "user", content: "runner report" },
+      { role: "assistant", content: "S60 完成", structured: { phase: "discovery" } },
+      {
+        role: "assistant",
+        content: "❌ 獨立驗收退回：寫死預期分類答案。",
+        structured: {
+          kind: "verifier_audit",
+          audit: {
+            verdict: "reject",
+            fatalFlaw: "驗證程式硬編碼預期資格分布",
+            recomputeAsk: "從原始逐筆交易獨立重算全部候選",
+          },
+        },
+      },
+      { role: "user", content: "你有看到獨立驗收官說的嗎" },
+    ];
+    const block = buildLatestVerifierFeedbackBlock(msgs);
+    assert.match(block, /獨立驗收官最新退回/);
+    assert.match(block, /驗證程式硬編碼預期資格分布/);
+    assert.match(block, /從原始逐筆交易獨立重算全部候選/);
+    assert.match(block, /寫死預期分類答案/);
+  });
+
+  it("injects unaddressed verifier pass with caveats", () => {
+    const msgs = [
+      { role: "assistant", content: "S58 完成", structured: { phase: "discovery" } },
+      {
+        role: "assistant",
+        content: "✅ 獨立驗收通過（僅限作業影子驗證）",
+        structured: {
+          kind: "verifier_audit",
+          audit: { verdict: "pass", fatalFlaw: "", recomputeAsk: "" },
+        },
+      },
+    ];
+    const block = buildLatestVerifierFeedbackBlock(msgs);
+    assert.match(block, /獨立驗收官最新審查（已通過/);
+    assert.match(block, /作業影子驗證/);
+  });
+
+  it("stops injecting once lead has replied after the verifier audit", () => {
+    const msgs = [
+      { role: "assistant", content: "S60 完成", structured: { phase: "discovery" } },
+      {
+        role: "assistant",
+        content: "❌ 獨立驗收退回",
+        structured: {
+          kind: "verifier_audit",
+          audit: { verdict: "reject", fatalFlaw: "漏洞", recomputeAsk: "重算" },
+        },
+      },
+      { role: "user", content: "請修正" },
+      { role: "assistant", content: "收到，我已開始獨立重算。", structured: { phase: "discovery" } },
+      { role: "user", content: "下一輪回報" },
+    ];
+    assert.equal(buildLatestVerifierFeedbackBlock(msgs), "");
   });
 });

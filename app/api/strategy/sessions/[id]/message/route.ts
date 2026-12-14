@@ -58,6 +58,7 @@ import {
   readDossier,
   leadStreamWatchdog,
   shortAuditStop,
+  buildLatestVerifierFeedbackBlock,
   resolveSessionMembers,
   selectStrategyHistory,
   strategyHistorySelectOpts,
@@ -682,10 +683,13 @@ async function buildUpstream(
       })
     : "";
 
+  const verifierBlock = buildLatestVerifierFeedbackBlock(fetched);
+
   const block = [
     contextBlock,
     recallBlock,
     notes.length ? `## 上一回合之後 Cursor 的通知（未觸發回合）\n${notes.join("\n")}` : "",
+    verifierBlock,
   ]
     .filter(Boolean)
     .join("\n\n");
