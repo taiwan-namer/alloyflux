@@ -1056,8 +1056,10 @@ async function handleSessionMessagePostInner(
     closeoutGeneration = claim.record.claimGeneration;
   }
 
+  let closeoutSettled = false;
   const markCloseoutFailed = async (error: string) => {
     if (!closeoutKey || closeoutGeneration == null) return;
+    closeoutSettled = true;
     try {
       await withSessionCloseoutStore(auth.user.id, sessionId, async (api) => {
         const store = {
@@ -1081,6 +1083,7 @@ async function handleSessionMessagePostInner(
     dispatchIds?: string[];
   }) => {
     if (!closeoutKey || closeoutGeneration == null) return;
+    closeoutSettled = true;
     const events = structured.ledgerEvents ?? [];
     const acceptApplied = events.some((e) => /驗收通過/.test(e)) ? 1 : 0;
     const hostReplyPersisted = Boolean(String(structured.reply || "").trim());
@@ -1169,6 +1172,7 @@ async function handleSessionMessagePostInner(
     }
   };
 
+  try {
   const wantStream = body.stream === true;
   const [dupTurn, webRepeat, userBalance, template] = await Promise.all([
     !fromWeb && !wantStream ? findRecentDuplicateTurn(auth.user.id, sessionId, content) : Promise.resolve(null),
@@ -1289,6 +1293,13 @@ async function handleSessionMessagePostInner(
     return res;
   } finally {
     if (!wantStream) await release();
+  }
+  } catch (err) {
+    // 任何未捕獲 500 例外都必須把 closeout 從 processing 轉為 failed_retryable，否則 runner 3s 後重試會撞到 skipped (processing) 中斷
+    if (!closeoutSettled) {
+      await markCloseoutFailed(err instanceof Error ? err.message.slice(0, 160) : "unhandled_500");
+    }
+    throw err;
   }
 }
 
