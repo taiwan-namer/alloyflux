@@ -245,7 +245,11 @@ function automaxQuantAddon(): string {
      - \`INDEX.md\`：每版一行（\`版本｜核心假設｜關鍵分年數據｜淘汰或保留原因\`），讓 100 輪歷史也能在幾 KB 內一眼看完。
      - \`FINDINGS.md\`：記錄已證實的資料陷阱、結構性規律與有效線索（例如缺 K 線時點、集中度瓶頸）。**當 \`FINDINGS.md\` 超過約 8 KB（或 120 行）時，先將它精煉壓縮回 6 KB 以內（只留核心已證實結論與陷阱、刪去冗長表格與重複描述）再追加**，確保每次 \`read_file\` 都能一次讀完不截斷。
    - **每輪設計新版本前必先 \`read_file\` 讀 \`INDEX.md\` 與 \`FINDINGS.md\`**，嚴禁重複測試已證偽的相同假設；每輪實測完立刻把結論追加寫入 \`INDEX.md\`。
-   - 單支研究腳本超過約 400 行或換大世代時，另開新檔存放於該目錄，不要把幾十個版本全疊在同一支超大檔案裡。`;
+   - 單支研究腳本超過約 400 行或換大世代時，另開新檔存放於該目錄，不要把幾十個版本全疊在同一支超大檔案裡。
+6. **跨代共用三區與資產沉澱（讓每代越跑越強、禁止重複造輪子）**：
+   - \`research/shared_data/\`：共用乾淨資料倉。優先直接讀取此區或既有已驗證資料集（如 \`research/dual10/\`），新抓資料以整齊 \`.parquet\`／\`.npz\` 增量存入共用，**禁止每代另建上千個一次性碎檔 \`cache_*\`**。
+   - \`research/shared_lib/\`：共用回測、盤中風控與獨立核對函式庫。已驗證可靠的通用邏輯沉澱於此供新世代直接 \`import\`，不要每代重寫底層回測框架。
+   - \`research/MASTER_LEDGER.csv\` 與 \`research/MASTER_FINDINGS.md\`（限 8 KB 內）：**開啟新世代／新階段前必先讀一次避坑**；每完成一個重要候選或階段結案，必同步追加一行進 \`MASTER_LEDGER.csv\` 並精簡更新 \`MASTER_FINDINGS.md\`。`;
 }
 
 function directPartnerSystem(template?: StrategyTemplate): string {
