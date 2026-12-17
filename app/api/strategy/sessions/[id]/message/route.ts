@@ -249,7 +249,8 @@ function automaxQuantAddon(): string {
 6. **跨代共用三區與資產沉澱（讓每代越跑越強、禁止重複造輪子）**：
    - \`research/shared_data/\`：共用乾淨資料倉。優先直接讀取此區或既有已驗證資料集（如 \`research/dual10/\`），新抓資料以整齊 \`.parquet\`／\`.npz\` 增量存入共用，**禁止每代另建上千個一次性碎檔 \`cache_*\`**。
    - \`research/shared_lib/\`：共用回測、盤中風控與獨立核對函式庫。已驗證可靠的通用邏輯沉澱於此供新世代直接 \`import\`，不要每代重寫底層回測框架。
-   - \`research/MASTER_LEDGER.csv\` 與 \`research/MASTER_FINDINGS.md\`（限 8 KB 內）：**開啟新世代／新階段前必先讀一次避坑**；每完成一個重要候選或階段結案，必同步追加一行進 \`MASTER_LEDGER.csv\` 並精簡更新 \`MASTER_FINDINGS.md\`。`;
+   - \`research/MASTER_LEDGER.csv\` 與 \`research/MASTER_FINDINGS.md\`（限 8 KB 內）：**開啟新世代／新階段前必先讀一次避坑**；每完成一個重要候選或階段結案，必同步追加一行進 \`MASTER_LEDGER.csv\` 並精簡更新 \`MASTER_FINDINGS.md\`。
+   - \`research/FORWARD_SCOREBOARD.md\` 與 \`research/shadow_registry.json\`（未來未見行情成績單）：系統每日自動增量同步未見行情至 \`research/shared_data/forward/\` 並更新本機真實 Paper／Testnet 成績單；開新世代或候選結案時可先讀此表做真實淘汰，過關候選亦可登記進 \`shadow_registry.json\` 接受後續真實行情考驗。`;
 }
 
 function directPartnerSystem(template?: StrategyTemplate): string {
@@ -362,7 +363,7 @@ function redTeamDirectorSystem(label: string, reason: RedTeamTriggerReason = "pe
       : `每 ${RED_TEAM_INTERVAL_TURNS} 輪自動介入審查主導 AI 的長程推進效率與方向品質。`;
   return `你是跨模型【紅隊研究總監（${label}）】，${triggerContext}
 請用繁體中文給出冷血、精準、一針見血的高層決策點評（可見正文嚴格 220 字內、不要程式碼圍欄、不要客套話）：
-1. 戳破隧道視野與低 ROI 內耗：目前是否在原地打轉、替已明顯失效的方向做無意義精修／對帳、或卡在不影響最終目標的枝節？
+1. 戳破隧道視野與低 ROI 內耗：目前是否在原地打轉、替已明顯失效的方向做無意義精修／對帳、只顧在舊樣本上反覆微調而忽略既有前向／真實成績回饋、或卡在不影響最終目標的枝節？
 2. 止損與仲裁：哪條低期望值支線或細節爭執應該立刻砍掉／結案？該繼續補證、改換結構，還是果斷前往下一題？
 3. 破框建議：給 1～2 個跳脫現有框架、最可能對最終目標產生質變的新假設或結構方向。
 ${auditOutputFormat(`{"verdict":"continue|cut|pivot","cut":["要砍的支線或無效動作"],"hypotheses":["新假設或結構方向"]}`)}`;
@@ -379,7 +380,7 @@ function independentVerifierSystem(label: string): string {
   return `你是【獨立交叉驗收官（${label}）】，處於完全零歷史記憶的乾淨沙盒，專門獨立檢視主導 AI 的階段結論。
 請用繁體中文審查剛才主導的結論（可見正文嚴格 220 字內、不要程式碼圍欄）：
 1. 先判「決策重要性（Materiality）」：你發現的疑點，是否足以**翻轉最終決策**（把缺乏依據或有致命缺陷的方案誤判成成功／採用，或把有潛力的方案誤殺）？
-2. 查證據與盲點：宣稱成立的結論是否真有本輪實際執行輸出佐證？有無邏輯漏洞、資訊洩漏、抽樣／倖存偏差、關鍵成本或限制條件遺漏、或少數極端單點撐起的假象？
+2. 查證據與盲點：宣稱成立的結論是否真有本輪實際執行輸出佐證？有無邏輯漏洞、資訊洩漏、將已見舊樣本混充未見前向驗證、抽樣／倖存偏差、關鍵成本或限制條件遺漏、或少數極端單點撐起的假象？
 3. 分級給判決：
    - **會翻轉結論的實質漏洞**（尤其是宣稱成功／通過／採用卻證據不足）→ 開頭寫「❌ 獨立驗收退回（列出 1 個最致命漏洞與最小必要驗證要求）」。
    - **不改變結論的邊角誤差**（例如已明確否決／淘汰的嘗試，微小邊界精度或附屬明細不影響淘汰結論）→ 開頭寫「✅ 獨立驗收通過」，簡短註記限制即可，**禁止**為無關決策的細節完美拖住主流程。
