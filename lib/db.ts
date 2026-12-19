@@ -47,7 +47,7 @@ function databaseUrl(): string {
 }
 
 function createSql(url: string): SqlClient {
-  const usePooler = /pooler\.supabase\.com|:6543|pgbouncer=true/i.test(url);
+  const usePooler = /pooler\.supabase\.com|-pooler\.|:6543|pgbouncer=true/i.test(url);
   return postgres(url, {
     max: 1,
     // 縮短生命週期，避免暖啟動 isolate 沿用已卡死的 socket
