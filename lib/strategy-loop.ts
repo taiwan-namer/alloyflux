@@ -2489,7 +2489,10 @@ export async function listDispatchByStatus(
   params.push(Math.min(Math.max(opts.limit ?? 50, 1), 200));
   const rows = (await db()
     .prepare(
-      `SELECT d.*, s.name AS session_name, s.workspace_id AS session_workspace_id, s.meta_json AS session_meta_json
+      `SELECT d.*, s.name AS session_name, s.workspace_id AS session_workspace_id,
+              (COALESCE(NULLIF(s.meta_json, ''), '{}')::jsonb ->> 'runnerExecutor') AS meta_runner_executor,
+              (COALESCE(NULLIF(s.meta_json, ''), '{}')::jsonb ->> 'runnerModel') AS meta_runner_model,
+              (COALESCE(NULLIF(s.meta_json, ''), '{}')::jsonb ->> 'runnerSettingsVersion') AS meta_runner_settings_version
        FROM strategy_dispatch_items d JOIN strategy_sessions s ON s.id = d.session_id
        WHERE ${where.join(" AND ")}
        ORDER BY COALESCE(d.dispatched_at, d.created_at) ${orderDir} LIMIT ?`,
@@ -2497,18 +2500,17 @@ export async function listDispatchByStatus(
     .all(...params)) as Record<string, unknown>[];
   const ordered = opts.latest ? [...rows].reverse() : rows;
   return ordered.map((row) => {
-    let meta: Record<string, unknown> = {};
-    try {
-      meta = JSON.parse(String(row.session_meta_json || "{}")) as Record<string, unknown>;
-    } catch {
-      meta = {};
-    }
+    const rawVer = row.meta_runner_settings_version;
+    const parsedVer =
+      rawVer != null && rawVer !== "" && Number.isFinite(Number(rawVer))
+        ? Number(rawVer)
+        : undefined;
     const mapped = mapDispatch(row);
     // UX9：路徑只用派工快照；poll 不得以現行 meta.runnerTargetDir 覆蓋
     const snap = pollFieldsFromSnapshot(mapped.instruction, {
-      runnerExecutor: meta.runnerExecutor,
-      runnerModel: meta.runnerModel,
-      runnerSettingsVersion: meta.runnerSettingsVersion,
+      runnerExecutor: row.meta_runner_executor ?? undefined,
+      runnerModel: row.meta_runner_model ?? undefined,
+      runnerSettingsVersion: parsedVer,
     });
     return {
       ...mapped,

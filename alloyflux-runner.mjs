@@ -226,6 +226,12 @@ const POLL_INTERVAL_MS = Math.min(
   Math.max(Number(process.env.DISPATCH_POLL_MS || 3_000) || 3_000, 1_000),
   30_000,
 );
+const IDLE_POLL_INTERVAL_MS = Math.min(
+  Math.max(Number(process.env.DISPATCH_IDLE_POLL_MS || 10_000) || 10_000, POLL_INTERVAL_MS),
+  60_000,
+);
+const IDLE_AFTER_MS = 60_000;
+const HEARTBEAT_INTERVAL_MS = 30_000;
 const OPEN_IDE = process.argv.includes("--open-ide") || process.env.ALLOYFLUX_OPEN_IDE === "1";
 function defaultRoots() {
   const cwd = path.resolve(process.cwd());
@@ -1971,7 +1977,7 @@ async function main() {
     void pulse(false).catch((e) => {
       log(`heartbeat failed: ${e instanceof Error ? e.message : String(e)}`);
     });
-  }, 15_000);
+  }, HEARTBEAT_INTERVAL_MS);
 
   let shuttingDown = false;
   const gracefulOffline = async (sig) => {
@@ -2000,6 +2006,7 @@ async function main() {
   process.on("SIGTERM", () => void gracefulOffline("SIGTERM"));
 
   let backoff = 1_000;
+  let lastWorkAt = Date.now();
   const seenIds = new Set();
 
   for (;;) {
@@ -2007,14 +2014,19 @@ async function main() {
       const items = await waitOnce();
       backoff = 1_000;
       if (!items.length) {
-        if (WAIT_MS === 0) await sleep(POLL_INTERVAL_MS);
+        if (WAIT_MS === 0) {
+          const idle = Date.now() - lastWorkAt > IDLE_AFTER_MS;
+          await sleep(idle ? IDLE_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
+        }
         continue;
       }
       const fresh = items.filter((it) => it.id && !seenIds.has(it.id));
       if (!fresh.length) {
-        await sleep(4_000);
+        const idle = Date.now() - lastWorkAt > IDLE_AFTER_MS;
+        await sleep(idle ? IDLE_POLL_INTERVAL_MS : 4_000);
         continue;
       }
+      lastWorkAt = Date.now();
       for (const it of fresh) {
         seenIds.add(it.id);
         if (seenIds.size > 500) {
@@ -2022,6 +2034,7 @@ async function main() {
           if (oldest) seenIds.delete(oldest);
         }
         await handleInstruction(it, currentExecutors);
+        lastWorkAt = Date.now();
       }
     } catch (e) {
       log(`wait failed: ${e instanceof Error ? e.message : String(e)}; retry in ${backoff}ms`);
